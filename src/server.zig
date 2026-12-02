@@ -23,7 +23,7 @@ pub const PromptSnapshot = struct {
     valid: bool = false,
     tokens: std.ArrayList(i32) = .empty,
     top: eng.Top128Result = .{},
-    loopcd: bool = true,
+    loopcd: bool = false,
     state: eng.Engine.PromptStateSnapshot = .{},
 
     pub fn deinit(self: *PromptSnapshot, alloc: std.mem.Allocator) void {
@@ -263,7 +263,7 @@ pub const HttpServer = struct {
     image_cache: ImageEmbeddingCache,
     snapshots: PromptSnapshotRing = .{},
     live_valid: bool = false,
-    cache_loopcd: bool = true,
+    cache_loopcd: bool = false,
     use_loopcd: bool,
     context_length: usize = DEFAULT_CONTEXT,
     max_thinking_tokens: ?usize = null,
@@ -975,7 +975,7 @@ pub const HttpServer = struct {
         const no_thinking: spec.SpecEngine.SamplingConstraints = .{ .excluded_token = self.tokenizer.think_start_id };
         var sampled_top = first_top;
         if (thinking_closed or phase == .thinking) no_thinking.filter(&sampled_top);
-        var next_tok = spec.SpecEngine.sampleTop128(&sampled_top, if (phase == .thinking) think_temp else options.temperature, options.top_p, rng);
+        var next_tok = spec.SpecEngine.sampleTop128(&sampled_top, if (phase == .thinking) think_temp else options.temperature, options.top_p, options.top_k, rng);
 
         var thinking_tokens: usize = 0;
         var thinking_block_tokens: usize = 0;
@@ -1023,7 +1023,7 @@ pub const HttpServer = struct {
                     try emitStreamDiffs(alloc, &chat_stream, event_writer, reply, options, reasoning_field, &content_buf, &content_sent, &hit_stop);
                 }
                 no_thinking.filter(&top);
-                next_tok = spec.SpecEngine.sampleTop128(&top, options.temperature, options.top_p, rng);
+                next_tok = spec.SpecEngine.sampleTop128(&top, options.temperature, options.top_p, options.top_k, rng);
                 thinking_closed = true;
                 valid_prefix = true;
                 verify_pos = null;
@@ -1044,6 +1044,8 @@ pub const HttpServer = struct {
                 self.cache.invalidate();
                 const pos = history.items.len - 1;
                 const in_thinking = phase == .thinking;
+                var step_opts = decode_opts;
+                step_opts.in_thinking = in_thinking;
                 const temp = if (in_thinking) think_temp else options.temperature;
                 const constraints: spec.SpecEngine.SamplingConstraints = .{
                     .boundaries = if (in_thinking) &leave_thinking else if (thinking_closed) &.{} else &enter_thinking,
@@ -1051,7 +1053,7 @@ pub const HttpServer = struct {
                 };
                 const drafted_before = self.spec_eng.total_drafted;
                 const accepted_before = self.spec_eng.total_accepted;
-                const count = self.spec_eng.stepSpeculative(next_tok, pos, decode_opts, temp, options.top_p, rng, limit, constraints, &emitted) catch |err|
+                const count = self.spec_eng.stepSpeculative(next_tok, pos, step_opts, temp, options.top_p, options.top_k, rng, limit, constraints, &emitted) catch |err|
                     return self.inferenceError(req, progress.writer, err);
                 if (in_thinking) {
                     thinking_drafted += self.spec_eng.total_drafted - drafted_before;

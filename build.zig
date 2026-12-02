@@ -68,6 +68,7 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = true,
     });
     root_mod.addAnonymousImport("iq_grids_hex", .{ .root_source_file = b.path("assets/iq_grids.hex") });
+    root_mod.addAnonymousImport("think_effort_l17", .{ .root_source_file = b.path("assets/think_effort_l17.f32") });
     root_mod.addAnonymousImport("kernels_light_bin", .{
         .root_source_file = light_dir.path(b, "kernels_light.bin"),
     });
@@ -100,6 +101,7 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = true,
     });
     test_mod.addAnonymousImport("iq_grids_hex", .{ .root_source_file = b.path("assets/iq_grids.hex") });
+    test_mod.addAnonymousImport("think_effort_l17", .{ .root_source_file = b.path("assets/think_effort_l17.f32") });
     test_mod.addAnonymousImport("kernels_light_bin", .{
         .root_source_file = light_dir.path(b, "kernels_light.bin"),
     });

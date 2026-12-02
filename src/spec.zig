@@ -132,7 +132,7 @@ pub const SpecEngine = struct {
     }
 
     fn makeTree(self: *const SpecEngine, anchor: i32, root: eng.Top128Result, temp: f32, rng: *std.Random.DefaultPrng) DraftTree {
-        const first = sampleWithProb(&root, temp, 1, rng).tok;
+        const first = sampleWithProb(&root, temp, 1, 0, rng).tok;
         const second = if (first != root.idx[0]) root.idx[0] else root.idx[1];
         var tree: DraftTree = .{
             .tokens = undefined,
@@ -162,7 +162,7 @@ pub const SpecEngine = struct {
                 const proposal = self.dflashRow(tree.tokens[parent], depth - 1, temp);
                 tree.proposals[parent] = proposal;
                 tree.primary[parent] = @intCast(row);
-                tree.tokens[row] = sampleWithProb(&proposal, temp, 1, rng).tok;
+                tree.tokens[row] = sampleWithProb(&proposal, temp, 1, 0, rng).tok;
             }
         }
         return tree;
@@ -182,13 +182,13 @@ pub const SpecEngine = struct {
             proposal.* = self.dflashRow(predecessor, j, temp);
             if (j == 0) if (tree) |dest| {
                 var probs: [128]f32 = undefined;
-                _ = top128Distribution(proposal, temp, 1, &probs);
+                _ = top128Distribution(proposal, temp, 1, 0, &probs);
                 if (probs[0] < 0.75) {
                     dest.* = self.makeTree(anchor, proposal.*, temp, rng);
                     return 0;
                 }
             };
-            const sampled = sampleWithProb(proposal, if (self.dflash_proposal == .point_mass) 0 else temp, 1, rng);
+            const sampled = sampleWithProb(proposal, if (self.dflash_proposal == .point_mass) 0 else temp, 1, 0, rng);
             token.* = sampled.tok;
             predecessor = token.*;
             confidence *= sampled.p;
@@ -229,20 +229,21 @@ pub const SpecEngine = struct {
 
     /// Exact target distribution over the GPU Top-128 shortlist.
     ///
-    /// Softmax(val / temp), truncated by nucleus (top_p) and renormalized. The
-    /// returned `cut` is the number of retained rows in `probs`. Greedy decoding
-    /// is represented as a point mass on the argmax so rejection sampling stays
-    /// bit-identical to the old exact-match path when temp <= 0.
-    fn top128Distribution(top: *const eng.Top128Result, temp: f32, top_p: f32, probs: *[128]f32) usize {
+    /// Truncates to `top_k` (`0` = all 128), computes Softmax(val / temp),
+    /// truncates by nucleus (`top_p`), and renormalizes. Greedy decoding is
+    /// represented as a point mass on the argmax so rejection sampling stays
+    /// bit-identical when temp <= 0.
+    fn top128Distribution(top: *const eng.Top128Result, temp: f32, top_p: f32, top_k: u32, probs: *[128]f32) usize {
         if (temp <= 1e-4) {
             @memset(probs, 0.0);
             probs[0] = 1.0;
             return 1;
         }
+        const k_limit: usize = if (top_k > 0 and top_k < 128) @intCast(top_k) else 128;
         const max_v = top.val[0];
         var sum: f32 = 0.0;
         var count: usize = 0;
-        for (0..128) |i| {
+        for (0..k_limit) |i| {
             if (top.val[i] == -std.math.inf(f32)) break;
             const p = @exp((top.val[i] - max_v) / temp);
             probs[i] = p;
@@ -278,7 +279,7 @@ pub const SpecEngine = struct {
     fn truncateProposal(top: *eng.Top128Result, temp: f32) void {
         if (temp <= 1e-4) return;
         var probs: [128]f32 = undefined;
-        var cut = top128Distribution(top, temp, 0.80, &probs);
+        var cut = top128Distribution(top, temp, 0.80, 0, &probs);
         const threshold = probs[0] * 0.10;
         while (cut > 1 and probs[cut - 1] < threshold) cut -= 1;
         @memset(top.val[cut..], -std.math.inf(f32));
@@ -288,11 +289,11 @@ pub const SpecEngine = struct {
     /// The FULL proposal distribution is required: for a deterministic draft
     /// q(draft)=1 zeroes the draft's mass; for a DFlash 2 draft the whole q
     /// shortlist is subtracted, which is what makes the sampler lossless.
-    fn sampleTop128Residual(top: *const eng.Top128Result, q_top: *const eng.Top128Result, temp: f32, top_p: f32, rng: *std.Random.DefaultPrng) i32 {
+    fn sampleTop128Residual(top: *const eng.Top128Result, q_top: *const eng.Top128Result, temp: f32, top_p: f32, top_k: u32, rng: *std.Random.DefaultPrng) i32 {
         var p: [128]f32 = undefined;
-        const cut = top128Distribution(top, temp, top_p, &p);
+        const cut = top128Distribution(top, temp, top_p, top_k, &p);
         var q: [128]f32 = undefined;
-        const q_cut = top128Distribution(q_top, temp, 1, &q);
+        const q_cut = top128Distribution(q_top, temp, 1, 0, &q);
         var total: f32 = 0.0;
         for (0..cut) |i| {
             var w = p[i];
@@ -315,8 +316,8 @@ pub const SpecEngine = struct {
     }
 
     /// Probability the proposal assigns to `token` (q(draft) for acceptance).
-    fn proposalProb(q_top: *const eng.Top128Result, temp: f32, top_p: f32, token: i32, scratch: *[128]f32) f32 {
-        const cut = top128Distribution(q_top, temp, top_p, scratch);
+    fn proposalProb(q_top: *const eng.Top128Result, temp: f32, top_p: f32, top_k: u32, token: i32, scratch: *[128]f32) f32 {
+        const cut = top128Distribution(q_top, temp, top_p, top_k, scratch);
         for (0..cut) |i| {
             if (q_top.idx[i] == token) return scratch[i];
         }
@@ -355,9 +356,9 @@ pub const SpecEngine = struct {
         return p_d >= gate.floor and p_d >= gate.rel_floor;
     }
 
-    /// Sample a token from GPU Top-128 candidates (exact greedy when temp <= 0, temperature + top_p otherwise).
-    pub fn sampleTop128(top: *const eng.Top128Result, temp: f32, top_p: f32, rng: *std.Random.DefaultPrng) i32 {
-        return SpecEngine.sampleWithProb(top, temp, top_p, rng).tok;
+    /// Sample a token from GPU Top-128 candidates (exact greedy when temp <= 0, temperature + top_k + top_p otherwise).
+    pub fn sampleTop128(top: *const eng.Top128Result, temp: f32, top_p: f32, top_k: u32, rng: *std.Random.DefaultPrng) i32 {
+        return SpecEngine.sampleWithProb(top, temp, top_p, top_k, rng).tok;
     }
 
     pub const SamplingConstraints = struct {
@@ -377,9 +378,9 @@ pub const SpecEngine = struct {
     };
 
     /// Sample and return both the token and its exact proposal probability q(tok).
-    fn sampleWithProb(top: *const eng.Top128Result, temp: f32, top_p: f32, rng: *std.Random.DefaultPrng) struct { tok: i32, p: f32 } {
+    fn sampleWithProb(top: *const eng.Top128Result, temp: f32, top_p: f32, top_k: u32, rng: *std.Random.DefaultPrng) struct { tok: i32, p: f32 } {
         var probs: [128]f32 = undefined;
-        const cut = top128Distribution(top, temp, top_p, &probs);
+        const cut = top128Distribution(top, temp, top_p, top_k, &probs);
         var r = rng.random().float(f32);
         for (0..cut) |i| {
             r -= probs[i];
@@ -388,7 +389,7 @@ pub const SpecEngine = struct {
         return .{ .tok = top.idx[0], .p = probs[0] };
     }
 
-    fn verifyTree(self: *SpecEngine, tree: *const DraftTree, pos: usize, opts: eng.ForwardOpts, temp: f32, top_p: f32, rng: *std.Random.DefaultPrng, constraints: SamplingConstraints, out: *[eng.MAX_DECODE_M]i32) !usize {
+    fn verifyTree(self: *SpecEngine, tree: *const DraftTree, pos: usize, opts: eng.ForwardOpts, temp: f32, top_p: f32, top_k: u32, rng: *std.Random.DefaultPrng, constraints: SamplingConstraints, out: *[eng.MAX_DECODE_M]i32) !usize {
         var positions: [8]i32 = undefined;
         for (&positions, tree.depths) |*p, depth| p.* = @intCast(pos + depth);
         var top: [8]eng.Top128Result = undefined;
@@ -411,9 +412,9 @@ pub const SpecEngine = struct {
                 const proposal = &tree.proposals[parent];
                 const draft = tree.tokens[child];
                 var scratch: [128]f32 = undefined;
-                const q_d = proposalProb(proposal, temp, 1, draft, &scratch);
+                const q_d = proposalProb(proposal, temp, 1, 0, draft, &scratch);
                 var p_probs: [128]f32 = undefined;
-                const p_cut = top128Distribution(p, temp, top_p, &p_probs);
+                const p_cut = top128Distribution(p, temp, top_p, top_k, &p_probs);
                 var p_d: f32 = 0.0;
                 for (0..p_cut) |i| {
                     if (p.idx[i] == draft) {
@@ -431,10 +432,10 @@ pub const SpecEngine = struct {
                     break :sample draft;
                 }
                 break :sample if (relaxed)
-                    sampleTop128(p, temp, top_p, rng)
+                    sampleTop128(p, temp, top_p, top_k, rng)
                 else
-                    sampleTop128Residual(p, proposal, temp, top_p, rng);
-            } else sampleTop128(p, temp, top_p, rng);
+                    sampleTop128Residual(p, proposal, temp, top_p, top_k, rng);
+            } else sampleTop128(p, temp, top_p, top_k, rng);
             out[count] = token;
             if (std.mem.indexOfScalar(i32, constraints.boundaries, token) != null) break;
 
@@ -466,6 +467,7 @@ pub const SpecEngine = struct {
         opts: eng.ForwardOpts,
         temp: f32,
         top_p: f32,
+        top_k: u32,
         rng: *std.Random.DefaultPrng,
         limit: usize,
         constraints: SamplingConstraints,
@@ -486,7 +488,7 @@ pub const SpecEngine = struct {
             const branch = self.draft_tree and self.dflash_proposal != .point_mass and auto and block_chain == 7 and temp > 1e-4 and self.tree_timing.tryDraft();
             k_got = try self.draftDflash(last_tok, cur_pos, draft[0..block_chain], q_slots[0..block_chain], temp, rng, auto, if (branch) &tree else null);
             if (tree) |*proposals| {
-                const count = try self.verifyTree(proposals, cur_pos, opts, temp, top_p, rng, constraints, out_tokens);
+                const count = try self.verifyTree(proposals, cur_pos, opts, temp, top_p, top_k, rng, constraints, out_tokens);
                 const ms = @as(f64, @floatFromInt(started.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds)) / 1e6;
                 const linear_ms = if (self.block_timing.samples >= 4)
                     self.block_timing.work_ms / self.block_timing.emitted
@@ -510,7 +512,7 @@ pub const SpecEngine = struct {
             fopts.record_draft = fopts.record_draft and self.draft_depth != 0;
             try self.engine.forward(&tids, &pss, fopts, &top);
             constraints.filter(&top[0]);
-            out_tokens[0] = sampleTop128(&top[0], temp, top_p, rng);
+            out_tokens[0] = sampleTop128(&top[0], temp, top_p, top_k, rng);
             if (auto) {
                 const elapsed = started.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds;
                 self.plain_ms += 0.25 * (@as(f64, @floatFromInt(elapsed)) / 1e6 - self.plain_ms);
@@ -539,13 +541,6 @@ pub const SpecEngine = struct {
         self.verify_ns += verify_start.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds;
         self.verify_calls += 1;
 
-        // Leviathan et al. lossless speculative sampling at ANY temperature.
-        //
-        // `tops` are the LoopCD-rescored target logits, so p already includes
-        // the looped-transformer boost. Accept draft d with probability
-        // min(1, p(d)/q(d)); on rejection draw the bonus from norm(max(0, p-q)).
-        // RAD-1 drafts are deterministic (q=1 -> accept with p(d), zero the
-        // draft in the residual). DFlash 2 stores its proposal for each slot.
         var accepted: usize = 0;
         var bonus_tok: i32 = 0;
         var accepted_boundary = false;
@@ -555,8 +550,8 @@ pub const SpecEngine = struct {
             constraints.filter(&tops[accepted]);
             const d = draft[accepted];
             const q_top = &q_slots[accepted];
-            const q_d = SpecEngine.proposalProb(q_top, temp, 1, d, &q_probs);
-            const cut = top128Distribution(&tops[accepted], temp, top_p, &probs);
+            const q_d = SpecEngine.proposalProb(q_top, temp, 1, 0, d, &q_probs);
+            const cut = top128Distribution(&tops[accepted], temp, top_p, top_k, &probs);
             var p_d: f32 = 0.0;
             for (0..cut) |i| {
                 if (tops[accepted].idx[i] == d) {
@@ -574,19 +569,17 @@ pub const SpecEngine = struct {
                     break;
                 }
             } else {
-                // Relaxed mode samples the bonus from plain nucleus-filtered p
-                // (the p-q residual only exists for lossless Leviathan).
                 bonus_tok = if (relaxed)
-                    sampleTop128(&tops[accepted], temp, top_p, rng)
+                    sampleTop128(&tops[accepted], temp, top_p, top_k, rng)
                 else
-                    SpecEngine.sampleTop128Residual(&tops[accepted], q_top, temp, top_p, rng);
+                    SpecEngine.sampleTop128Residual(&tops[accepted], q_top, temp, top_p, top_k, rng);
                 break;
             }
         }
         const emitted = accepted + @as(usize, @intFromBool(!accepted_boundary));
         if (accepted == k_got and !accepted_boundary) {
             constraints.filter(&tops[k_got]);
-            bonus_tok = sampleTop128(&tops[k_got], temp, top_p, rng);
+            bonus_tok = sampleTop128(&tops[k_got], temp, top_p, top_k, rng);
         } else {
             // Keep the last emitted token pending for the next decode step.
             try self.engine.rollbackShortConv(emitted - 1);
@@ -627,19 +620,28 @@ test "an excluded thinking opener cannot be sampled from target logits or the dr
     const proposal = SpecEngine.pointMass(opener);
     var rng = std.Random.DefaultPrng.init(42);
     var scratch: [128]f32 = undefined;
-    try std.testing.expectEqual(@as(i32, 20), SpecEngine.sampleTop128(&target, 0, 1, &rng));
-    try std.testing.expectEqual(@as(f32, 0), SpecEngine.proposalProb(&target, 0.6, 1, opener, &scratch));
+    try std.testing.expectEqual(@as(i32, 20), SpecEngine.sampleTop128(&target, 0, 1, 64, &rng));
+    try std.testing.expectEqual(@as(f32, 0), SpecEngine.proposalProb(&target, 0.6, 1, 64, opener, &scratch));
     for (0..128) |_| {
-        const token = SpecEngine.sampleTop128Residual(&target, &proposal, 0.6, 1, &rng);
+        const token = SpecEngine.sampleTop128Residual(&target, &proposal, 0.6, 1, 64, &rng);
         try std.testing.expect(token == 20 or token == 30);
     }
+}
+
+test "top_k filtering truncates candidates before softmax and renormalization" {
+    const target = makeTop(.{ 10, 20, 30 }, .{ 0.5, 0.3, 0.2 });
+    var probs: [128]f32 = undefined;
+    const cut = SpecEngine.top128Distribution(&target, 1.0, 1.0, 2, &probs);
+    try std.testing.expectEqual(@as(usize, 2), cut);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5 / 0.8), probs[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3 / 0.8), probs[1], 1e-5);
 }
 
 test "speculative rejection sampling reproduces the target distribution (deterministic q=1)" {
     const target = makeTop(.{ 10, 20, 30 }, .{ 0.5, 0.3, 0.2 });
     const q_top = SpecEngine.pointMass(10); // greedy draft: q(draft)=1
     var scratch: [128]f32 = undefined;
-    const q_d = SpecEngine.proposalProb(&q_top, 1.0, 1.0, 10, &scratch);
+    const q_d = SpecEngine.proposalProb(&q_top, 1.0, 1.0, 0, 10, &scratch);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), q_d, 1e-5);
 
     var rng = std.Random.DefaultPrng.init(1234);
@@ -649,7 +651,7 @@ test "speculative rejection sampling reproduces the target distribution (determi
         const got = if (SpecEngine.acceptDraft(0.5, q_d, &rng))
             10
         else
-            SpecEngine.sampleTop128Residual(&target, &q_top, 1.0, 1.0, &rng);
+            SpecEngine.sampleTop128Residual(&target, &q_top, 1.0, 1.0, 64, &rng);
         counts[
             switch (got) {
                 10 => 0,
@@ -677,18 +679,18 @@ test "full and truncated proposals reproduce the target nucleus" {
         var scratch: [128]f32 = undefined;
         if (truncated) {
             SpecEngine.truncateProposal(&q_top, temp);
-            try std.testing.expectEqual(@as(f32, 0), SpecEngine.proposalProb(&q_top, temp, 1, 40, &scratch));
+            try std.testing.expectEqual(@as(f32, 0), SpecEngine.proposalProb(&q_top, temp, 1, 0, 40, &scratch));
         }
         var rng = std.Random.DefaultPrng.init(4321);
         var counts = [3]usize{ 0, 0, 0 };
         const N: usize = 60000;
         for (0..N) |_| {
-            const draft = SpecEngine.sampleWithProb(&q_top, temp, 1, &rng);
-            const p_d = SpecEngine.proposalProb(&target, temp, top_p, draft.tok, &scratch);
+            const draft = SpecEngine.sampleWithProb(&q_top, temp, 1, 0, &rng);
+            const p_d = SpecEngine.proposalProb(&target, temp, top_p, 64, draft.tok, &scratch);
             const got = if (SpecEngine.acceptDraft(p_d, draft.p, &rng))
                 draft.tok
             else
-                SpecEngine.sampleTop128Residual(&target, &q_top, temp, top_p, &rng);
+                SpecEngine.sampleTop128Residual(&target, &q_top, temp, top_p, 64, &rng);
             counts[
                 switch (got) {
                     10 => 0,
@@ -712,7 +714,7 @@ test "DFlash 2 min-p removes low-probability tokens within the nucleus" {
     }
     SpecEngine.truncateProposal(&top, 1);
     var probs: [128]f32 = undefined;
-    try std.testing.expectEqual(@as(usize, 1), SpecEngine.top128Distribution(&top, 1, 1, &probs));
+    try std.testing.expectEqual(@as(usize, 1), SpecEngine.top128Distribution(&top, 1, 1, 0, &probs));
     try std.testing.expectEqual(@as(f32, 1), probs[0]);
 }
 

@@ -27,7 +27,71 @@ typedef struct {
     int kv_tokens_per_page;
     int tree_active;
     uchar tree_masks[8];
+    int use_dc_mean;
+    float think_steer_scale;
+    int think_end_msg_id;
+    int think_text_id;
+    int think_tool_json_id;
+    int think_tool_text_id;
 } StepState;
+
+inline float wg_max16(float v, local float* sh) {
+    int sg = (int)get_local_id(0) >> 4;
+    int lane = (int)get_local_id(0) & 15;
+    int nsg = (int)get_local_size(0) >> 4;
+    float s = sub_group_reduce_max(v);
+    if (lane == 0) sh[sg] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float r = (lane < nsg) ? sh[lane] : -1e30f;
+    float tot = sub_group_reduce_max(r);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return tot;
+}
+
+// Deterministic per-(global_layer, kv_head, dim) Rademacher sign in {-1.0f, +1.0f}
+// so Q_orth = H_128 * D is strictly orthogonal (from Eriskii/erisinky).
+inline float rademacher_sign(uint slot, uint g, uint d) {
+    uint h = (slot * 2654435761u) ^ (g * 2246822519u) ^ (d * 3266489917u);
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    return (h & 1u) ? -1.0f : 1.0f;
+}
+
+// Exact normalized 128-point Walsh-Hadamard transform over 128 threads (8 SG16s).
+// Symmetric & self-inverse: H_128^T = H_128, H_128 * H_128 = I.
+inline float wht128_wg128(float x, int tid, local float* sh) {
+    int sg = tid >> 4;
+    int lane = tid & 15;
+    float o;
+    o = intel_sub_group_shuffle_xor(x, 1); x = (lane & 1) ? (o - x) : (x + o);
+    o = intel_sub_group_shuffle_xor(x, 2); x = (lane & 2) ? (o - x) : (x + o);
+    o = intel_sub_group_shuffle_xor(x, 4); x = (lane & 4) ? (o - x) : (x + o);
+    o = intel_sub_group_shuffle_xor(x, 8); x = (lane & 8) ? (o - x) : (x + o);
+    sh[tid] = x;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float v0 = sh[0 * 16 + lane], v1 = sh[1 * 16 + lane];
+    float v2 = sh[2 * 16 + lane], v3 = sh[3 * 16 + lane];
+    float v4 = sh[4 * 16 + lane], v5 = sh[5 * 16 + lane];
+    float v6 = sh[6 * 16 + lane], v7 = sh[7 * 16 + lane];
+    float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
+    float a4 = v4 + v5, a5 = v4 - v5, a6 = v6 + v7, a7 = v6 - v7;
+    float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+    float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+    float r;
+    switch (sg) {
+        case 0: r = b0 + b4; break;
+        case 1: r = b1 + b5; break;
+        case 2: r = b2 + b6; break;
+        case 3: r = b3 + b7; break;
+        case 4: r = b0 - b4; break;
+        case 5: r = b1 - b5; break;
+        case 6: r = b2 - b6; break;
+        default: r = b3 - b7; break;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return r * 0.08838834764831845f;
+}
 
 inline int first_tree_row(uint mask) {
     return 31 - clz(mask & (0u - mask));
@@ -920,11 +984,14 @@ SG16 kernel void relpos_gqa_batched_decode_sg16(
         // slices_per_wg == 1: 8 SGs cooperate on one 8-key tile (24x reuse).
         if (tid < 8) { lo_slm[tid] = 0x3fffffff; hi_slm[tid] = 0; }
         barrier(CLK_LOCAL_MEM_FENCE);
-        lo_slm[sg] = a & ~7;
-        hi_slm[sg] = b;
+        if (active && a < b) {
+            lo_slm[sg] = a & ~7;
+            hi_slm[sg] = b;
+        }
         barrier(CLK_LOCAL_MEM_FENCE);
         int k_lo = lo_slm[0], k_hi = hi_slm[0];
         for (int j = 1; j < 8; ++j) { k_lo = min(k_lo, lo_slm[j]); k_hi = max(k_hi, hi_slm[j]); }
+        if (k_lo >= k_hi) k_lo = k_hi;
 
         for (int t_base = k_lo; t_base < k_hi; t_base += 8) {
             if (!tree_mode) {
@@ -1155,8 +1222,8 @@ kernel void relpos_gqa_merge_decode(
     size_t query = get_group_id(0) * INK_NH + get_group_id(1);
     int d = (int)get_local_id(0);
     global const float* src = partials + query * parts * (INK_HD + 2);
-    local float scale[32];
-    const int n_parts = min(parts, 32);
+    local float scale[64];
+    const int n_parts = min(parts, 64);
 
     if (d == 0) {
         float hi = -1e30f;
@@ -1217,32 +1284,36 @@ SG16 kernel void router_topk8_sg16(
             sum += pw[k];
             sh_s[bi] = -1e30f;
         }
-        // ---- Turbo Fast: per-token deterministic cumulative-mass prune ----
-        // S8 = sum of normalized top-8; keep smallest k with cumulative share
-        // >= tau (and per-slot >= min_rel*S8), clamped k in [min_k, 8]. Per-token
-        // (M=1 and M=8 identical); no batch-dependent decisions. Dropped slots
-        // -> expert_id=-1 + weight 0; kept renormalized so sum == S8.
+        // ---- WS3P: Stage-Differential Batch-Invariant Routing [m85, tk2, m70, m75, m85] ----
+        // Matches erisinky's flagship WS3P with decoupled geometric renorm (damp=50%).
+        // 100% per-token batch-invariant (M=1 == M=8 bit-exact).
         int kk = keep;
+        float denom = sum;
         if (turbo != 0) {
             float S8 = sum;
-            float tau = 0.78f, min_rel = 0.045f;
-            int min_k = 2, max_k = 8;
-            if (visit < 6) { tau = 0.85f; min_k = 3; }       // Prelude 0..5
-            else { tau = 0.77f; min_k = 2; }                 // Core/Coda 6..47
-            float thresh = min_rel * S8;
-            float acc = 0.0f;
+            int k_cap = 8;
+            int min_k = 3;
+            float mass_frac = 0.85f;
+            if (visit < 6) { k_cap = 8; min_k = 3; mass_frac = 0.85f; }       // Stage 0: Prelude 0..5
+            else if (visit < 18) { k_cap = 2; min_k = 2; mass_frac = 0.0f; }  // Stage 1: Core Pass-0 6..17 (tk2)
+            else if (visit < 30) { k_cap = 8; min_k = 2; mass_frac = 0.70f; } // Stage 2: Core Pass-1 18..29
+            else if (visit < 42) { k_cap = 8; min_k = 2; mass_frac = 0.75f; } // Stage 3: Core Pass-2 30..41
+            else { k_cap = 8; min_k = 3; mass_frac = 0.85f; }                 // Stage 4: Coda 42..47
             int k = 0;
-            for (; k < 8; ++k) {
-                if (k >= min_k && acc >= tau * S8) break;
-                if (k >= min_k && pw[k] < thresh) break;
-                acc += pw[k];
+            if (mass_frac > 0.0f) {
+                float acc = 0.0f;
+                float thr = mass_frac * S8;
+                for (; k < k_cap; ++k) {
+                    if (k >= min_k && acc >= thr) break;
+                    acc += pw[k];
+                }
+                kk = k < min_k ? min_k : k;
+            } else {
+                kk = k_cap;
             }
-            kk = k < min_k ? min_k : (k > 8 ? 8 : k);
-            // renormalize kept to preserve exact residual scale (sum == S8)
-            float kept = 0.0f;
-            for (int i = 0; i < kk; ++i) kept += pw[i];
-            float scale = S8 / (kept + 1e-20f);
-            for (int i = 0; i < kk; ++i) pw[i] *= scale;
+            float wsum_eff = 0.0f;
+            for (int i = 0; i < kk; ++i) wsum_eff += pw[i];
+            denom = (wsum_eff > 1e-20f) ? sqrt(wsum_eff * fmax(S8, wsum_eff)) : wsum_eff;
         } else if (kk < 8) {
             bool dropped[8] = { false, false, false, false, false, false, false, false };
             for (int drop = kk; drop < 8; ++drop) {
@@ -1261,9 +1332,10 @@ SG16 kernel void router_topk8_sg16(
                 pw[dst++] = pw[k];
             }
             kk = dst;
+            denom = sum;
         }
         int nk = turbo != 0 ? kk : (kk < keep ? kk : keep);
-        float inv = route_scale / (sum + 1e-20f);
+        float inv = route_scale / (denom + 1e-20f);
         for (int k = 0; k < 8; ++k) {
             topk_idx[(ulong)m * 8 + k] = k < nk ? sel[k] : -1;
             topk_w[(ulong)m * 8 + k] = k < nk ? pw[k] * inv : 0.0f;
@@ -1992,178 +2064,710 @@ SG16 kernel void loopcd_snap_sg16(
     if (i < N) dst[i] = src[i];
 }
 
-// ===================== Sparse 200K (Quest block min/max) =====================
-#define QUEST_BLK 64
-#define QUEST_MAX_BLOCKS 3125
-#define QUEST_NKV 8
-#define QUEST_HD 128
+// ===================== WHT-KV4 + WHT-2bit-Sketch + Centroids + L17-Coda =====================
+// Ported from Eriskii/erisinky (GPL-3.0-or-later) and adapted for Intel Xe2 SG16.
+// Global KV per-token layout (GLOBAL_KV_TOK_BYTES = 1056 B, 16-byte aligned!):
+//   [   0 ..  511]: K_nibbles[8][16 uint32]  (512 B: 8 KV heads x 128 4-bit symmetric [-7..+7]+8)
+//   [ 512 .. 1023]: V_nibbles[8][16 uint32]  (512 B: 8 KV heads x 128 4-bit symmetric [-7..+7]+8)
+//   [1024 .. 1039]: K_scales[8] (ushort fp16, 16 B)
+//   [1040 .. 1055]: V_scales[8] (ushort fp16, 16 B)
+#define GLOBAL_KV_TOK_BYTES 1056ul
+#define WHT_PAGE_TOKS 64
+#define WHT_MAX_PAGES 3125
+#define WHT_MASK_WORDS 100
+#define WHT_NKV 8
+#define WHT_HD 128
+#define WHT_NSUB 8
 
-inline void quest_read_k(global const uchar* tok, int kv, int d, float* kval) {
-    int blk = d >> 5, sub = d & 31;
-    global const uchar* kt = tok + (ulong)kv * 136ul + blk * 34;
-    ushort kbits = (ushort)kt[0] | ((ushort)kt[1] << 8);
-    float ksc = (float)as_half(kbits);
-    *kval = e4m3_to_f32((uint)kt[2 + sub]) * ksc;
+constant float LM2_VAL[4] = {
+    -1.5104176f, -0.45278004f, 0.45278004f, 1.5104176f
+};
+
+typedef struct __attribute__((aligned(16))) {
+    uint k_sk[8][8];   // 256 B: 8 sub-blocks (8 tok each) x 32 B WHT-2bit Lloyd-Max sketches
+    uint k_mean4[16];  //  64 B: page K mean centroid (WHT-4bit symmetric, 8 nibbles/uint32)
+    uint v_mean4[16];  //  64 B: page V mean centroid (WHT-4bit symmetric, 8 nibbles/uint32)
+    ushort sc_sk[8];   //  16 B: FP16 RMS scales for the 8 sub-block sketches
+    ushort sc_kmean;   //   2 B: FP16 max/7 scale for k_mean4
+    ushort sc_vmean;   //   2 B: FP16 max/7 scale for v_mean4
+    uint count;        //   4 B: active token count in page (<= 64)
+    uint pad0;         //   4 B
+    uint pad1;         //   4 B
+} KvPageWht2;          // 416 bytes exact!
+
+// A. Compute per-head clipped key DC mean [8][8][128] FP16 from first n_cal tokens at pos0 == 0.
+// Grid: (INK_NKV, 1, 1), Local: 128 (1 dim per thread).
+SG16 kernel void compute_k_dc_mean_sg16(
+    global const float* k_in,
+    global ushort* k_dc_mean,
+    int global_idx,
+    int n_cal)
+{
+    local float sh[8];
+    int kh = (int)get_group_id(0);
+    int tid = (int)get_local_id(0);
+    float acc = 0.0f;
+    for (int t = 0; t < n_cal; ++t) {
+        float kv = k_in[((ulong)t * INK_NKV + kh) * INK_HD + tid];
+        float kss = wg_sum16(kv * kv, sh);
+        float kfac = fmin(1.0f, 22.627416997969522f / (sqrt(kss) + 1e-6f));
+        acc += kv * kfac;
+    }
+    float mu = acc / (float)(n_cal > 0 ? n_cal : 1);
+    k_dc_mean[((ulong)global_idx * INK_NKV + kh) * INK_HD + tid] = as_ushort((half)mu);
 }
 
-inline ushort half_bits(float f) { return as_ushort(convert_half(f)); }
-
-// Recompute k_min/k_max for one 64-token block on one Global layer/kv_head.
-SG16 kernel void kv_bounds_update_sg16(
-    global const StepState* st, global uchar* k_bounds,
-    int global_idx, int static_total, int tpp, int dirty_start)
+// B. Global-layer Q/R L2 Clip + Log-Position Tau + Sink-Exact DC Bias + Orthogonal WHT-128(D * q).
+// Grid: (m, INK_NH, 1), Local: 128.
+SG16 kernel void qr_clip_tau_wht_sg16(
+    global float* q_buf,
+    global const float* q_scale,
+    global float* r_buf,
+    global const float* r_scale,
+    global float* sinks_buf,
+    global const ushort* k_dc_mean,
+    global const StepState* st,
+    int global_idx)
 {
+    local float sh[8];
+    local float wht_sh[128];
+    int m = (int)get_group_id(0);
+    int h = (int)get_group_id(1);
+    int tid = (int)get_local_id(0);
+    if (m >= st->m) return;
+
+    int pos = st->positions[m];
+    float r_pos = (float)(pos + 1) * (1.0f / 8192.0f);
+    float tau = 1.0f + 0.1f * log(fmax(1.0f, r_pos));
+
+    global float* qp = q_buf + ((ulong)m * INK_NH + h) * INK_HD;
+    float qv = qp[tid] * q_scale[h * INK_HD + tid];
+    float qss = wg_sum16(qv * qv, sh);
+    float qfac = fmin(1.0f, 22.627416997969522f / (sqrt(qss) + 1e-6f)) * tau;
+    float qf = qv * qfac;
+
+    int kh = h / 3;
+    if (st->use_dc_mean != 0) {
+        float mu = (float)as_half(k_dc_mean[((ulong)global_idx * INK_NKV + kh) * INK_HD + tid]);
+        float dc_dot = wg_sum16(qf * mu, sh) * 0.08838834764831845f;
+        if (tid == 0) sinks_buf[(ulong)m * INK_NH + h] -= dc_dot;
+    }
+
+    float sign = rademacher_sign((uint)global_idx, (uint)kh, (uint)tid);
+    qp[tid] = wht128_wg128(sign * qf, tid, wht_sh);
+
+    float rv = 0.0f;
+    if (tid < 16) rv = r_buf[((ulong)m * INK_NH + h) * INK_DREL + tid] * r_scale[h * INK_DREL + tid];
+    float rss = sub_group_reduce_add(rv * rv);
+    if (tid < 16) {
+        float rfac = fmin(1.0f, 8.0f / (sqrt(rss) + 1e-6f)) * tau;
+        r_buf[((ulong)m * INK_NH + h) * INK_DREL + tid] = rv * rfac;
+    }
+}
+
+// C. Global-layer DC-Centered Orthogonal WHT-KV4 Paged Store (1056 B/tok -> 15,887 tok/page!).
+// Grid: (m, INK_NKV, 1), Local: 128.
+SG16 kernel void kv_store_wht4_paged_sg16(
+    global const float* k_in,
+    global const float* v_in,
+    global const ushort* k_dc_mean,
+    global const StepState* st,
+    int global_idx)
+{
+    local float sh[8];
+    local float wht_sh[128];
+    int m = (int)get_group_id(0);
+    int kh = (int)get_group_id(1);
+    int tid = (int)get_local_id(0);
+    if (m >= st->m) return;
+
+    float kv = k_in[((ulong)m * INK_NKV + kh) * INK_HD + tid];
+    float kss = wg_sum16(kv * kv, sh);
+    float kfac = fmin(1.0f, 22.627416997969522f / (sqrt(kss) + 1e-6f));
+    float kn = kv * kfac;
+    if (st->use_dc_mean != 0) {
+        kn -= (float)as_half(k_dc_mean[((ulong)global_idx * INK_NKV + kh) * INK_HD + tid]);
+    }
+
+    float vv = v_in[((ulong)m * INK_NKV + kh) * INK_HD + tid];
+    float vss = wg_sum16(vv * vv, sh);
+    float vfac = rsqrt(vss / (float)INK_HD + INK_RMS_EPS);
+    float vn = vv * vfac;
+
+    float sign = rademacher_sign((uint)global_idx, (uint)kh, (uint)tid);
+    float kr = wht128_wg128(sign * kn, tid, wht_sh);
+    float vr = wht128_wg128(sign * vn, tid, wht_sh);
+
+    float kamax = wg_max16(fabs(kr), sh);
+    float vamax = wg_max16(fabs(vr), sh);
+    ushort ksc_u = as_ushort((half)fmax(kamax / 7.0f, 1e-7f));
+    ushort vsc_u = as_ushort((half)fmax(vamax / 7.0f, 1e-7f));
+    float ksc = (float)as_half(ksc_u);
+    float vsc = (float)as_half(vsc_u);
+
+    uint qk = (uint)(clamp((int)rint(kr / ksc), -7, 7) + 8);
+    uint qv = (uint)(clamp((int)rint(vr / vsc), -7, 7) + 8);
+    uint wk = qk << ((tid & 7) * 4);
+    uint wv = qv << ((tid & 7) * 4);
+    wk |= intel_sub_group_shuffle_xor(wk, 1);
+    wk |= intel_sub_group_shuffle_xor(wk, 2);
+    wk |= intel_sub_group_shuffle_xor(wk, 4);
+    wv |= intel_sub_group_shuffle_xor(wv, 1);
+    wv |= intel_sub_group_shuffle_xor(wv, 2);
+    wv |= intel_sub_group_shuffle_xor(wv, 4);
+
+    int pos = st->tree_active ? st->pos0 + m : st->positions[m];
+    int tpp = st->kv_tokens_per_page;
+    int pg = pos / tpp;
+    int off = pos - pg * tpp;
+    global uchar* tok_base = (global uchar*)(st->kv_page_ptrs[global_idx][pg]) + (ulong)off * GLOBAL_KV_TOK_BYTES;
+    global uint* k_dst = (global uint*)(tok_base + (ulong)kh * 64ul);
+    global uint* v_dst = (global uint*)(tok_base + 512ul + (ulong)kh * 64ul);
+    if ((tid & 7) == 0) {
+        k_dst[tid >> 3] = wk;
+        v_dst[tid >> 3] = wv;
+    }
+    if (tid == 0) {
+        ((global ushort*)(tok_base + 1024ul))[kh] = ksc_u;
+        ((global ushort*)(tok_base + 1040ul))[kh] = vsc_u;
+    }
+}
+
+// D. Dense WHT-KV4 Batched Decode Attention (M=1..12 + tree verify; 2x less VRAM bandwidth than FP8!).
+// Always writes WHT-domain partials [m, NH, n_parts, HD+2]; merged + inverse-WHT'd by relpos_gqa_merge_decode_wht.
+SG16 kernel void relpos_gqa_wht4_decode_sg16(
+    global const float* q_buf,
+    global const float* r_buf,
+    global const float* rel_proj_pad,
+    global const float* sinks_buf,
+    global const StepState* st,
+    int global_idx,
+    int rel_extent,
+    global const uchar* staged_kv,
+    global float* partials,
+    int row_stride,
+    int n_parts)
+{
+    local uint k_slm[8][16];
+    local uint v_slm[8][16];
+    local float ksc_slm[8];
+    local float vsc_slm[8];
+    local int lo_slm[8], hi_slm[8];
+
+    int kv_head = (int)get_group_id(0);
+    int wg_part = (int)get_group_id(1);
+    int tid = (int)get_local_id(0);
+    int sg = tid >> 4;
+    int lane = tid & 15;
+    int b_idx = lane * 8;
+    int slices = 8 / row_stride;
+    int local_slice = sg / row_stride;
+    int row = sg % row_stride + (int)get_group_id(2) * 8;
+    int part = wg_part * slices + local_slice;
+    int parts = n_parts;
+    int m_rows = st->m;
+    bool packed = slices > 1;
+    bool active = (row < m_rows) && (part < parts);
+    bool tree_mode = st->tree_active != 0;
+    const float scale = 0.08838834764831845f;
+
+    float q[3][8], o[3][8], mi[3], li[3], rl[3], fb[3];
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        for (int u = 0; u < 8; ++u) { q[h][u] = 0.0f; o[h][u] = 0.0f; }
+        mi[h] = -1e30f; li[h] = 0.0f; fb[h] = 0.0f; rl[h] = 0.0f;
+        if (active) {
+            int head = kv_head * 3 + h;
+            global const float* qp = q_buf + ((ulong)row * INK_NH + (ulong)head) * INK_HD + b_idx;
+            for (int u = 0; u < 8; ++u) q[h][u] = qp[u] * scale;
+            if (part == 0) { mi[h] = sinks_buf[row * INK_NH + head]; li[h] = 1.0f; }
+            rl[h] = r_buf[((ulong)row * INK_NH + (ulong)head) * INK_DREL + lane];
+            int qpos = st->positions[row];
+            if (qpos >= rel_extent) {
+                global const float* rel_row = rel_proj_pad + (ulong)lane * 1025;
+                fb[h] = sub_group_reduce_add(rl[h] * rel_row[rel_extent]);
+            }
+        }
+    }
+
+    int qpos_s = active ? st->positions[row] : 0;
+    int ke = qpos_s + 1;
+    int plen = ((ke + parts * 16 - 1) / (parts * 16)) * 16;
+    int a = part * plen;
+    int b = min(ke, a + plen);
+    int tpp = st->kv_tokens_per_page;
+    global const ulong* global_pages = staged_kv != 0 ? (global const ulong*)staged_kv : st->kv_page_ptrs[global_idx];
+
+    if (packed) {
+        for (int tt = a; tt < b; ++tt) {
+            if (!active) continue;
+            int storage_pos = tt;
+            if (tree_mode) {
+                uint ancestors = st->tree_masks[row];
+                if (ancestors != 0 && tt >= st->pos0) {
+                    for (int depth = 0; depth < tt - st->pos0; ++depth) ancestors &= ancestors - 1u;
+                    storage_pos = st->pos0 + first_tree_row(ancestors);
+                }
+            }
+            int pg = storage_pos / tpp;
+            int off = storage_pos - pg * tpp;
+            global const uchar* tok = (global const uchar*)global_pages[pg] + (ulong)off * GLOBAL_KV_TOK_BYTES;
+            uint kw = ((global const uint*)(tok + (ulong)kv_head * 64ul))[lane];
+            uint vw = ((global const uint*)(tok + 512ul + (ulong)kv_head * 64ul))[lane];
+            float ksc = (float)as_half(((global const ushort*)(tok + 1024ul))[kv_head]);
+            float vsc = (float)as_half(((global const ushort*)(tok + 1040ul))[kv_head]);
+            float kf[8], vf[8];
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                kf[u] = (float)((int)((kw >> (u * 4)) & 0xFu) - 8) * ksc;
+                vf[u] = (float)((int)((vw >> (u * 4)) & 0xFu) - 8);
+            }
+            int dist = min(qpos_s - tt, rel_extent);
+            bool use_far = (qpos_s >= rel_extent && dist == rel_extent);
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                float dot = 0.0f;
+                for (int u = 0; u < 8; ++u) dot += q[h][u] * kf[u];
+                float sc = sub_group_reduce_add(dot);
+                sc += use_far ? fb[h] : sub_group_reduce_add(rl[h] * rel_proj_pad[(ulong)lane * 1025 + dist]);
+                float mn = fmax(mi[h], sc);
+                float corr = exp(mi[h] - mn);
+                float p = exp(sc - mn);
+                li[h] = li[h] * corr + p;
+                mi[h] = mn;
+                float pvs = p * vsc;
+                for (int u = 0; u < 8; ++u) o[h][u] = o[h][u] * corr + pvs * vf[u];
+            }
+        }
+    } else {
+        if (tid < 8) { lo_slm[tid] = 0x3fffffff; hi_slm[tid] = 0; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (active && a < b) {
+            lo_slm[sg] = a & ~7;
+            hi_slm[sg] = b;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        int k_lo = lo_slm[0], k_hi = hi_slm[0];
+        for (int j = 1; j < 8; ++j) { k_lo = min(k_lo, lo_slm[j]); k_hi = max(k_hi, hi_slm[j]); }
+        if (k_lo >= k_hi) k_lo = k_hi;
+
+        for (int t_base = k_lo; t_base < k_hi; t_base += 8) {
+            if (!tree_mode) {
+                int t = t_base + sg;
+                global const uchar* tok = (t < k_hi)
+                    ? ((global const uchar*)global_pages[t / tpp] + (ulong)(t % tpp) * GLOBAL_KV_TOK_BYTES)
+                    : (global const uchar*)global_pages[0];
+                k_slm[sg][lane] = ((global const uint*)(tok + (ulong)kv_head * 64ul))[lane];
+                v_slm[sg][lane] = ((global const uint*)(tok + 512ul + (ulong)kv_head * 64ul))[lane];
+                if (lane == 0) {
+                    ksc_slm[sg] = (float)as_half(((global const ushort*)(tok + 1024ul))[kv_head]);
+                    vsc_slm[sg] = (float)as_half(((global const ushort*)(tok + 1040ul))[kv_head]);
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            if (active) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    int tt = t_base + j;
+                    if (tt < a || tt >= b) continue;
+                    uint kw, vw;
+                    float ksc, vsc;
+                    if (tree_mode) {
+                        int storage_pos = tt;
+                        uint ancestors = st->tree_masks[row];
+                        if (ancestors != 0 && tt >= st->pos0) {
+                            for (int depth = 0; depth < tt - st->pos0; ++depth) ancestors &= ancestors - 1u;
+                            storage_pos = st->pos0 + first_tree_row(ancestors);
+                        }
+                        global const uchar* tok = (global const uchar*)global_pages[storage_pos / tpp] + (ulong)(storage_pos % tpp) * GLOBAL_KV_TOK_BYTES;
+                        kw = ((global const uint*)(tok + (ulong)kv_head * 64ul))[lane];
+                        vw = ((global const uint*)(tok + 512ul + (ulong)kv_head * 64ul))[lane];
+                        ksc = (float)as_half(((global const ushort*)(tok + 1024ul))[kv_head]);
+                        vsc = (float)as_half(((global const ushort*)(tok + 1040ul))[kv_head]);
+                    } else {
+                        kw = k_slm[j][lane];
+                        vw = v_slm[j][lane];
+                        ksc = ksc_slm[j];
+                        vsc = vsc_slm[j];
+                    }
+                    float kf[8], vf[8];
+                    #pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        kf[u] = (float)((int)((kw >> (u * 4)) & 0xFu) - 8) * ksc;
+                        vf[u] = (float)((int)((vw >> (u * 4)) & 0xFu) - 8);
+                    }
+                    int dist = min(qpos_s - tt, rel_extent);
+                    bool use_far = (qpos_s >= rel_extent && dist == rel_extent);
+                    #pragma unroll
+                    for (int h = 0; h < 3; ++h) {
+                        float dot = 0.0f;
+                        for (int u = 0; u < 8; ++u) dot += q[h][u] * kf[u];
+                        float sc = sub_group_reduce_add(dot);
+                        sc += use_far ? fb[h] : sub_group_reduce_add(rl[h] * rel_proj_pad[(ulong)lane * 1025 + dist]);
+                        float mn = fmax(mi[h], sc);
+                        float corr = exp(mi[h] - mn);
+                        float p = exp(sc - mn);
+                        li[h] = li[h] * corr + p;
+                        mi[h] = mn;
+                        float pvs = p * vsc;
+                        for (int u = 0; u < 8; ++u) o[h][u] = o[h][u] * corr + pvs * vf[u];
+                    }
+                }
+            }
+            if (!tree_mode) barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+
+    if (active) {
+        #pragma unroll
+        for (int h = 0; h < 3; ++h) {
+            int head = kv_head * 3 + h;
+            ulong idx = (((ulong)row * INK_NH + (ulong)head) * (ulong)parts + (ulong)part) * (INK_HD + 2);
+            if (lane == 0) { partials[idx + INK_HD] = mi[h]; partials[idx + INK_HD + 1] = li[h]; }
+            for (int u = 0; u < 8; ++u) partials[idx + b_idx + u] = o[h][u];
+        }
+    }
+}
+
+// E. Merge Global WHT-domain partitions (1..64) + SINGLE Exact Inverse WHT-128 + Rademacher D + Sigmoid Gate!
+// Grid: (m, INK_NH, 1), Local: 128.
+SG16 kernel void relpos_gqa_merge_decode_wht(
+    global const float* partials,
+    global const float* gate_buf,
+    global float* out,
+    int parts,
+    int global_idx)
+{
+    int m = (int)get_group_id(0);
+    int head = (int)get_group_id(1);
+    int d = (int)get_local_id(0);
+    size_t query = (size_t)m * INK_NH + (size_t)head;
+    global const float* src = partials + query * parts * (INK_HD + 2);
+    local float scale[64];
+    local float wht_sh[128];
+    const int n_parts = min(parts, 64);
+
+    if (d == 0) {
+        float hi = -1e30f;
+        for (int part = 0; part < n_parts; ++part)
+            hi = fmax(hi, src[part * (INK_HD + 2) + INK_HD]);
+        float denom = 0.0f;
+        for (int part = 0; part < n_parts; ++part) {
+            int off = part * (INK_HD + 2) + INK_HD;
+            scale[part] = exp(src[off] - hi);
+            denom += scale[part] * src[off + 1];
+        }
+        if (denom > 0.0f) for (int part = 0; part < n_parts; ++part) scale[part] /= denom;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float sum = 0.0f;
+    for (int part = 0; part < n_parts; ++part)
+        sum += scale[part] * src[part * (INK_HD + 2) + d];
+
+    int kh = head / 3;
+    float o_unrot = rademacher_sign((uint)global_idx, (uint)kh, (uint)d) * wht128_wg128(sum, d, wht_sh);
+    size_t i = query * INK_HD + (size_t)d;
+    out[i] = o_unrot / (1.0f + exp(-gate_buf[i]));
+}
+
+// F. Build compact KvPageWht2 (416 B) summaries for dirty 64-token pages from WHT-KV4 storage.
+// Grid: (INK_NKV, count, 1), Local: 128 (1 dim per thread).
+SG16 kernel void wht2_summarize_pages_sg16(
+    global const StepState* st,
+    global KvPageWht2* sum_buf,
+    int global_idx,
+    int static_total,
+    int tpp,
+    int dirty_start)
+{
+    local float sh[8];
     int kv = (int)get_group_id(0);
     int dyn_total = st->pos0 + st->m;
     int total_tokens = dyn_total > static_total ? dyn_total : static_total;
-    int num_blocks = (total_tokens + QUEST_BLK - 1) / QUEST_BLK;
-    int block_idx = (dirty_start < 0)
-        ? (num_blocks - 2 + (int)get_group_id(1))
+    int num_pages = (total_tokens + WHT_PAGE_TOKS - 1) / WHT_PAGE_TOKS;
+    if (num_pages > WHT_MAX_PAGES) num_pages = WHT_MAX_PAGES;
+    int page_idx = (dirty_start < 0)
+        ? (num_pages - 2 + (int)get_group_id(1))
         : (dirty_start + (int)get_group_id(1));
-    if (block_idx < 0 || block_idx >= num_blocks) return;
-    int dim = (int)get_local_id(0);
-    int lo = block_idx * QUEST_BLK;
-    int hi = lo + QUEST_BLK;
-    if (hi > total_tokens) hi = total_tokens;
-    float kmin = 1e30f, kmax = -1e30f;
+    if (page_idx < 0 || page_idx >= num_pages) return;
+
+    int tid = (int)get_local_id(0); // dim 0..127
+    int lo = page_idx * WHT_PAGE_TOKS;
+    int hi = min(lo + WHT_PAGE_TOKS, total_tokens);
+    int eff_cnt = max(hi - lo, 1);
+
+    global KvPageWht2* dst = sum_buf + ((ulong)global_idx * WHT_MAX_PAGES + (ulong)page_idx) * WHT_NKV + (ulong)kv;
+    const int sb_len = WHT_PAGE_TOKS / WHT_NSUB; // 8 tokens per sub-block
+    const uint w_idx = (uint)(tid >> 3);
+    const uint nib_sh = (uint)((tid & 7) * 4);
+
+    float ksum = 0.0f;
+    for (int sb = 0; sb < WHT_NSUB; ++sb) {
+        int t0 = lo + sb * sb_len;
+        int t1 = min(t0 + sb_len, hi);
+        if (t1 > t0) {
+            float sbs = 0.0f;
+            for (int t = t0; t < t1; ++t) {
+                int pg = t / tpp;
+                int off = t - pg * tpp;
+                global const uchar* tok = (global const uchar*)st->kv_page_ptrs[global_idx][pg] + (ulong)off * GLOBAL_KV_TOK_BYTES;
+                uint kw = ((global const uint*)(tok + (ulong)kv * 64ul))[w_idx];
+                float ksc = (float)as_half(((global const ushort*)(tok + 1024ul))[kv]);
+                sbs += (float)((int)((kw >> nib_sh) & 0xFu) - 8) * ksc;
+            }
+            ksum += sbs;
+            float sb_mean = sbs / (float)(t1 - t0);
+            float tot_ss = wg_sum16(sb_mean * sb_mean, sh);
+            float rms = fmax(sqrt(tot_ss * (1.0f / 128.0f)), 1e-7f);
+            float u = sb_mean / rms;
+            uint q = (u >= -0.9815988f ? 1u : 0u) + (u >= 0.0f ? 1u : 0u) + (u >= 0.9815988f ? 1u : 0u);
+            uint w = q << ((tid & 15) * 2);
+            w |= intel_sub_group_shuffle_xor(w, 1);
+            w |= intel_sub_group_shuffle_xor(w, 2);
+            w |= intel_sub_group_shuffle_xor(w, 4);
+            w |= intel_sub_group_shuffle_xor(w, 8);
+            if ((tid & 15) == 0) dst->k_sk[sb][tid >> 4] = w;
+            if (tid == 0) dst->sc_sk[sb] = as_ushort((half)rms);
+        } else {
+            if ((tid & 15) == 0) dst->k_sk[sb][tid >> 4] = 0u;
+            if (tid == 0) dst->sc_sk[sb] = as_ushort((half)0.0f);
+        }
+    }
+
+    float vsum = 0.0f;
     for (int t = lo; t < hi; ++t) {
         int pg = t / tpp;
         int off = t - pg * tpp;
-        global const uchar* tok = (global const uchar*)st->kv_page_ptrs[global_idx][pg] + (ulong)off * 2176ul;
-        float kv_val;
-        quest_read_k(tok, kv, dim, &kv_val);
-        if (kv_val < kmin) kmin = kv_val;
-        if (kv_val > kmax) kmax = kv_val;
+        global const uchar* tok = (global const uchar*)st->kv_page_ptrs[global_idx][pg] + (ulong)off * GLOBAL_KV_TOK_BYTES;
+        uint vw = ((global const uint*)(tok + 512ul + (ulong)kv * 64ul))[w_idx];
+        float vsc = (float)as_half(((global const ushort*)(tok + 1040ul))[kv]);
+        vsum += (float)((int)((vw >> nib_sh) & 0xFu) - 8) * vsc;
     }
-    if (hi <= lo) { kmin = 0.0f; kmax = 0.0f; }
-    ulong base = ((((ulong)global_idx * QUEST_MAX_BLOCKS + (ulong)block_idx) * QUEST_NKV + (ulong)kv) * QUEST_HD + (ulong)dim) * 2ul;
-    global ushort* kb = (global ushort*)k_bounds;
-    kb[base + 0] = half_bits(fmin(kmin, kmax));
-    kb[base + 1] = half_bits(fmax(kmin, kmax));
+
+    float inv_c = 1.0f / (float)eff_cnt;
+    float kmean = ksum * inv_c;
+    float vmean = vsum * inv_c;
+
+    float sc_km = fmax(wg_max16(fabs(kmean), sh) / 7.0f, 1e-7f);
+    float sc_vm = fmax(wg_max16(fabs(vmean), sh) / 7.0f, 1e-7f);
+    ushort sc_km_u = as_ushort((half)sc_km);
+    ushort sc_vm_u = as_ushort((half)sc_vm);
+    float skf = (float)as_half(sc_km_u);
+    float svf = (float)as_half(sc_vm_u);
+
+    uint qkm = (uint)(clamp((int)rint(kmean / skf), -7, 7) + 8);
+    uint qvm = (uint)(clamp((int)rint(vmean / svf), -7, 7) + 8);
+    uint wkm = qkm << ((tid & 7) * 4);
+    uint wvm = qvm << ((tid & 7) * 4);
+    wkm |= intel_sub_group_shuffle_xor(wkm, 1);
+    wkm |= intel_sub_group_shuffle_xor(wkm, 2);
+    wkm |= intel_sub_group_shuffle_xor(wkm, 4);
+    wvm |= intel_sub_group_shuffle_xor(wvm, 1);
+    wvm |= intel_sub_group_shuffle_xor(wvm, 2);
+    wvm |= intel_sub_group_shuffle_xor(wvm, 4);
+    if ((tid & 7) == 0) {
+        dst->k_mean4[tid >> 3] = wkm;
+        dst->v_mean4[tid >> 3] = wvm;
+    }
+    if (tid == 0) {
+        dst->sc_kmean = sc_km_u;
+        dst->sc_vmean = sc_vm_u;
+        dst->count = (uint)eff_cnt;
+        dst->pad0 = 0u;
+        dst->pad1 = 0u;
+    }
 }
 
-inline float quest_block_score(global const float* q_buf, global const uchar* k_bounds, global const StepState* st, int global_idx, int kv, int b, int m_rows) {
-    float best = -1e30f;
-    ulong bbase = (((ulong)global_idx * QUEST_MAX_BLOCKS + (ulong)b) * QUEST_NKV + (ulong)kv) * QUEST_HD;
-    global const ushort* kb = (global const ushort*)k_bounds + bbase * 2ul;
-    for (int r = 0; r < m_rows; ++r) {
-        for (int h = 0; h < 3; ++h) {
-            int head = kv * 3 + h;
-            global const float* qp = q_buf + ((ulong)r * INK_NH + (ulong)head) * INK_HD;
-            float acc = 0.0f;
-            for (int d = 0; d < QUEST_HD; ++d) {
-                float q = qp[d] * 0.08838834764831845f;
-                float kmin = (float)as_half(kb[d * 2]);
-                float kmax = (float)as_half(kb[d * 2 + 1]);
-                float a = q * kmin, bb = q * kmax;
-                acc += a > bb ? a : bb;
-            }
-            if (acc > best) best = acc;
-        }
-    }
-    return best;
-}
-
-// Quest query-aware exact upper-bound block scoring + top-K selection.
-SG16 kernel void quest_select_blocks_sg16(
-    global const float* q_buf, global const uchar* k_bounds, global int* selected,
-    global const StepState* st, int global_idx, int m_rows_arg, int static_blocks, int n_sel)
+// G. WHT-2bit-sketch Far-Page Scorer + Top-K=128 Selection + Pinned Early Anchors + RetMask.
+// Grid: (INK_NKV, 1, 1), Local: 128 (8 SG16s).
+SG16 kernel void wht2_score_pages_sg16(
+    global const float* q_buf,
+    global const float* sinks_buf,
+    global const KvPageWht2* sum_buf,
+    global int* selected,
+    global uint* ret_mask,
+    global const StepState* st,
+    int global_idx,
+    int n_sel)
 {
+    local float q_slm[12 * 3][128];
+    local float sink_slm[12 * 3];
+    local float scores_slm[WHT_MAX_PAGES];
+    local float red_val[8];
+    local int red_idx[8];
+    local int out_cnt;
+
     int kv = (int)get_group_id(0);
     int tid = (int)get_local_id(0);
     int sg = tid >> 4;
     int lane = tid & 15;
-    int d_base = lane * 8;
+
+    // Clear retrieval bitmask for this KV head
+    global uint* rmask = ret_mask + (ulong)kv * WHT_MASK_WORDS;
+    for (int i = tid; i < WHT_MASK_WORDS; i += 128) rmask[i] = 0u;
+
     int total_tokens = st->pos0 + st->m;
-    int total_blocks = (total_tokens + QUEST_BLK - 1) / QUEST_BLK;
-    if (total_blocks > QUEST_MAX_BLOCKS) total_blocks = QUEST_MAX_BLOCKS;
+    int total_pages = (total_tokens + WHT_PAGE_TOKS - 1) / WHT_PAGE_TOKS;
+    if (total_pages > WHT_MAX_PAGES) total_pages = WHT_MAX_PAGES;
+    // Last 16 pages (1024 tokens = REL_EXTENT) are always scanned densely in Pass 2 (local window).
+    int n_far = max(0, total_pages - 16);
+
+    if (n_far <= n_sel) {
+        if (tid == 0) {
+            for (int p = 0; p < n_far; ++p) {
+                selected[(ulong)kv * n_sel + p] = p;
+                rmask[p >> 5] |= (1u << (p & 31));
+            }
+            for (int p = n_far; p < n_sel; ++p) selected[(ulong)kv * n_sel + p] = -1;
+        }
+        return;
+    }
+
     int m_rows = st->m;
-    int sink_blocks = 8;
-    int tail_blocks = 16;
-    int mid_start = sink_blocks;
-    int mid_end = total_blocks - tail_blocks;
-    if (mid_end < mid_start) mid_end = mid_start;
-    local float q_slm[12 * 3][128];
-    local float scores_slm[QUEST_MAX_BLOCKS];
     int n_qh = m_rows * 3;
     for (int idx = tid; idx < n_qh * 128; idx += 128) {
-        int qh = idx >> 7; int d = idx & 127; int r = qh / 3; int h = qh - r * 3; int head = kv * 3 + h;
+        int qh = idx >> 7;
+        int d = idx & 127;
+        int r = qh / 3;
+        int h = qh - r * 3;
+        int head = kv * 3 + h;
         q_slm[qh][d] = q_buf[((ulong)r * INK_NH + (ulong)head) * INK_HD + (ulong)d] * 0.08838834764831845f;
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int b = mid_start + sg; b < mid_end; b += 8) {
-        ulong bbase = (((ulong)global_idx * QUEST_MAX_BLOCKS + (ulong)b) * QUEST_NKV + (ulong)kv) * QUEST_HD + (ulong)d_base;
-        global const ushort* kb = (global const ushort*)k_bounds + bbase * 2ul;
-        float kmin[8], kmax[8];
-        #pragma unroll
-        for (int u = 0; u < 8; ++u) { kmin[u] = (float)as_half(kb[u * 2]); kmax[u] = (float)as_half(kb[u * 2 + 1]); }
-        float best = -1e30f;
-        for (int qh = 0; qh < n_qh; ++qh) {
-            float part = 0.0f;
-            #pragma unroll
-            for (int u = 0; u < 8; ++u) { float qv = q_slm[qh][d_base + u]; float a = qv * kmin[u]; float c = qv * kmax[u]; part += a > c ? a : c; }
-            float sc = sub_group_reduce_add(part);
-            if (sc > best) best = sc;
-        }
-        if (lane == 0) scores_slm[b] = best;
+    if (tid < n_qh) {
+        int r = tid / 3;
+        int h = tid - r * 3;
+        sink_slm[tid] = sinks_buf[(ulong)r * INK_NH + (ulong)(kv * 3 + h)];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    local float red_val[8]; local int red_idx[8]; local int out_cnt;
-    if (tid == 0) { int outn = 0; for (int sblk = 0; sblk < sink_blocks && sblk < total_blocks; ++sblk) selected[(ulong)kv * n_sel + outn++] = sblk; out_cnt = outn; }
+
+    // 16 lanes = 8 sub-blocks (sb = lane >> 1) x 2 halves of 64 dims (hi = lane & 1)
+    int sb = lane >> 1;
+    int half_i = lane & 1;
+    int d0 = half_i * 64;
+    for (int p = sg; p < n_far; p += 8) {
+        if (p < 4) {
+            // Pin first 4 pages (256 early anchor/system tokens) unconditionally
+            if (lane == 0) scores_slm[p] = 1e20f;
+            continue;
+        }
+        global const KvPageWht2* sm = sum_buf + ((ulong)global_idx * WHT_MAX_PAGES + (ulong)p) * WHT_NKV + (ulong)kv;
+        float sc = (float)as_half(sm->sc_sk[sb]);
+        uint4 w4 = ((global const uint4*)(sm->k_sk[sb]))[half_i];
+        float best_s = -1e30f;
+        if (sc > 0.0f) {
+            for (int qh = 0; qh < n_qh; ++qh) {
+                float acc = 0.0f;
+                uint words[4] = { w4.x, w4.y, w4.z, w4.w };
+                #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    uint u = words[wi];
+                    int db = d0 + wi * 16;
+                    #pragma unroll
+                    for (int c = 0; c < 16; ++c) {
+                        acc = fma(q_slm[qh][db + c], LM2_VAL[(u >> (c * 2)) & 3u], acc);
+                    }
+                }
+                float s = acc + intel_sub_group_shuffle_xor(acc, 1);
+                best_s = fmax(best_s, s * sc - sink_slm[qh]);
+            }
+        }
+        float page_s = sub_group_reduce_max(best_s);
+        if (lane == 0) scores_slm[p] = page_s;
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    int actual_tail = total_blocks - mid_end; if (actual_tail < 0) actual_tail = 0;
-    int kmid = n_sel - out_cnt - actual_tail; if (kmid < 0) kmid = 0;
-    int avail_mid = mid_end - mid_start; if (kmid > avail_mid) kmid = avail_mid;
-    for (int pick = 0; pick < kmid; ++pick) {
-        float lbest = -1e30f; int lidx = 0x3fffffff;
-        for (int b = mid_start + tid; b < mid_end; b += 128) { float sc = scores_slm[b]; if (sc > lbest || (sc == lbest && b < lidx)) { lbest = sc; lidx = b; } }
+
+    if (tid == 0) out_cnt = 0;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int pick = 0; pick < n_sel; ++pick) {
+        float lbest = -1e30f;
+        int lidx = 0x3fffffff;
+        for (int p = tid; p < n_far; p += 128) {
+            float sc = scores_slm[p];
+            if (sc > lbest || (sc == lbest && p < lidx)) { lbest = sc; lidx = p; }
+        }
         float smax = sub_group_reduce_max(lbest);
         int scand = (lbest == smax) ? lidx : 0x3fffffff;
         int sidx = sub_group_reduce_min(scand);
         if (lane == 0) { red_val[sg] = smax; red_idx[sg] = sidx; }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (sg == 0) {
-            float vmax = sub_group_reduce_max(red_val[lane]);
-            int cand = (red_val[lane] == vmax) ? red_idx[lane] : 0x3fffffff;
+            float vmax = sub_group_reduce_max(lane < 8 ? red_val[lane] : -1e30f);
+            int cand = (lane < 8 && red_val[lane] == vmax) ? red_idx[lane] : 0x3fffffff;
             int chosen = sub_group_reduce_min(cand);
             if (lane == 0 && chosen < 0x3fffffff) {
                 selected[(ulong)kv * n_sel + out_cnt++] = chosen;
+                rmask[chosen >> 5] |= (1u << (chosen & 31));
                 scores_slm[chosen] = -2e30f;
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
+
     if (tid == 0) {
-        int outn = out_cnt;
-        for (int t = mid_end; t < total_blocks && outn < n_sel; ++t) if (t >= sink_blocks) selected[(ulong)kv * n_sel + outn++] = t;
-        int valid_n = outn;
-        for (int i = 1; i < valid_n; ++i) { int key = selected[(ulong)kv * n_sel + i]; int j = i - 1; while (j >= 0 && selected[(ulong)kv * n_sel + j] > key) { selected[(ulong)kv * n_sel + j + 1] = selected[(ulong)kv * n_sel + j]; j -= 1; } selected[(ulong)kv * n_sel + j + 1] = key; }
-        while (outn < n_sel) selected[(ulong)kv * n_sel + outn++] = -1;
+        int valid_n = out_cnt;
+        for (int i = 1; i < valid_n; ++i) {
+            int key = selected[(ulong)kv * n_sel + i];
+            int j = i - 1;
+            while (j >= 0 && selected[(ulong)kv * n_sel + j] > key) {
+                selected[(ulong)kv * n_sel + j + 1] = selected[(ulong)kv * n_sel + j];
+                j -= 1;
+            }
+            selected[(ulong)kv * n_sel + j + 1] = key;
+        }
+        while (valid_n < n_sel) selected[(ulong)kv * n_sel + valid_n++] = -1;
     }
 }
 
-// Sparse global attention: scan only Quest-selected 64-token blocks (n_sel=64 -> 4096 tokens).
-// One WG per kv_head; no split-K (already bounded 4K). 3 GQA query heads per kv_head.
-SG16 kernel void relpos_gqa_sparse_decode_sg16(
-    global const float* q_buf, global const float* r_buf, global const float* rel_proj_pad,
-    global const float* sinks_buf, global const float* gate_buf, global const uchar* kv_dummy,
-    global const StepState* st, global float* attn_out, int global_idx, int rel_extent,
-    global const uchar* staged_kv, global const int* selected, int n_sel, int unused_kv_len,
-    global float* partials, int part, int parts)
+// H. 32-Way Split-K WHT-KV4 Sparse Global Decode Attention:
+//   Pass 1: Top-K=128 retrieved far pages (8,192 sharp WHT-KV4 tokens!)
+//   Pass 2: Local 1,024-token window with exact rel_proj_pad relative bias
+//   Pass 3: Unselected far-page (k_mean4, v_mean4, ln(count)) background centroids!
+// Outputs WHT-domain partials merged + inverse-WHT'd by relpos_gqa_merge_decode_wht.
+// Grid: (INK_NKV, 32, (m + 7) / 8), Local: 128.
+SG16 kernel void relpos_gqa_wht4_sparse_decode_sg16(
+    global const float* q_buf,
+    global const float* r_buf,
+    global const float* rel_proj_pad,
+    global const float* sinks_buf,
+    global const StepState* st,
+    int global_idx,
+    int rel_extent,
+    global const uchar* staged_kv,
+    global const KvPageWht2* sum_buf,
+    global const int* selected,
+    global const uint* ret_mask,
+    int n_sel,
+    global float* partials,
+    int parts)
 {
+    local uint k_slm[8][16];
+    local uint v_slm[8][16];
+    local float ksc_slm[8];
+    local float vsc_slm[8];
+
     int kv_head = (int)get_group_id(0);
     int part_id = (int)get_group_id(1);
-    int tid = (int)get_local_id(0); int sg = tid >> 4; int lane = tid & 15; int b_idx = lane * 8;
-    int row = (sg & 7) + (int)get_group_id(2) * 8;
+    int tid = (int)get_local_id(0);
+    int sg = tid >> 4;
+    int lane = tid & 15;
+    int b_idx = lane * 8;
+    int row = sg + (int)get_group_id(2) * 8;
     bool active = row < st->m;
     int kv_len = st->pos0 + st->m;
+    int total_pages = (kv_len + WHT_PAGE_TOKS - 1) / WHT_PAGE_TOKS;
+    if (total_pages > WHT_MAX_PAGES) total_pages = WHT_MAX_PAGES;
+    int n_far = max(0, total_pages - 16);
+    int local_start = n_far * WHT_PAGE_TOKS;
     const float scale = 0.08838834764831845f;
-    local uchar k_slm[8][136]; local uchar v_slm[8][136]; local float sh_lut[256];
-    for (int i = tid; i < 256; i += 128) sh_lut[i] = e4m3_to_f32((uint)i);
-    barrier(CLK_LOCAL_MEM_FENCE);
+
     float q[3][8], o[3][8], mi[3], li[3], rl[3], fb[3];
     #pragma unroll
-    for (int h = 0; h < 3; ++h) { for (int u = 0; u < 8; ++u) { q[h][u]=0.0f; o[h][u]=0.0f; } mi[h]=-1e30f; li[h]=0.0f; fb[h]=0.0f; rl[h]=0.0f; }
+    for (int h = 0; h < 3; ++h) {
+        for (int u = 0; u < 8; ++u) { q[h][u] = 0.0f; o[h][u] = 0.0f; }
+        mi[h] = -1e30f; li[h] = 0.0f; fb[h] = 0.0f; rl[h] = 0.0f;
+    }
     int qpos_s = 0;
     if (active) {
         qpos_s = st->positions[row];
@@ -2174,48 +2778,162 @@ SG16 kernel void relpos_gqa_sparse_decode_sg16(
             for (int u = 0; u < 8; ++u) q[h][u] = qp[u] * scale;
             if (part_id == 0) { mi[h] = sinks_buf[row * INK_NH + head]; li[h] = 1.0f; }
             rl[h] = r_buf[((ulong)row * INK_NH + (ulong)head) * INK_DREL + lane];
-            if (qpos_s >= rel_extent) { global const float* rel_row = rel_proj_pad + (ulong)lane * 1025; fb[h] = sub_group_reduce_add(rl[h] * rel_row[rel_extent]); }
+            if (qpos_s >= rel_extent) {
+                global const float* rel_row = rel_proj_pad + (ulong)lane * 1025;
+                fb[h] = sub_group_reduce_add(rl[h] * rel_row[rel_extent]);
+            }
         }
     }
+
     int tpp = st->kv_tokens_per_page;
     global const ulong* global_pages = staged_kv != 0 ? (global const ulong*)staged_kv : st->kv_page_ptrs[global_idx];
+
+    // ---- Pass 1: Top-K Retrieved Far Pages (sharp WHT-KV4 tokens, dist >= 1024 -> fb[h]) ----
     int blk_per = (n_sel + parts - 1) / parts;
     int s_begin = part_id * blk_per;
-    int s_end = s_begin + blk_per; if (s_end > n_sel) s_end = n_sel;
+    int s_end = min(s_begin + blk_per, n_sel);
     for (int s = s_begin; s < s_end; ++s) {
-        int blk = selected[(ulong)kv_head * n_sel + s]; if (blk < 0) continue;
-        int blo = blk * QUEST_BLK; int bhi = blo + QUEST_BLK; if (bhi > kv_len) bhi = kv_len; if (blo >= bhi) continue;
+        int blk = selected[(ulong)kv_head * n_sel + s];
+        if (blk < 0 || blk >= n_far) continue;
+        int blo = blk * WHT_PAGE_TOKS;
+        int bhi = min(blo + WHT_PAGE_TOKS, kv_len);
         for (int t_base = blo; t_base < bhi; t_base += 8) {
-            int t = t_base + sg; bool have = t < bhi;
-            global const uchar* tok = have ? ((global const uchar*)global_pages[t / tpp] + (ulong)(t % tpp) * 2176ul) : (global const uchar*)global_pages[0];
-            global const uchar* k_tok = tok + (ulong)kv_head * 136ul; global const uchar* v_tok = tok + 1088ul + (ulong)kv_head * 136ul;
-            for (int i = lane; i < 136; i += 16) { k_slm[sg][i] = have ? k_tok[i] : 0; v_slm[sg][i] = have ? v_tok[i] : 0; }
+            int t = t_base + sg;
+            bool have = t < bhi;
+            global const uchar* tok = have
+                ? ((global const uchar*)global_pages[t / tpp] + (ulong)(t % tpp) * GLOBAL_KV_TOK_BYTES)
+                : (global const uchar*)global_pages[0];
+            k_slm[sg][lane] = have ? ((global const uint*)(tok + (ulong)kv_head * 64ul))[lane] : 0u;
+            v_slm[sg][lane] = have ? ((global const uint*)(tok + 512ul + (ulong)kv_head * 64ul))[lane] : 0u;
+            if (lane == 0) {
+                ksc_slm[sg] = have ? (float)as_half(((global const ushort*)(tok + 1024ul))[kv_head]) : 0.0f;
+                vsc_slm[sg] = have ? (float)as_half(((global const ushort*)(tok + 1040ul))[kv_head]) : 0.0f;
+            }
             barrier(CLK_LOCAL_MEM_FENCE);
             if (active) {
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    int tt = t_base + j; bool vis = (tt >= blo && tt < bhi);
-                    if (vis) vis = (tt <= qpos_s);
-                    if (!vis) continue;
-                    int kb = (lane >> 2) * 34;
-                    ushort kbits = (ushort)k_slm[j][kb] | ((ushort)k_slm[j][kb + 1] << 8);
-                    ushort vbits = (ushort)v_slm[j][kb] | ((ushort)v_slm[j][kb + 1] << 8);
-                    uchar kq[8], vq[8]; int blk_off = (lane & 3) * 8;
-                    for (int u = 0; u < 8; ++u) { kq[u] = k_slm[j][kb + 2 + blk_off + u]; vq[u] = v_slm[j][kb + 2 + blk_off + u]; }
-                    float ksc = (float)as_half(kbits); float vsc = (float)as_half(vbits);
-                    int dist = min(qpos_s - tt, rel_extent); bool use_far = (qpos_s >= rel_extent && dist == rel_extent);
+                    int tt = t_base + j;
+                    if (tt >= bhi || tt > qpos_s) continue;
+                    uint kw = k_slm[j][lane];
+                    uint vw = v_slm[j][lane];
+                    float ksc = ksc_slm[j];
+                    float vsc = vsc_slm[j];
+                    float kf[8], vf[8];
+                    #pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        kf[u] = (float)((int)((kw >> (u * 4)) & 0xFu) - 8) * ksc;
+                        vf[u] = (float)((int)((vw >> (u * 4)) & 0xFu) - 8);
+                    }
+                    int dist = min(qpos_s - tt, rel_extent);
+                    bool use_far = (qpos_s >= rel_extent && dist == rel_extent);
                     #pragma unroll
                     for (int h = 0; h < 3; ++h) {
-                        float dot = 0.0f; for (int u = 0; u < 8; ++u) dot += q[h][u] * (sh_lut[kq[u]] * ksc);
-                        float sc = sub_group_reduce_add(dot); sc += use_far ? fb[h] : sub_group_reduce_add(rl[h] * rel_proj_pad[(ulong)lane * 1025 + dist]);
-                        float mn = fmax(mi[h], sc); float corr = exp(mi[h] - mn); float p = exp(sc - mn);
-                        li[h] = li[h] * corr + p; mi[h] = mn; float pvs = p * vsc; for (int u = 0; u < 8; ++u) o[h][u] = o[h][u] * corr + pvs * sh_lut[vq[u]];
+                        float dot = 0.0f;
+                        for (int u = 0; u < 8; ++u) dot += q[h][u] * kf[u];
+                        float sc = sub_group_reduce_add(dot);
+                        sc += use_far ? fb[h] : sub_group_reduce_add(rl[h] * rel_proj_pad[(ulong)lane * 1025 + dist]);
+                        float mn = fmax(mi[h], sc);
+                        float corr = exp(mi[h] - mn);
+                        float p = exp(sc - mn);
+                        li[h] = li[h] * corr + p;
+                        mi[h] = mn;
+                        float pvs = p * vsc;
+                        for (int u = 0; u < 8; ++u) o[h][u] = o[h][u] * corr + pvs * vf[u];
                     }
                 }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
         }
     }
+
+    // ---- Pass 2: Local 1,024-token Window [local_start .. kv_len) with exact rel_proj_pad ----
+    int local_len = max(0, kv_len - local_start);
+    int loc_per = ((local_len + parts * 8 - 1) / (parts * 8)) * 8;
+    int la = local_start + part_id * loc_per;
+    int lb = min(kv_len, la + loc_per);
+    for (int t_base = la; t_base < lb; t_base += 8) {
+        int t = t_base + sg;
+        bool have = t < lb;
+        global const uchar* tok = have
+            ? ((global const uchar*)global_pages[t / tpp] + (ulong)(t % tpp) * GLOBAL_KV_TOK_BYTES)
+            : (global const uchar*)global_pages[0];
+        k_slm[sg][lane] = have ? ((global const uint*)(tok + (ulong)kv_head * 64ul))[lane] : 0u;
+        v_slm[sg][lane] = have ? ((global const uint*)(tok + 512ul + (ulong)kv_head * 64ul))[lane] : 0u;
+        if (lane == 0) {
+            ksc_slm[sg] = have ? (float)as_half(((global const ushort*)(tok + 1024ul))[kv_head]) : 0.0f;
+            vsc_slm[sg] = have ? (float)as_half(((global const ushort*)(tok + 1040ul))[kv_head]) : 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (active) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int tt = t_base + j;
+                if (tt >= lb || tt > qpos_s) continue;
+                uint kw = k_slm[j][lane];
+                uint vw = v_slm[j][lane];
+                float ksc = ksc_slm[j];
+                float vsc = vsc_slm[j];
+                float kf[8], vf[8];
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    kf[u] = (float)((int)((kw >> (u * 4)) & 0xFu) - 8) * ksc;
+                    vf[u] = (float)((int)((vw >> (u * 4)) & 0xFu) - 8);
+                }
+                int dist = min(qpos_s - tt, rel_extent);
+                bool use_far = (qpos_s >= rel_extent && dist == rel_extent);
+                #pragma unroll
+                for (int h = 0; h < 3; ++h) {
+                    float dot = 0.0f;
+                    for (int u = 0; u < 8; ++u) dot += q[h][u] * kf[u];
+                    float sc = sub_group_reduce_add(dot);
+                    sc += use_far ? fb[h] : sub_group_reduce_add(rl[h] * rel_proj_pad[(ulong)lane * 1025 + dist]);
+                    float mn = fmax(mi[h], sc);
+                    float corr = exp(mi[h] - mn);
+                    float p = exp(sc - mn);
+                    li[h] = li[h] * corr + p;
+                    mi[h] = mn;
+                    float pvs = p * vsc;
+                    for (int u = 0; u < 8; ++u) o[h][u] = o[h][u] * corr + pvs * vf[u];
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    // ---- Pass 3: Unselected Far-Page Background Centroids (k_mean4, v_mean4, ln(count)) ----
+    if (active && n_far > 0) {
+        global const uint* rmask = ret_mask + (ulong)kv_head * WHT_MASK_WORDS;
+        for (int lp = part_id; lp < n_far; lp += parts) {
+            if (((rmask[lp >> 5] >> (lp & 31)) & 1u) != 0u) continue;
+            global const KvPageWht2* sm = sum_buf + ((ulong)global_idx * WHT_MAX_PAGES + (ulong)lp) * WHT_NKV + (ulong)kv_head;
+            float sc_km = (float)as_half(sm->sc_kmean);
+            float sc_vm = (float)as_half(sm->sc_vmean);
+            float log_cnt = log((float)max(sm->count, 1u));
+            uint kw = sm->k_mean4[lane];
+            uint vw = sm->v_mean4[lane];
+            float kf[8], vf[8];
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                kf[u] = (float)((int)((kw >> (u * 4)) & 0xFu) - 8) * sc_km;
+                vf[u] = (float)((int)((vw >> (u * 4)) & 0xFu) - 8);
+            }
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                float dot = 0.0f;
+                for (int u = 0; u < 8; ++u) dot += q[h][u] * kf[u];
+                float sc = sub_group_reduce_add(dot) + fb[h] + log_cnt;
+                float mn = fmax(mi[h], sc);
+                float corr = exp(mi[h] - mn);
+                float p = exp(sc - mn);
+                li[h] = li[h] * corr + p;
+                mi[h] = mn;
+                float pvs = p * sc_vm;
+                for (int u = 0; u < 8; ++u) o[h][u] = o[h][u] * corr + pvs * vf[u];
+            }
+        }
+    }
+
     if (active) {
         #pragma unroll
         for (int h = 0; h < 3; ++h) {
@@ -2225,4 +2943,32 @@ SG16 kernel void relpos_gqa_sparse_decode_sg16(
             for (int u = 0; u < 8; ++u) partials[idx + b_idx + u] = o[h][u];
         }
     }
+}
+
+// I. Mechanistic Thinking-Only L17-Coda Steering (injected strictly at Pass-2 L17 exit -> Coda).
+// Zero perturbation (0.000000) when st->think_steer_scale == 0 or once any token <= row exits thinking.
+SG16 kernel void steer_l17_coda_sg16(
+    global float* cur,
+    global const float* dir,
+    global const StepState* st)
+{
+    float sc = st->think_steer_scale;
+    if (sc == 0.0f) return;
+    int gid = (int)get_global_id(0);
+    int total = st->m * INK_D;
+    if (gid >= total) return;
+    int ti = gid / INK_D;
+    // Guard speculative verify batches: if any token in [0..ti] leaves thinking, zero perturbation!
+    int em = st->think_end_msg_id;
+    int tx = st->think_text_id;
+    int tj = st->think_tool_json_id;
+    int tt = st->think_tool_text_id;
+    for (int j = 0; j <= ti; ++j) {
+        int tk = st->tok_ids[j];
+        if ((em > 0 && tk == em) || (tx > 0 && tk == tx) || (tj > 0 && tk == tj) || (tt > 0 && tk == tt)) {
+            return;
+        }
+    }
+    int c = gid - ti * INK_D;
+    cur[gid] += sc * dir[c];
 }

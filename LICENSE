@@ -1,4 +1,29 @@
-MIT License
+GNU GENERAL PUBLIC LICENSE
+Version 3, 29 June 2007 (or later)
+
+Copyright (c) 2026 Zeink contributors
+Portions derived from Eriskii/erisinky (https://github.com/Eriskii/erisinky):
+Copyright (C) 2026 Eris — licensed under GPL-3.0-or-later
+  - DC-centered Walsh-Hadamard 4-bit KV (`WHT-KV4`), `WHT-2bit-sketch` +
+    background centroid sparse attention, `WS3P` stage-differential MoE routing,
+    `L17-Coda` thinking-only steering algorithm, and `assets/think_effort_l17.f32`.
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with
+this program. If not, see <https://www.gnu.org/licenses/>.
+
+---
+
+Original Zeink components prior to GPL-3.0-or-later integration were licensed
+under the MIT License:
 
 Copyright (c) 2026 Zeink contributors
 

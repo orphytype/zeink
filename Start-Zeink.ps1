@@ -19,6 +19,10 @@ param(
     [switch]$QualityModel,
     [switch]$NoDraft,
     [switch]$NoDraftTree,
+    [switch]$Fast,
+    [switch]$Slow,
+    [switch]$Exact,
+    [switch]$LoopCD,
     [switch]$TurboFast,
     [switch]$SparseKv,
     [switch]$NoTurboFast,
@@ -59,8 +63,9 @@ Launcher options:
   -QualityModel     IQ3_S profile instead of the default IQ2_S.
   -NoZeink          Choose .gguf even when a packed .zeink sibling exists.
   -NoDraft          Disable the DFlash 2 drafter.
-  -TurboFast        Opt in to Turbo Fast cumulative-mass MoE (default: exact top-8).
-  -SparseKv         Opt in to Sparse 200K Quest attention (default: dense GDDR6 KV).
+  -Fast             Flagship preset (DEFAULT ON): WS3P + L17-Coda 5.0 + WHT-KV4 Sparse.
+  -Slow / -Exact    Disable --fast and run unmodified exact 3-pass top-8 dense baseline.
+  -LoopCD           Opt in to LoopCD contrastive rescoring (default: OFF).
   -NoVision         Disable the mmproj vision projector.
   -Context <n>      Context length, default 200000.
   -VramCap <MiB>    VRAM ceiling, 0 = auto (~10,650 MiB on B580).
@@ -164,10 +169,16 @@ if (-not $NoVision) {
 $zeinkArgs = @()
 if ($modelPath) { $zeinkArgs += @('--model', $modelPath) }
 $zeinkArgs += @('--host', $HostAddr, '--port', "$Port", '--context', "$Context")
-# Lossless defaults: exact full top-8 MoE routing + dense GDDR6 KV.
+# Flagship --fast preset by default (WS3P + L17-Coda 5.0 + WHT-KV4 Sparse; LoopCD OFF).
 if ($NoDraftTree) { $zeinkArgs += @('--no-draft-tree') }
-if ($TurboFast -and -not $NoTurboFast) { $zeinkArgs += @('--turbo-fast') } else { $zeinkArgs += @('--exact', '--no-turbo-fast') }
-if ($SparseKv -and -not $NoSparseKv) { $zeinkArgs += @('--sparse-kv') } else { $zeinkArgs += @('--no-sparse-kv') }
+if ($Slow -or $Exact) {
+    $zeinkArgs += @('--slow')
+} else {
+    $zeinkArgs += @('--fast')
+    if ($NoTurboFast) { $zeinkArgs += @('--no-turbo-fast') }
+    if ($NoSparseKv) { $zeinkArgs += @('--no-sparse-kv') }
+}
+if ($LoopCD) { $zeinkArgs += @('--loopcd') }
 if ($VramCap -ne 0) { $zeinkArgs += @('--vram-cap', "$VramCap") }
 
 if ($NoVision) {

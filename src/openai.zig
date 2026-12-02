@@ -7,8 +7,9 @@ pub const model_id = "inkling-2-mini";
 pub const ChatOptions = struct {
     max_tokens: usize = 131072,
     max_tokens_explicit: bool = false,
-    temperature: f32 = 0.6,
+    temperature: f32 = 1.0,
     top_p: f32 = 0.95,
+    top_k: u32 = 64,
     stream: bool = false,
     include_usage: bool = false,
     parallel_tools: bool = true,
@@ -50,6 +51,12 @@ pub const ChatOptions = struct {
         }
         options.temperature = try number(obj.get("temperature"), options.temperature, 0, 2);
         options.top_p = try number(obj.get("top_p"), 0.95, 0, 1);
+        if (obj.get("top_k")) |v| {
+            if (v != .null) {
+                if (v != .integer or v.integer < 0) return error.InvalidNumber;
+                options.top_k = if (v.integer == 0) 0 else @intCast(@min(v.integer, 128));
+            }
+        }
         if (obj.get("seed")) |v| {
             if (v != .null) {
                 if (v != .integer) return error.InvalidSeed;

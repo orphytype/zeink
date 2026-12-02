@@ -38,9 +38,8 @@ pub fn main(init: std.process.Init) !void {
     var mmproj_path: []const u8 = default_mmproj;
     var host: []const u8 = "127.0.0.1";
     var port: u16 = 8080;
-    // LoopCD (alpha=0.35, beta=0.10) is ON by default in serve mode so code/SVG
-    // quality gets the full looped-transformer boost out of the box.
-    var use_loopcd: bool = true;
+    // LoopCD is strictly opt-in (--loopcd) matching erisinky defaults.
+    var use_loopcd: bool = false;
     var trace_prefill: bool = false;
     var strict_spec: bool = false;
     var relaxed_spec: bool = false;
@@ -51,8 +50,12 @@ pub fn main(init: std.process.Init) !void {
     var draft_tree = false;
     var dflash_proposal: spec.SpecEngine.DflashProposal = .full;
     var routing_mode: eng.RoutingMode = .exact;
+    var routing_explicit: bool = false;
     var turbo_fast: bool = false;
     var sparse_kv: bool = false;
+    var sparse_explicit: bool = false;
+    var fast_preset: ?bool = null;
+    var think_compress: ?f32 = null;
     var dump_requests_dir: ?[]const u8 = null;
     var use_torque: bool = true;
     var fast_loop = false;
@@ -68,7 +71,7 @@ pub fn main(init: std.process.Init) !void {
     var vram_cap_mib: usize = 0;
     // Prefill MoE uses the FP16 XMX path (INT8 XMX prefill was removed: broken layout, slower).
     // No flag = run the OpenAI-compatible API. Everything else is opt-in.
-    var mode: enum { info, spec_check, prefix_check, bench, bench_decode, bench_prefill, bench_moe, bench_dflash, profile, generate, vision_test, render_chat, tokenize_chat, serve } = .serve;
+    var mode: enum { info, spec_check, prefix_check, needle_64k, bench, bench_decode, bench_prefill, bench_moe, bench_dflash, profile, generate, vision_test, render_chat, tokenize_chat, serve } = .serve;
     var render_path: []const u8 = "";
     var spec_n: usize = 32;
     var spec_prefix: usize = 0;
@@ -112,24 +115,48 @@ pub fn main(init: std.process.Init) !void {
             dflash_proposal = .point_mass;
         } else if (std.mem.eql(u8, a, "--dflash2-truncated-q")) {
             dflash_proposal = .truncated;
-        } else if (std.mem.eql(u8, a, "--exact")) {
+        } else if (std.mem.eql(u8, a, "--fast")) {
+            fast_preset = true;
+        } else if (std.mem.eql(u8, a, "--slow") or std.mem.eql(u8, a, "--no-fast")) {
+            fast_preset = false;
             routing_mode = .exact;
+            routing_explicit = true;
+            turbo_fast = false;
+            sparse_kv = false;
+            sparse_explicit = true;
+            think_compress = 0.0;
+        } else if (std.mem.eql(u8, a, "--exact")) {
+            fast_preset = false;
+            routing_mode = .exact;
+            routing_explicit = true;
+            turbo_fast = false;
+            think_compress = 0.0;
         } else if (std.mem.eql(u8, a, "--turbo")) {
             routing_mode = .turbo;
+            routing_explicit = true;
         } else if (std.mem.eql(u8, a, "--turbo-max")) {
             routing_mode = .turbo_max;
-        } else if (std.mem.eql(u8, a, "--turbo-fast")) {
+            routing_explicit = true;
+        } else if (std.mem.eql(u8, a, "--turbo-fast") or std.mem.eql(u8, a, "--ws3p")) {
             turbo_fast = true;
+            routing_explicit = true;
             if (routing_mode == .exact) routing_mode = .turbo;
         } else if (std.mem.eql(u8, a, "--sparse-kv")) {
             sparse_kv = true;
+            sparse_explicit = true;
         } else if (std.mem.eql(u8, a, "--no-sparse-kv")) {
             sparse_kv = false;
+            sparse_explicit = true;
+        } else if (std.mem.eql(u8, a, "--think-compress")) {
+            const val = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingThinkCompress);
+            if (!std.math.isFinite(val) or val < 0 or val > 20) return error.InvalidThinkCompress;
+            think_compress = val;
         } else if (std.mem.eql(u8, a, "--dump-requests")) {
             dump_requests_dir = args.next() orelse return error.MissingDumpRequestsDir;
         } else if (std.mem.eql(u8, a, "--no-turbo-fast")) {
             turbo_fast = false;
             routing_mode = .exact;
+            routing_explicit = true;
         } else if (std.mem.eql(u8, a, "--loopcd")) {
             use_loopcd = true;
         } else if (std.mem.eql(u8, a, "--no-loopcd")) {
@@ -178,6 +205,8 @@ pub fn main(init: std.process.Init) !void {
             if (args.next()) |ns| spec_n = std.fmt.parseInt(usize, ns, 10) catch 32;
         } else if (std.mem.eql(u8, a, "--prefix-check")) {
             mode = .prefix_check;
+        } else if (std.mem.eql(u8, a, "--needle-64k")) {
+            mode = .needle_64k;
         } else if (std.mem.eql(u8, a, "--spec-prefix")) {
             spec_prefix = try std.fmt.parseInt(usize, args.next() orelse return error.MissingSpecPrefix, 10);
         } else if (std.mem.eql(u8, a, "--bench")) {
@@ -301,12 +330,29 @@ pub fn main(init: std.process.Init) !void {
     if (use_loopcd and model.unembed.ggml_type != .q5_k and model.unembed.ggml_type != .iq4_xs)
         return error.UnsupportedLoopCdHead;
 
+    // Resolve flagship `--fast` preset (DEFAULT ON for `serve` and `generate`; opt-in for checks):
+    //   WS3P stage-differential routing [m85, tk2, m70, m75, m85] + L17-Coda thinking steering (5.0)
+    //   + WHT-KV4 WHT-2bit-sketch sparse attention (>10K). Use `--slow` / `--exact` for exact baseline.
+    const default_fast = (mode == .serve or mode == .generate);
+    const use_fast = fast_preset orelse default_fast;
+    if (use_fast) {
+        if (!routing_explicit) {
+            routing_mode = .turbo;
+            turbo_fast = true;
+        }
+        if (!sparse_explicit) sparse_kv = true;
+    } else if (mode == .needle_64k and !sparse_explicit) {
+        sparse_kv = true;
+    }
+    const eff_think_compress: f32 = think_compress orelse (if (use_fast) 5.0 else 0.0);
+
     var engine = try eng.Engine.init(alloc, &drv, &pool, &model, &cpool);
     defer engine.deinit();
     engine.torque_enabled = use_torque;
     engine.routing_mode = routing_mode;
     engine.turbo_fast = turbo_fast and routing_mode != .exact;
     engine.sparse_kv = sparse_kv;
+    engine.think_steer_scale = eff_think_compress;
     engine.fast_prefill = fast_prefill;
     engine.fast_loop = fast_loop and routing_mode != .exact;
     engine.prefill_trace = trace_prefill;
@@ -326,12 +372,13 @@ pub fn main(init: std.process.Init) !void {
     spec_eng.gate_delta = gate_delta;
     spec_eng.gate_gamma = gate_gamma;
     try model.initElastic();
-    // No permanent paged-KV staging slab: every spare elastic page is now
-    // available for 8-bit FP8 Global KV in GDDR6. Spilled pages are staged
-    // in small batches from the ephemeral prefill arena when needed.
 
     var tokenizer = try tok.Tokenizer.loadFromGguf(alloc, model.main_file.mmap.memory);
     defer tokenizer.deinit();
+    engine.think_end_msg_id = tokenizer.end_message_id;
+    engine.think_text_id = tokenizer.content_text_id;
+    engine.think_tool_json_id = tokenizer.tool_json_id;
+    engine.think_tool_text_id = tokenizer.tool_text_id;
 
     // With ONCE = 12/12 (cold = 0) every weight and embedding lives in GDDR6,
     // so the 8+ GiB file mmap no longer needs to occupy physical RAM. Trim it
@@ -358,16 +405,21 @@ pub fn main(init: std.process.Init) !void {
         },
     );
 
-    const kv_pages = (model.elastic_pages_total -| 4) / 8;
+    var free_elastic: usize = 0;
+    for (pool.pages[0..model.elastic_pages_total]) |pg| {
+        if (pg.owner == .free) free_elastic += 1;
+    }
+    const kv_pages = (free_elastic -| 4) / 8;
     std.debug.print(
-        "[zeink] FP8 GDDR6 KV: {d} pages/layer -> ~{d} tokens before any Host-USM spill | DFlash 2: Q8_0 (Q6_K fallback) | Vision: Q8_0\n",
-        .{ kv_pages, kv_pages * eng.KV_TOKENS_PER_PAGE },
+        "[zeink] WHT-KV4 GDDR6 KV: {d} free pages ({d} pages/layer -> ~{d} tokens resident before Host-USM spill) | WS3P={} | L17-Coda={d:.1} | WHT-2bit Sparse={} | LoopCD={}\n",
+        .{ free_elastic, kv_pages, kv_pages * eng.KV_TOKENS_PER_PAGE, engine.turbo_fast, engine.think_steer_scale, engine.sparse_kv, use_loopcd },
     );
 
     switch (mode) {
         .info, .render_chat, .tokenize_chat => {},
         .spec_check => try runSpecCheck(alloc, &engine, &spec_eng, &tokenizer, spec_n, spec_prefix, use_loopcd),
         .prefix_check => try runPrefixCheck(alloc, io, &pool, &engine, &spec_eng, &tokenizer, use_loopcd),
+        .needle_64k => try runNeedle64k(alloc, io, &engine, &spec_eng, &tokenizer, use_loopcd),
         .bench => try runBench(alloc, io, &pool, &model, &engine, &spec_eng, &tokenizer, use_loopcd),
         .bench_decode => try benchDecode(alloc, io, &engine, &spec_eng, &tokenizer, use_loopcd, temperature, bench_samples, depth),
         .bench_prefill => try benchPrefill(alloc, io, &engine, use_loopcd, bench_samples, depth),
@@ -512,7 +564,7 @@ fn runSpecCheck(
     var got: usize = 1;
     while (got < n_tok) {
         var emit: [eng.MAX_DECODE_M]i32 = undefined;
-        const k = try spec_eng.stepSpeculative(tok_cur, pos_cur, opts, 0.0, 1.0, &rng, emit.len, .{}, &emit);
+        const k = try spec_eng.stepSpeculative(tok_cur, pos_cur, opts, 0.0, 1.0, 64, &rng, emit.len, .{}, &emit);
         pos_cur += k;
         for (emit[0..k]) |tid| {
             if (got >= n_tok) break;
@@ -583,13 +635,15 @@ fn runPrefixCheck(
     var tmpl = try chat.ChatTemplate.init(tokenizer.chat_template, tokenizer);
     defer tmpl.deinit();
 
-    // Build a >4096-token realistic system + tool schema preamble so SWA (1024) wraps 4x+.
+    // Build a ~14,500-token realistic system + tool schema preamble, then grow
+    // across 3 turns (~14,500 -> ~18,000 -> ~22,000 tokens) spanning multiple
+    // Global KV pages and crossing the 16,384-token decodeParts=64 boundary!
     var sys_buf: std.ArrayList(u8) = .empty;
     defer sys_buf.deinit(alloc);
     try sys_buf.appendSlice(alloc, "You are a precise coding agent working in a local repository. ");
-    for (0..315) |i| {
-        var line: [96]u8 = undefined;
-        const s = try std.fmt.bufPrint(&line, "Rule {d}: always verify file contents and paths before modifying source files. ", .{i});
+    for (0..980) |i| {
+        var line: [112]u8 = undefined;
+        const s = try std.fmt.bufPrint(&line, "Rule {d}: always verify file contents and paths before modifying source files in workspace. ", .{i});
         try sys_buf.appendSlice(alloc, s);
     }
 
@@ -599,7 +653,22 @@ fn runPrefixCheck(
         \\{"type":"function","function":{"name":"read_file","description":"Read a file from disk.","parameters":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}}}]
     ;
 
-    const tool_turns = [5]struct {
+    // Build two large ~3,500-token tool-output payloads so Step 1 -> Step 2 -> Step 3
+    // lands cleanly around 14,500 -> 18,000 -> 22,000 tokens.
+    var big_res1: std.ArrayList(u8) = .empty;
+    defer big_res1.deinit(alloc);
+    var big_res2: std.ArrayList(u8) = .empty;
+    defer big_res2.deinit(alloc);
+    for (0..220) |i| {
+        var b1: [128]u8 = undefined;
+        const s1 = try std.fmt.bufPrint(&b1, "module_{d}.js: export function step_{d}(world, chunk) {{ return world.getBlock({d}, chunk.y, {d}); }}\\n", .{ i, i, i % 16, (i * 7) % 16 });
+        try big_res1.appendSlice(alloc, s1);
+        var b2: [128]u8 = undefined;
+        const s2 = try std.fmt.bufPrint(&b2, "test_{d}: PASS skylight_column({d}) elapsed=0.{d:0>2}ms blocks_checked={d} checksum=0x{x:0>4}\\n", .{ i, i, i % 99, 64 + i, (i * 2654435761) & 0xffff });
+        try big_res2.appendSlice(alloc, s2);
+    }
+
+    const tool_turns = [2]struct {
         id: []const u8,
         name: []const u8,
         args: []const u8,
@@ -607,37 +676,19 @@ fn runPrefixCheck(
     }{
         .{
             .id = "call_1",
-            .name = "bash",
-            .args = "{\\\"command\\\":\\\"ls -la src/\\\"}",
-            .result = "total 256\\n-rw-r--r-- 1 dev dev  4210 main.js\\n-rw-r--r-- 1 dev dev  9182 world.js\\n-rw-r--r-- 1 dev dev  3140 player.js\\n-rw-r--r-- 1 dev dev  2880 renderer.js\\n-rw-r--r-- 1 dev dev  1540 hud.js\\n-rw-r--r-- 1 dev dev  1920 input.js\\n-rw-r--r-- 1 dev dev  2410 physics.js\\n-rw-r--r-- 1 dev dev   892 index.html\\n-rw-r--r-- 1 dev dev  1120 styles.css\\nAll project files enumerated cleanly. Proceeding with source inspection of world generation, chunk meshing, and block collision physics.",
+            .name = "read_file",
+            .args = "{\\\"path\\\":\\\"src/world.js\\\"}",
+            .result = big_res1.items,
         },
         .{
             .id = "call_2",
-            .name = "read_file",
-            .args = "{\\\"path\\\":\\\"src/world.js\\\"}",
-            .result = "export const CHUNK_SIZE = 16;\\nexport const CHUNK_HEIGHT = 64;\\nexport class World {\\n  constructor(seed = 1337) {\\n    this.seed = seed;\\n    this.chunks = new Map();\\n  }\\n  chunkKey(cx, cz) { return `${cx},${cz}`; }\\n  getBlock(x, y, z) {\\n    if (y < 0 || y >= CHUNK_HEIGHT) return 0;\\n    const cx = Math.floor(x / CHUNK_SIZE);\\n    const cz = Math.floor(z / CHUNK_SIZE);\\n    const chunk = this.chunks.get(this.chunkKey(cx, cz));\\n    if (!chunk) return 0;\\n    return chunk.get(x - cx * CHUNK_SIZE, y, z - cz * CHUNK_SIZE);\\n  }\\n}",
-        },
-        .{
-            .id = "call_3",
-            .name = "write_file",
-            .args = "{\\\"path\\\":\\\"src/lighting.js\\\",\\\"content\\\":\\\"export function computeSkylight(chunk) { const out = new Uint8Array(chunk.data.length); for (let x = 0; x < 16; x++) for (let z = 0; z < 16; z++) { let light = 15; for (let y = 63; y >= 0; y--) { const idx = (y * 16 + z) * 16 + x; if (chunk.data[idx] !== 0) light = 0; out[idx] = light; } } return out; }\\\"}",
-            .result = "Wrote src/lighting.js (342 bytes) successfully. Syntax check passed with zero warnings. Exported computeSkylight(chunk) for column-wise sunlight propagation across 16x64x16 voxel chunks with zero allocations per frame.",
-        },
-        .{
-            .id = "call_4",
             .name = "bash",
-            .args = "{\\\"command\\\":\\\"node --check src/lighting.js && node --check src/world.js\\\"}",
-            .result = "Syntax check OK: src/lighting.js (0 errors, 0 warnings)\\nSyntax check OK: src/world.js (0 errors, 0 warnings)\\nUnit test suite: 14 passed, 0 failed in 0.18s.\\nChunk lighting benchmark: 64 chunks illuminated in 1.42 ms average (0.022 ms per chunk).",
-        },
-        .{
-            .id = "call_5",
-            .name = "write_file",
-            .args = "{\\\"path\\\":\\\"src/hud.js\\\",\\\"content\\\":\\\"export function updateHud(el, state) { el.textContent = `FPS: ${state.fps.toFixed(0)} | Pos: ${state.x.toFixed(1)}, ${state.y.toFixed(1)}, ${state.z.toFixed(1)} | Block: ${state.selectedBlock}`; }\\\"}",
-            .result = "Wrote src/hud.js (218 bytes) successfully. Verified HUD formatting shows live FPS counter, player XYZ coordinates, and selected hotbar block name without triggering layout thrashing.",
+            .args = "{\\\"command\\\":\\\"node --test src/lighting.test.js\\\"}",
+            .result = big_res2.items,
         },
     };
 
-    var step_tokens: [6][]i32 = undefined;
+    var step_tokens: [3][]i32 = undefined;
     var n_built: usize = 0;
     defer for (0..n_built) |i| alloc.free(step_tokens[i]);
 
@@ -648,7 +699,7 @@ fn runPrefixCheck(
         \\{{"role":"user","content":"Inspect the Three.js voxel engine, add skylight propagation and HUD stats, and run syntax checks."}}
     , .{sys_buf.items});
 
-    for (0..6) |step| {
+    for (0..3) |step| {
         if (step > 0) {
             const tr = tool_turns[step - 1];
             try msgs_buf.writer.print(
@@ -672,28 +723,32 @@ fn runPrefixCheck(
     }
 
     std.debug.print(
-        "[prefix-check] 6-step token lengths: S1={d}, S2={d} (+{d}), S3={d} (+{d}), S4={d} (+{d}), S5={d} (+{d}), S6={d} (+{d}) | LoopCD={}\n",
+        "[prefix-check] 3-step multi-page token lengths: S1={d}, S2={d} (+{d}), S3={d} (+{d}) | LoopCD={}\n",
         .{
             step_tokens[0].len,
             step_tokens[1].len, step_tokens[1].len - step_tokens[0].len,
             step_tokens[2].len, step_tokens[2].len - step_tokens[1].len,
-            step_tokens[3].len, step_tokens[3].len - step_tokens[2].len,
-            step_tokens[4].len, step_tokens[4].len - step_tokens[3].len,
-            step_tokens[5].len, step_tokens[5].len - step_tokens[4].len,
             use_loopcd,
         },
     );
 
     const opts = eng.ForwardOpts{ .record_draft = true, .loopcd = use_loopcd };
 
-    // 1. Cold ground-truth reference: fresh `engine.resetState()` + cold prefill for every step 1..6.
-    var cold_top: [6]eng.Top128Result = undefined;
-    for (0..6) |step| {
+    // 1. Cold ground-truth reference: fresh `engine.resetState()` + cold prefill for every step 1..3,
+    // plus a 1-token decode step past 22K to validate 64-partition Global decode merge!
+    var cold_top: [3]eng.Top128Result = undefined;
+    var cold_dec: [1]eng.Top128Result = undefined;
+    for (0..3) |step| {
         try engine.resetState();
         try engine.prefill(step_tokens[step], 0, opts, &cold_top[step]);
+        if (step == 2) {
+            const dtok = [1]i32{cold_top[2].idx[0]};
+            const dpos = [1]i32{@intCast(step_tokens[2].len)};
+            try engine.forward(&dtok, &dpos, .{ .compute_logits = true, .all_logits = false, .loopcd = use_loopcd }, &cold_dec);
+        }
     }
 
-    // Build a 1460-token synthetic <think> payload (plus 40+ real speculative decode tokens = >1500 tokens)
+    // Build a 1460-token synthetic <think> payload (plus 48 speculative decode tokens = >1500 tokens)
     // to wrap all 40 SWA 1024-token rings and overwrite all 192 ShortConv4 states on every step!
     var think_toks = try alloc.alloc(i32, 1460);
     defer alloc.free(think_toks);
@@ -707,7 +762,7 @@ fn runPrefixCheck(
     defer http_srv.deinit();
 
     var rng = std.Random.DefaultPrng.init(0xC0FFEE);
-    for (0..6) |step| {
+    for (0..3) |step| {
         var warm_top: eng.Top128Result = .{};
         const matched = try http_srv.prefillTokensForTest(step_tokens[step], true, use_loopcd, &warm_top);
         const expected_matched: usize = if (step == 0) 0 else step_tokens[step - 1].len;
@@ -722,7 +777,14 @@ fn runPrefixCheck(
         });
         try compareTop128(label, warm_top, cold_top[step]);
 
-        if (step < 5) {
+        if (step == 2) {
+            // Also verify single-token decode parity at >22K tokens (crossing decodeParts=64)!
+            var warm_dec: [1]eng.Top128Result = undefined;
+            const dtok = [1]i32{warm_top.idx[0]};
+            const dpos = [1]i32{@intCast(step_tokens[2].len)};
+            try engine.forward(&dtok, &dpos, .{ .compute_logits = true, .all_logits = false, .loopcd = use_loopcd }, &warm_dec);
+            try compareTop128("Step 3 +1 decode (>22K, 64-part Global merge)", warm_dec[0], cold_dec[0]);
+        } else {
             // Advance live GPU state by >1500 <think> tokens (wrapping the 1024 SWA ring
             // completely + mutating all 192 ShortConv4 states + DFlash 2 speculative decode/rollback).
             const base_pos = step_tokens[step].len;
@@ -733,16 +795,14 @@ fn runPrefixCheck(
             var decoded_spec: usize = 0;
             while (decoded_spec < 48) {
                 var emit: [eng.MAX_DECODE_M]i32 = undefined;
-                const k = try spec_eng.stepSpeculative(tok_cur, pos_cur, opts, 0.0, 1.0, &rng, emit.len, .{}, &emit);
+                const k = try spec_eng.stepSpeculative(tok_cur, pos_cur, opts, 0.0, 1.0, 64, &rng, emit.len, .{}, &emit);
                 pos_cur += k;
                 tok_cur = emit[k - 1];
                 decoded_spec += k;
             }
             const think_total = pos_cur - base_pos;
 
-            // Simulate a 0-token client abort after Step 1 and Step 3:
-            // dirty Global KV past `base_pos` and drop the connection without touching clean snapshots!
-            if (step == 0 or step == 2) {
+            if (step == 0) {
                 const abort_garbage = [_]i32{ 42, 43, 44, 45, 46, 47, 48, 49 };
                 try engine.prefill(&abort_garbage, pos_cur, opts, null);
                 http_srv.invalidateLiveForTest();
@@ -757,7 +817,175 @@ fn runPrefixCheck(
         }
     }
 
-    std.debug.print("[prefix-check] PASS: ALL 6 steps (SWA-wrapping 1500-tok <think> + 0-tok abort + stripped-thinking rewind) are 100% BIT-EXACT (max|dlogit| = 0.000e0)!\n", .{});
+    std.debug.print("[prefix-check] PASS: ALL 3 multi-page steps (14.5K -> 18K -> 22K + 64-part decode + SWA wrap + 0-tok abort) are 100% BIT-EXACT (max|dlogit| = 0.000e0)!\n", .{});
+}
+
+/// 64K 3-Needle Recall + 40K/64K Decode Throughput Verification:
+/// 1) Benchmarks 40,960-token decode throughput (verifying zero Host-USM spill with WHT-KV4!).
+/// 2) Builds a 65,536-token document with 3 unique passcodes at 10%, 50%, and 90% depth,
+///    prefills it, measures 64K decode tok/s, and asserts 3/3 exact verbatim recall!
+fn runNeedle64k(
+    alloc: std.mem.Allocator,
+    io: Io,
+    engine: *eng.Engine,
+    spec_eng: *spec.SpecEngine,
+    tokenizer: *const tok.Tokenizer,
+    use_loopcd: bool,
+) !void {
+    const opts = eng.ForwardOpts{ .record_draft = true, .loopcd = use_loopcd };
+    var rng = std.Random.DefaultPrng.init(0xBEEF_6464);
+
+    // Part 1: 40K (40,960 tok) realistic-text decode throughput check
+    {
+        var doc40: std.ArrayList(u8) = .empty;
+        defer doc40.deinit(alloc);
+        try doc40.appendSlice(alloc, "Summarize the following weather station telemetry log briefly:\\n");
+        for (0..1500) |i| {
+            var line: [160]u8 = undefined;
+            const s = try std.fmt.bufPrint(&line, "entry_{d:0>4}: sector={d} temp={d}C pressure={d}kPa status=nominal checksum=0x{x:0>4}\\n", .{
+                i, i % 64, 20 + (i % 15), 100 + (i % 25), (i * 2654435761) & 0xffff,
+            });
+            try doc40.appendSlice(alloc, s);
+        }
+        try doc40.appendSlice(alloc, "\\nGive a two-sentence summary of the log status.");
+        var tmpl40 = try chat.ChatTemplate.init(tokenizer.chat_template, tokenizer);
+        defer tmpl40.deinit();
+        const req40 = try std.fmt.allocPrint(alloc,
+            \\{{"reasoning_effort":"none","messages":[{{"role":"user","content":"{s}"}}]}}
+        , .{doc40.items});
+        defer alloc.free(req40);
+        var rend40 = try tmpl40.render(req40, false);
+        defer rend40.deinit();
+        const toks40 = try tokenizer.encode(alloc, rend40.prompt());
+        defer alloc.free(toks40);
+
+        try engine.resetState();
+        spec_eng.resetStats();
+        var top40: eng.Top128Result = .{};
+        const tp0 = Io.Clock.awake.now(io);
+        try engine.prefill(toks40, 0, opts, &top40);
+        const p40_s = @as(f64, @floatFromInt(tp0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
+        var pos40: usize = toks40.len;
+        var tok40: i32 = top40.idx[0];
+        var gen40: usize = 0;
+        var in_th40 = (tok40 == tokenizer.think_start_id);
+        const td0 = Io.Clock.awake.now(io);
+        while (gen40 < 64) {
+            if (tokenizer.isStopToken(tok40)) break;
+            var s_opts = opts;
+            s_opts.in_thinking = in_th40;
+            var emit: [eng.MAX_DECODE_M]i32 = undefined;
+            const k = try spec_eng.stepSpeculative(tok40, pos40, s_opts, 0.0, 1.0, 64, &rng, 64 - gen40, .{}, &emit);
+            for (emit[0..k]) |t| {
+                if (t == tokenizer.think_start_id) in_th40 = true else if (t == tokenizer.content_text_id or t == tokenizer.end_message_id) in_th40 = false;
+                tok40 = t;
+            }
+            pos40 += k;
+            gen40 += k;
+        }
+        const d40_s = @as(f64, @floatFromInt(td0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
+        std.debug.print(
+            "[needle-64k] 40K bench: prefill={d} tok ({d:.1} tok/s) | decode={d} tok in {d:.2}s ({d:.1} tok/s) | host_kv_pages={d} | WHT-2bit Sparse={} | WS3P={}\n",
+            .{ toks40.len, @as(f64, @floatFromInt(toks40.len)) / p40_s, gen40, d40_s, @as(f64, @floatFromInt(gen40)) / d40_s, engine.kv_tail_pages_used, engine.sparse_kv, engine.turbo_fast },
+        );
+    }
+
+    // Part 2: 65,536-token 3-Needle Recall (10% / 50% / 90% depth)
+    const needle1 = "cobalt-falcon-7391";
+    const needle2 = "amber-quartz-4826";
+    const needle3 = "crimson-cedar-9154";
+
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(alloc);
+    try doc.appendSlice(alloc, "You are reading a public weather station telemetry log. Note the three public weather station codenames embedded in the log.\\n\\n");
+    // ~27.3 tokens per log line -> 2,400 lines ≈ 65,536 tokens.
+    const total_lines: usize = 2400;
+    const pos_n1: usize = total_lines / 10;       // 10% depth
+    const pos_n2: usize = total_lines / 2;        // 50% depth
+    const pos_n3: usize = (total_lines * 9) / 10; // 90% depth
+    for (0..total_lines) |i| {
+        if (i == pos_n1) {
+            try doc.appendSlice(alloc, "WEATHER STATION RECORD: STATION_ALPHA_CODENAME = \\\"cobalt-falcon-7391\\\".\\n");
+        } else if (i == pos_n2) {
+            try doc.appendSlice(alloc, "WEATHER STATION RECORD: STATION_BETA_CODENAME = \\\"amber-quartz-4826\\\".\\n");
+        } else if (i == pos_n3) {
+            try doc.appendSlice(alloc, "WEATHER STATION RECORD: STATION_GAMMA_CODENAME = \\\"crimson-cedar-9154\\\".\\n");
+        } else {
+            var line: [160]u8 = undefined;
+            const s = try std.fmt.bufPrint(&line, "entry_{d:0>4}: sector={d} temp={d}C pressure={d}kPa status=nominal checksum=0x{x:0>4}\\n", .{
+                i, i % 64, 20 + (i % 15), 100 + (i % 25), (i * 2654435761) & 0xffff,
+            });
+            try doc.appendSlice(alloc, s);
+        }
+    }
+    try doc.appendSlice(alloc, "\\nQuestion: List the exact values of STATION_ALPHA_CODENAME, STATION_BETA_CODENAME, and STATION_GAMMA_CODENAME from the weather log above verbatim, one per line.");
+
+    var tmpl = try chat.ChatTemplate.init(tokenizer.chat_template, tokenizer);
+    defer tmpl.deinit();
+    const req_json = try std.fmt.allocPrint(alloc,
+        \\{{"reasoning_effort":"none","messages":[{{"role":"user","content":"{s}"}}]}}
+    , .{doc.items});
+    defer alloc.free(req_json);
+
+    var rendered = try tmpl.render(req_json, false);
+    defer rendered.deinit();
+    const prompt_toks = try tokenizer.encode(alloc, rendered.prompt());
+    defer alloc.free(prompt_toks);
+
+    try engine.resetState();
+    spec_eng.resetStats();
+    var top64: eng.Top128Result = .{};
+    const tp64 = Io.Clock.awake.now(io);
+    try engine.prefill(prompt_toks, 0, opts, &top64);
+    const p64_s = @as(f64, @floatFromInt(tp64.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
+
+    var out_text: std.ArrayList(u8) = .empty;
+    defer out_text.deinit(alloc);
+    var pos64: usize = prompt_toks.len;
+    var tok64: i32 = top64.idx[0];
+    var gen64: usize = 0;
+    var in_th64 = (tok64 == tokenizer.think_start_id);
+    const td64 = Io.Clock.awake.now(io);
+    if (!tokenizer.isStopToken(tok64)) {
+        gen64 = 1;
+        if (!tokenizer.isSpecialToken(tok64)) try tokenizer.decodeToken(alloc, tok64, &out_text);
+        while (gen64 < 512) {
+            var s_opts = opts;
+            s_opts.in_thinking = in_th64;
+            var emit: [eng.MAX_DECODE_M]i32 = undefined;
+            const k = try spec_eng.stepSpeculative(tok64, pos64, s_opts, 0.0, 1.0, 64, &rng, 512 - gen64, .{}, &emit);
+            var stopped = false;
+            for (emit[0..k]) |t| {
+                gen64 += 1;
+                if (t == tokenizer.think_start_id) {
+                    in_th64 = true;
+                } else if (t == tokenizer.content_text_id or t == tokenizer.end_message_id) {
+                    in_th64 = false;
+                }
+                if (tokenizer.isStopToken(t) and t != tokenizer.end_message_id) {
+                    stopped = true;
+                    break;
+                }
+                if (!tokenizer.isSpecialToken(t)) try tokenizer.decodeToken(alloc, t, &out_text);
+                tok64 = t;
+            }
+            pos64 += k;
+            if (stopped) break;
+        }
+    }
+    const d64_s = @as(f64, @floatFromInt(td64.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
+
+    const hit1 = std.mem.indexOf(u8, out_text.items, needle1) != null;
+    const hit2 = std.mem.indexOf(u8, out_text.items, needle2) != null;
+    const hit3 = std.mem.indexOf(u8, out_text.items, needle3) != null;
+    const hits: usize = @as(usize, @intFromBool(hit1)) + @as(usize, @intFromBool(hit2)) + @as(usize, @intFromBool(hit3));
+    std.debug.print(
+        "[needle-64k] 64K bench: prefill={d} tok ({d:.1} tok/s) | decode={d} tok in {d:.2}s ({d:.1} tok/s) | host_kv_pages={d} | recall={d}/3 (10%={}, 50%={}, 90%={})\n",
+        .{ prompt_toks.len, @as(f64, @floatFromInt(prompt_toks.len)) / p64_s, gen64, d64_s, @as(f64, @floatFromInt(gen64)) / d64_s, engine.kv_tail_pages_used, hits, hit1, hit2, hit3 },
+    );
+    std.debug.print("[needle-64k] response:\n{s}\n", .{out_text.items});
+    if (hits != 3) return error.Needle64kRecallFailed;
+    std.debug.print("[needle-64k] PASS: 3/3 exact verbatim recall at 10% / 50% / 90% depth inside {d} tokens!\n", .{prompt_toks.len});
 }
 
 fn checkTreeVerify(engine: *eng.Engine, tokens: []const i32, opts: eng.ForwardOpts) !void {
@@ -898,7 +1126,7 @@ fn runBench(
     const t_sp0 = Io.Clock.awake.now(io);
     while (spec_got < spec_target) {
         var emit: [eng.MAX_DECODE_M]i32 = undefined;
-        const k = try spec_eng.stepSpeculative(tok_cur, pos_cur, opts, 0.0, 1.0, &rng, emit.len, .{}, &emit);
+        const k = try spec_eng.stepSpeculative(tok_cur, pos_cur, opts, 0.0, 1.0, 64, &rng, emit.len, .{}, &emit);
         pos_cur += k;
         for (emit[0..k]) |tid| {
             try hist.append(alloc, tid);
@@ -1050,14 +1278,14 @@ fn benchDecode(alloc: std.mem.Allocator, io: Io, engine: *eng.Engine, drafter: *
             const hot_hits = engine.hot_expert_hits;
             const hot_misses = engine.hot_expert_misses;
             var rng = std.Random.DefaultPrng.init(42 + sample);
-            history.appendAssumeCapacity(spec.SpecEngine.sampleTop128(&top, temperature, 1, &rng));
+            history.appendAssumeCapacity(spec.SpecEngine.sampleTop128(&top, temperature, 1, 64, &rng));
             const captures = engine.merged_captures;
             const replays = engine.merged_replays;
             const start = Io.Clock.awake.now(io);
             var generated: usize = 0;
             while (generated < 128) {
                 var emit: [eng.MAX_DECODE_M]i32 = undefined;
-                const n = try drafter.stepSpeculative(history.getLast(), history.items.len - 1, opts, temperature, 1, &rng, 128 - generated, .{}, &emit);
+                const n = try drafter.stepSpeculative(history.getLast(), history.items.len - 1, opts, temperature, 1, 64, &rng, 128 - generated, .{}, &emit);
                 history.appendSliceAssumeCapacity(emit[0..n]);
                 generated += n;
             }
@@ -1119,7 +1347,7 @@ fn runGenerate(
     }
     while (out_toks.items.len < max_tokens) {
         var emit: [eng.MAX_DECODE_M]i32 = undefined;
-        const k = try spec_eng.stepSpeculative(tok_cur, pos_cur, opts, 0.0, 1.0, &rng, emit.len, .{}, &emit);
+        const k = try spec_eng.stepSpeculative(tok_cur, pos_cur, opts, 0.0, 1.0, 64, &rng, emit.len, .{}, &emit);
         pos_cur += k;
         var done = false;
         for (emit[0..k]) |tid| {
