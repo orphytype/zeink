@@ -346,6 +346,35 @@ pub const Model = struct {
         const cols: usize = @intCast(ti.cols());
         const rows: usize = @intCast(ti.rows());
         const rb = ti.ggml_type.rowBytes(cols);
+        // Pack dense Q8_0 matrices (rows%32==0, cols%256==0) into 32-row-tiled 1088B blocks
+        // (64B scales + 1024B int8 weights) for 100%-coalesced zero-unpack Xe2 XMX INT8 DPAS!
+        if (ti.ggml_type == .q8_0 and rows >= 64 and (rows % 32) == 0 and (cols % 256) == 0) {
+            const nb: usize = cols / 32;
+            const rb_u: usize = @intCast(rb);
+            const tiles = try self.alloc.alloc(u8, raw.len);
+            defer self.alloc.free(tiles);
+            for (0..rows / 32) |tile| {
+                const base = tile * 32 * rb_u;
+                for (0..nb) |block| {
+                    const dst = tiles[base + block * 1088 ..][0..1088];
+                    for (0..32) |row| {
+                        const src = raw[base + row * rb_u + block * 34 ..][0..34];
+                        @memcpy(dst[row * 2 ..][0..2], src[0..2]);
+                        @memcpy(dst[64 + row * 32 ..][0..32], src[2..34]);
+                    }
+                }
+            }
+            const p = try self.uploadRaw(tiles);
+            return .{
+                .ptr = p,
+                .ggml_type = ti.ggml_type,
+                .rows = @intCast(rows),
+                .cols = @intCast(cols),
+                .row_bytes = rb,
+                .bytes = raw.len,
+                .draft_packed_q8 = true,
+            };
+        }
         const p = try self.uploadRaw(raw);
         return .{
             .ptr = p,
@@ -542,15 +571,11 @@ pub const Model = struct {
             lw.q_clip = try self.uploadTensorF32(gf, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_q_clip.weight", .{il}));
             lw.r_clip = try self.uploadTensorF32(gf, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_rel_clip.weight", .{il}));
 
-            // Transpose attn_rel_bias.weight [extent=1024, d_rel=16] -> rel_pad [16, 1025] (zero at col 1024)
+            // Store attn_rel_bias.weight in contiguous [1025, d_rel=16] layout (64 B / dist = 1 cache line; row 1024 = 0).
             const rb_ti = gf.getTensor(try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_rel_bias.weight", .{il})) orelse return error.MissingTensor;
             const rb_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, gf.tensorSlice(rb_ti)));
             @memset(rel_tmp, 0.0);
-            for (0..REL_EXTENT) |e| {
-                for (0..DREL) |r| {
-                    rel_tmp[r * (REL_EXTENT + 1) + e] = rb_f32[e * DREL + r];
-                }
-            }
+            @memcpy(rel_tmp[0 .. REL_EXTENT * DREL], rb_f32[0 .. REL_EXTENT * DREL]);
             lw.rel_pad = try self.uploadRaw(std.mem.sliceAsBytes(rel_tmp));
 
             // ShortConv4 weights ([C, 4] lag 3..0 in rewrite GGUF layout)

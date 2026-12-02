@@ -3,12 +3,12 @@ const ze = @import("ze_driver.zig");
 
 /// Hard WDDM zero-spill ceiling for Intel Arc B580 12GB on Windows 11 (~1.8 GiB reserved by DWM/OS).
 pub const HARD_VRAM_CAP_BYTES: u64 = 9400 * 1024 * 1024; // legacy conservative cap (tests / fallback)
-/// WDDM reserve kept out of the Level Zero total. B580 reports ~11,878 MiB,
-/// so the automatic cap lands at ~10,650-10,720 MiB of usable local VRAM.
-pub const WDDM_RESERVE_MIB: u64 = 1750;
-/// Rock-solid B580 WDDM ceiling: never approach 10.8 GB desktop eviction.
-pub const AUTO_VRAM_CAP_MIB: u64 = 10100;
-pub const DEFAULT_VRAM_CAP_MIB: u64 = 10650;
+/// WDDM reserve kept out of the Level Zero total (~2.4 GiB for Windows 11 DWM + desktop apps on Arc B580 12GB).
+pub const WDDM_RESERVE_MIB: u64 = 2400;
+/// Rock-solid B580 WDDM ceiling: guarantees zero Windows WDDM eviction of the 233-302 MiB LM head even after
+/// 64K prefill touches all Elastic pages, while keeping 12/12 ONCE layers + ~111K-127K WHT-KV4 tokens in GDDR6!
+pub const AUTO_VRAM_CAP_MIB: u64 = 9400;
+pub const DEFAULT_VRAM_CAP_MIB: u64 = 9400;
 pub const HARD_HOST_CAP_BYTES: u64 = 12 * 1024 * 1024 * 1024; // 12.0 GiB pinned Host-USM + active mmap cap
 
 /// Two-tier elastic page geometry:

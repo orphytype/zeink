@@ -2111,3 +2111,334 @@ test "Ora-2.6bpw IQ4_XS embed_rms_iq4xs_sg16 and IQ3_XXS dense linear match CPU 
     try std.testing.expect(lin_diff < 1e-4);
     std.debug.print("  [Ora IQ4_XS embed + IQ3_XXS deq/lin] PASS (emb={e:.3}, deq={e:.3}, lin={e:.3})\n", .{ emb_diff, deq_diff, lin_diff });
 }
+
+test "Phase 3 XMX INT8 DPAS dense linear (Q8_0 packed/unpacked, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_XXS) matches CPU and M=1==M=8==M=12 bit-exact" {
+    var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer _ = safe.deinit();
+    const alloc = safe.allocator();
+    var threaded: std.Io.Threaded = .init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var f = try openFixture(io, alloc, ORA_GGUF);
+    defer f.close();
+    var drv = try openTestGpu();
+    defer drv.deinit();
+    try drv.loadEmbeddedModules();
+    var pool = mp.MemPool.init(&drv);
+    defer pool.deinit();
+
+    const K: usize = 2304;
+    const N: usize = 64;
+    const M: usize = 12;
+
+    var hx: [M * K]f32 = undefined;
+    for (0..M) |m| for (0..K) |d| {
+        hx[m * K + d] = @sin(@as(f32, @floatFromInt(d + m * 19)) * 0.031 + 0.15) * 0.55;
+    };
+    var xq_cpu: [M * 72]qc.ActQ8_32Cpu = undefined;
+    for (0..M) |m| qc.quantizeX_Q8_32_cpu(hx[m * K ..][0..K], xq_cpu[m * 72 ..][0..72]);
+
+    const d_x = try pool.allocDevice(M * K * 4, 64);
+    defer pool.freeDevice(d_x, M * K * 4);
+    try drv.copySync(d_x, &hx, M * K * 4);
+    const d_xq = try pool.allocDevice(M * 72 * 40, 64);
+    defer pool.freeDevice(d_xq, M * 72 * 40);
+    const d_iq = try pool.allocDevice(iq.TOTAL_BYTES, 64);
+    defer pool.freeDevice(d_iq, iq.TOTAL_BYTES);
+    try drv.copySync(d_iq, iq.raw_blob.ptr, iq.TOTAL_BYTES);
+
+    const k_quant = try drv.createKernel(drv.mod_dp4a.?, "quant_x_q8_32_sg16");
+    defer drv.destroyKernel(k_quant);
+    try drv.setArg(k_quant, 0, d_x);
+    try drv.setArg(k_quant, 1, d_xq);
+    try drv.setArg(k_quant, 2, @as(i32, M));
+    try drv.setArg(k_quant, 3, @as(i32, K));
+    try drv.launch(drv.imm_compute, k_quant, (M * 72 + 15) / 16, 1, 1, 256, 1, 1);
+    try drv.syncImm();
+
+    const d_y1 = try pool.allocDevice(N * 4, 64);
+    defer pool.freeDevice(d_y1, N * 4);
+    const d_y8 = try pool.allocDevice(8 * N * 4, 64);
+    defer pool.freeDevice(d_y8, 8 * N * 4);
+    const d_y12 = try pool.allocDevice(M * N * 4, 64);
+    defer pool.freeDevice(d_y12, M * N * 4);
+
+    // Find one real tensor of each dense type in Ora-2.6bpw.gguf!
+    const target_types = [_]gguf.GgmlType{ .q8_0, .q4_k, .q5_k, .q6_k, .iq4_xs, .iq3_xxs };
+    for (target_types) |gt| {
+        var found: ?gguf.TensorInfo = null;
+        for (f.tensor_list.items) |ti| {
+            if (ti.ggml_type == gt and ti.n_dims == 2 and ti.cols() == K and ti.rows() >= N) {
+                found = ti;
+                break;
+            }
+        }
+        const ti = found orelse continue;
+        const rb: usize = @intCast(gt.rowBytes(K));
+        const raw = f.tensorSlice(ti)[0 .. N * rb];
+
+        // Exact CPU reference: dequantRowScalar(W) . dequant(xq_cpu) for all 6 dense formats!
+        var ref_y: [M * N]f32 = undefined;
+        var w_row: [K]f32 = undefined;
+        var x_q_f32: [M * K]f32 = undefined;
+        for (0..M) |m| for (0..72) |b| {
+            const xb = xq_cpu[m * 72 + b];
+            for (0..32) |u| x_q_f32[m * K + b * 32 + u] = @as(f32, @floatFromInt(xb.q[u])) * xb.d;
+        };
+        for (0..N) |r| {
+            qc.dequantRowScalar(gt, raw[r * rb ..][0..rb], &w_row);
+            for (0..M) |m| {
+                var s: f32 = 0;
+                for (0..K) |d| s += w_row[d] * x_q_f32[m * K + d];
+                ref_y[m * N + r] = s;
+            }
+        }
+
+        // Test unpacked (and for Q8_0, ALSO test 32-row-tiled packed q8p!)
+        const n_modes: usize = if (gt == .q8_0) 2 else 1;
+        for (0..n_modes) |mode| {
+            const packed_q8 = (mode == 1);
+            const names: [2][:0]const u8 = switch (gt) {
+                .q8_0 => if (packed_q8) .{ "xmx_lin_q8p_m8_sg16", "xmx_lin_q8p_m12_sg16" } else .{ "xmx_lin_q8_m8_sg16", "xmx_lin_q8_m12_sg16" },
+                .q4_k => .{ "xmx_lin_q4k_m8_sg16", "xmx_lin_q4k_m12_sg16" },
+                .q5_k => .{ "xmx_lin_q5k_m8_sg16", "xmx_lin_q5k_m12_sg16" },
+                .q6_k => .{ "xmx_lin_q6k_m8_sg16", "xmx_lin_q6k_m12_sg16" },
+                .iq4_xs => .{ "xmx_lin_iq4xs_m8_sg16", "xmx_lin_iq4xs_m12_sg16" },
+                .iq3_xxs => .{ "xmx_lin_iq3xxs_m8_sg16", "xmx_lin_iq3xxs_m12_sg16" },
+                else => unreachable,
+            };
+            const k_m8 = try drv.createKernel(drv.mod_xmx.?, names[0]);
+            const k_m12 = try drv.createKernel(drv.mod_xmx.?, names[1]);
+            defer {
+                drv.destroyKernel(k_m8);
+                drv.destroyKernel(k_m12);
+            }
+            const upload_buf = try alloc.alloc(u8, raw.len);
+            defer alloc.free(upload_buf);
+            if (packed_q8) {
+                const nb = K / 32;
+                for (0..N / 32) |tile| {
+                    const base = tile * 32 * rb;
+                    for (0..nb) |block| {
+                        const dst = upload_buf[base + block * 1088 ..][0..1088];
+                        for (0..32) |row| {
+                            const src = raw[base + row * rb + block * 34 ..][0..34];
+                            @memcpy(dst[row * 2 ..][0..2], src[0..2]);
+                            @memcpy(dst[64 + row * 32 ..][0..32], src[2..34]);
+                        }
+                    }
+                }
+            } else {
+                @memcpy(upload_buf, raw);
+            }
+
+            const dw = try pool.allocDevice(upload_buf.len, 64);
+            defer pool.freeDevice(dw, upload_buf.len);
+            try drv.copySync(dw, upload_buf.ptr, upload_buf.len);
+
+            // Launch M=1, M=8, M=12
+            inline for (.{ .{ k_m8, d_y1, @as(usize, 1) }, .{ k_m8, d_y8, @as(usize, 8) }, .{ k_m12, d_y12, @as(usize, 12) } }) |cfg| {
+                try drv.setArg(cfg[0], 0, dw);
+                try drv.setArg(cfg[0], 1, d_xq);
+                if (gt == .iq3_xxs) {
+                    try drv.setArg(cfg[0], 2, d_iq);
+                    try drv.setArg(cfg[0], 3, cfg[1]);
+                    try drv.setArg(cfg[0], 4, @as(i32, N));
+                    try drv.setArg(cfg[0], 5, @as(i32, K));
+                    try drv.setArg(cfg[0], 6, @as(i32, @intCast(cfg[2])));
+                    try drv.setArg(cfg[0], 7, @as(u64, rb));
+                    try drv.setArg(cfg[0], 8, @as(f32, 0.0));
+                } else {
+                    try drv.setArg(cfg[0], 2, cfg[1]);
+                    try drv.setArg(cfg[0], 3, @as(i32, N));
+                    try drv.setArg(cfg[0], 4, @as(i32, K));
+                    try drv.setArg(cfg[0], 5, @as(i32, @intCast(cfg[2])));
+                    try drv.setArg(cfg[0], 6, @as(u64, rb));
+                    try drv.setArg(cfg[0], 7, @as(f32, 0.0));
+                }
+                try drv.launch(drv.imm_compute, cfg[0], (N + 63) / 64, 1, 1, 64, 1, 1);
+            }
+            try drv.syncImm();
+
+            var y1: [N]f32 = undefined;
+            var y8: [8 * N]f32 = undefined;
+            var y12: [M * N]f32 = undefined;
+            try drv.copySync(&y1, d_y1, N * 4);
+            try drv.copySync(&y8, d_y8, 8 * N * 4);
+            try drv.copySync(&y12, d_y12, M * N * 4);
+
+            var max_cpu: f32 = 0;
+            var max_inv: f32 = 0;
+            for (0..M) |m| for (0..N) |r| {
+                max_cpu = @max(max_cpu, @abs(y12[m * N + r] - ref_y[m * N + r]));
+                if (m < 8) max_inv = @max(max_inv, @abs(y8[m * N + r] - y12[m * N + r]));
+                if (m == 0) max_inv = @max(max_inv, @abs(y1[r] - y12[r]));
+            };
+            std.debug.print("  [XMX INT8 {s}{s}] vs_cpu={e:.3} M1==M8==M12={e:.3}\n", .{
+                @tagName(gt), if (packed_q8) "(packed)" else "", max_cpu, max_inv,
+            });
+            try std.testing.expect(max_cpu < 1e-4);
+            try std.testing.expectEqual(@as(f32, 0.0), max_inv);
+        }
+    }
+}
+
+test "Phase 2 SWA batched GQA + transposed rel_pad [1025, 16] matches M=1 == M=8 bit-exact" {
+    var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer _ = safe.deinit();
+    const alloc = safe.allocator();
+    var drv = try openTestGpu();
+    defer drv.deinit();
+    try drv.loadEmbeddedModules();
+    var pool = mp.MemPool.init(&drv);
+    defer pool.deinit();
+
+    const eng_mod = @import("engine.zig");
+    const NH: usize = 24;
+    const NKV: usize = 8;
+    const HD: usize = 128;
+    const DREL: usize = 16;
+    const SWA_SLOTS: usize = 1036;
+    const M: usize = 8;
+    const kv_len: usize = 512;
+    const sp: usize = 16;
+
+    const d_q = try pool.allocDevice(M * NH * HD * 4, 64);
+    defer pool.freeDevice(d_q, M * NH * HD * 4);
+    const d_r = try pool.allocDevice(M * NH * DREL * 4, 64);
+    defer pool.freeDevice(d_r, M * NH * DREL * 4);
+    const d_rel = try pool.allocDevice(1025 * DREL * 4, 64);
+    defer pool.freeDevice(d_rel, 1025 * DREL * 4);
+    const d_sink = try pool.allocDevice(M * NH * 4, 64);
+    defer pool.freeDevice(d_sink, M * NH * 4);
+    const d_gate = try pool.allocDevice(M * NH * HD * 4, 64);
+    defer pool.freeDevice(d_gate, M * NH * HD * 4);
+    const d_ring = try pool.allocDevice(SWA_SLOTS * 2176, 64);
+    defer pool.freeDevice(d_ring, SWA_SLOTS * 2176);
+    const d_part = try pool.allocDevice(M * NH * sp * (HD + 2) * 4, 64);
+    defer pool.freeDevice(d_part, M * NH * sp * (HD + 2) * 4);
+    const d_out1 = try pool.allocDevice(M * NH * HD * 4, 64);
+    defer pool.freeDevice(d_out1, M * NH * HD * 4);
+    const d_out8 = try pool.allocDevice(M * NH * HD * 4, 64);
+    defer pool.freeDevice(d_out8, M * NH * HD * 4);
+
+    const hq = try alloc.alloc(f32, M * NH * HD);
+    defer alloc.free(hq);
+    const hr = try alloc.alloc(f32, M * NH * DREL);
+    defer alloc.free(hr);
+    const hrel = try alloc.alloc(f32, 1025 * DREL);
+    defer alloc.free(hrel);
+    const hsink = try alloc.alloc(f32, M * NH);
+    defer alloc.free(hsink);
+    const hgate = try alloc.alloc(f32, M * NH * HD);
+    defer alloc.free(hgate);
+    const hring = try alloc.alloc(u8, SWA_SLOTS * 2176);
+    defer alloc.free(hring);
+    for (hq, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.013) * 0.7;
+    for (hr, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.071) * 0.4;
+    @memset(hrel, 0);
+    for (0..1024 * DREL) |i| hrel[i] = @sin(@as(f32, @floatFromInt(i)) * 0.019) * 0.2;
+    for (hsink, 0..) |*v, i| v.* = -0.3 + @sin(@as(f32, @floatFromInt(i)) * 0.2) * 0.5;
+    for (hgate, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.029) * 1.1;
+    // Populate SWA FP8 blocks with valid finite fp16 scale (0x3800 = 0.5) and e4m3 bytes
+    @memset(hring, 0);
+    for (0..kv_len) |t| {
+        const base = (t % SWA_SLOTS) * 2176;
+        for (0..2) |kv_sel| {
+            for (0..NKV) |kh| {
+                for (0..4) |bi| {
+                    const off = base + kv_sel * 1088 + kh * 136 + bi * 34;
+                    hring[off] = 0x00;
+                    hring[off + 1] = 0x38; // 0.5f16
+                    for (0..32) |u| hring[off + 2 + u] = @intCast(((t * 17 + kh * 7 + bi * 3 + u * 5) & 0x3F) | 0x20);
+                }
+            }
+        }
+    }
+    try drv.copySync(d_q, hq.ptr, hq.len * 4);
+    try drv.copySync(d_r, hr.ptr, hr.len * 4);
+    try drv.copySync(d_rel, hrel.ptr, hrel.len * 4);
+    try drv.copySync(d_sink, hsink.ptr, hsink.len * 4);
+    try drv.copySync(d_gate, hgate.ptr, hgate.len * 4);
+    try drv.copySync(d_ring, hring.ptr, hring.len);
+
+    const st_raw = try pool.allocHostPinned(@sizeOf(eng_mod.StepState), 64);
+    defer pool.freeHostPinned(st_raw, @sizeOf(eng_mod.StepState));
+    const st: *eng_mod.StepState = @ptrCast(@alignCast(st_raw));
+    st.* = .{};
+
+    const k_swa = try drv.createKernel(drv.mod_light.?, "relpos_swa_batched_decode_sg16");
+    const k_mrg = try drv.createKernel(drv.mod_light.?, "relpos_gqa_merge_decode");
+    defer {
+        drv.destroyKernel(k_swa);
+        drv.destroyKernel(k_mrg);
+    }
+
+    // 1. Batched M=8 (row_stride=8, local=128, SLM-shared 24x reuse)
+    st.m = @intCast(M);
+    st.pos0 = @intCast(kv_len - M);
+    for (0..M) |r| st.positions[r] = @intCast(kv_len - M + r);
+    try drv.setArg(k_swa, 0, d_q);
+    try drv.setArg(k_swa, 1, d_r);
+    try drv.setArg(k_swa, 2, d_rel);
+    try drv.setArg(k_swa, 3, d_sink);
+    try drv.setArg(k_swa, 4, d_gate);
+    try drv.setArg(k_swa, 5, d_ring);
+    try drv.setArg(k_swa, 6, st);
+    try drv.setArg(k_swa, 7, d_out8);
+    try drv.setArg(k_swa, 8, @as(i32, 1024));
+    try drv.setArg(k_swa, 9, @as(i32, 1024));
+    try drv.setArg(k_swa, 10, @as(usize, 0));
+    try drv.setArg(k_swa, 11, d_part);
+    try drv.setArg(k_swa, 12, @as(i32, 8));
+    try drv.setArg(k_swa, 13, @as(i32, sp));
+    try drv.launch(drv.imm_compute, k_swa, NKV, sp, 1, 128, 1, 1);
+    try drv.appendBarrier(drv.imm_compute);
+    try drv.setArg(k_mrg, 0, d_part);
+    try drv.setArg(k_mrg, 1, d_gate);
+    try drv.setArg(k_mrg, 2, d_out8);
+    try drv.setArg(k_mrg, 3, @as(i32, sp));
+    try drv.launch(drv.imm_compute, k_mrg, M, NH, 1, HD, 1, 1);
+    try drv.syncImm();
+
+    // 2. Sequential M=1 for each row r=0..7 (row_stride=1, local=64, 4 parts/WG)
+    for (0..M) |r| {
+        st.m = 1;
+        st.pos0 = @intCast(kv_len - M + r);
+        st.positions[0] = st.pos0;
+        try drv.setArg(k_swa, 0, d_q + r * NH * HD * 4);
+        try drv.setArg(k_swa, 1, d_r + r * NH * DREL * 4);
+        try drv.setArg(k_swa, 2, d_rel);
+        try drv.setArg(k_swa, 3, d_sink + r * NH * 4);
+        try drv.setArg(k_swa, 4, d_gate + r * NH * HD * 4);
+        try drv.setArg(k_swa, 5, d_ring);
+        try drv.setArg(k_swa, 6, st);
+        try drv.setArg(k_swa, 7, d_out1 + r * NH * HD * 4);
+        try drv.setArg(k_swa, 8, @as(i32, 1024));
+        try drv.setArg(k_swa, 9, @as(i32, 1024));
+        try drv.setArg(k_swa, 10, @as(usize, 0));
+        try drv.setArg(k_swa, 11, d_part);
+        try drv.setArg(k_swa, 12, @as(i32, 1));
+        try drv.setArg(k_swa, 13, @as(i32, sp));
+        try drv.launch(drv.imm_compute, k_swa, NKV, sp / 4, 1, 64, 1, 1);
+        try drv.appendBarrier(drv.imm_compute);
+        try drv.setArg(k_mrg, 0, d_part);
+        try drv.setArg(k_mrg, 1, d_gate + r * NH * HD * 4);
+        try drv.setArg(k_mrg, 2, d_out1 + r * NH * HD * 4);
+        try drv.setArg(k_mrg, 3, @as(i32, sp));
+        try drv.launch(drv.imm_compute, k_mrg, 1, NH, 1, HD, 1, 1);
+        try drv.syncImm();
+    }
+
+    const got1 = try alloc.alloc(f32, M * NH * HD);
+    defer alloc.free(got1);
+    const got8 = try alloc.alloc(f32, M * NH * HD);
+    defer alloc.free(got8);
+    try drv.copySync(got1.ptr, d_out1, got1.len * 4);
+    try drv.copySync(got8.ptr, d_out8, got8.len * 4);
+    var md: f32 = 0;
+    for (0..got1.len) |i| md = @max(md, @abs(got1[i] - got8[i]));
+    std.debug.print("  [Phase 2 SWA batched GQA M=1 vs M=8] max_diff={e:.3}\n", .{md});
+    try std.testing.expectEqual(@as(f32, 0.0), md);
+}

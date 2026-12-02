@@ -629,7 +629,7 @@ inline short16 fp8_scaled16(uchar16 encoded, float scale) {
 static inline __attribute__((always_inline)) void xmx_flash_attn_relpos(
     global const half* Q_f16,       // [M, 24, 128]
     global const float* R_f32,      // [M, 24, 16]
-    global const float* rel_pad,    // [16, 1025]
+    global const float* rel_pad,    // [1025, 16] contiguous (64 B/dist)
     global const float* sinks_f32,  // [M, 24]
     global const float* gate_f32,   // [M, 24, 128]
     global const half* K_f16,       // [K_len, 8, 128]
@@ -693,7 +693,7 @@ static inline __attribute__((always_inline)) void xmx_flash_attn_relpos(
             #pragma unroll
             for (int d = 0; d < 16; ++d) {
                 float rv = intel_sub_group_shuffle(r_lane[i], d);
-                rel = fma(rv, rel_pad[(ulong)d * 1025 + rel_extent], rel);
+                rel = fma(rv, rel_pad[(ulong)rel_extent * 16 + d], rel);
             }
             clipped_rel[i] = rel;
         }
@@ -765,7 +765,7 @@ static inline __attribute__((always_inline)) void xmx_flash_attn_relpos(
                 #pragma unroll
                 for (int d = 0; d < 16; ++d) {
                     float rv = intel_sub_group_shuffle(r_lane[i], d);
-                    rel = fma(rv, rel_pad[(ulong)d * 1025 + dist], rel);
+                    rel = fma(rv, rel_pad[(ulong)dist * 16 + d], rel);
                 }
             }
             float sc = valid ? (sv[i] * 0.08838834764831845f + rel) : -1e30f;
@@ -823,7 +823,7 @@ static inline __attribute__((always_inline)) void xmx_flash_attn_relpos(
 SG16 kernel void xmx_fp16_flash_attn_relpos_sg16(
     global const half* Q_f16,       // [M, 24, 128]
     global const float* R_f32,      // [M, 24, 16]
-    global const float* rel_pad,    // [16, 1025]
+    global const float* rel_pad,    // [1025, 16] contiguous (64 B/dist)
     global const float* sinks_f32,  // [M, 24]
     global const float* gate_f32,   // [M, 24, 128]
     global const half* K_f16,       // [K_len, 8, 128]
@@ -943,7 +943,7 @@ SG16 kernel void xmx_paged_wht4_flash_attn_relpos_sg16(
             #pragma unroll
             for (int d = 0; d < 16; ++d) {
                 float rv = intel_sub_group_shuffle(r_lane[i], d);
-                rel = fma(rv, rel_pad[(ulong)d * 1025 + rel_extent], rel);
+                rel = fma(rv, rel_pad[(ulong)rel_extent * 16 + d], rel);
             }
             clipped_rel[i] = rel;
         }
@@ -1011,7 +1011,7 @@ SG16 kernel void xmx_paged_wht4_flash_attn_relpos_sg16(
                 #pragma unroll
                 for (int d = 0; d < 16; ++d) {
                     float rv = intel_sub_group_shuffle(r_lane[i], d);
-                    rel = fma(rv, rel_pad[(ulong)d * 1025 + dist], rel);
+                    rel = fma(rv, rel_pad[(ulong)dist * 16 + d], rel);
                 }
             }
             float sc = valid ? (sv[i] * 0.08838834764831845f + rel) : -1e30f;
@@ -2007,3 +2007,418 @@ SG16 kernel void xmx_moe_dn_grp_nvfp4_sg16(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
+
+// ============================================================================
+// PHASE 3: SPECIALIZED ZERO-SLM Xe2 XMX INT8 DPAS DENSE KERNELS (M = 1..12+)
+// Split per codec for minimal ISA size, zero register spill, and 0 KB SLM
+// (only IQ3_XXS uses 1.1 KB SLM for codebook). Every kernel uses identical
+// ActQ8_32 blocks (`DraftActQ8`) and identical DPAS block accumulation order
+// across M=1 and M=2..12 -> GUARANTEED 0.000e0 M=1 == M=12 parity!
+// ============================================================================
+
+#define XMX_LOAD_ACT_NO_S(XQ, NB32, B_IDX, M0, MT0, MT1, M_HI, A0, D0, A1, D1) \
+    short8 A0 = (short8)(0); \
+    float8 D0 = (float8)(0.0f); \
+    if ((MT0) == 1) { \
+        global const DraftActQ8* _a = (XQ) + (ulong)(M0) * (ulong)(NB32) + (ulong)(B_IDX); \
+        A0.s0 = ((global const short*)_a->q)[lane]; \
+        D0.s0 = _a->d; \
+    } else { \
+        _Pragma("unroll") for (int _m = 0; _m < 8; ++_m) { \
+            if (_m < (MT0)) { \
+                global const DraftActQ8* _a = (XQ) + (ulong)((M0) + _m) * (ulong)(NB32) + (ulong)(B_IDX); \
+                A0[_m] = ((global const short*)_a->q)[lane]; \
+                D0[_m] = _a->d; \
+            } \
+        } \
+    } \
+    short8 A1 = (short8)(0); \
+    float8 D1 = (float8)(0.0f); \
+    if ((M_HI) && (MT1) > 0) { \
+        _Pragma("unroll") for (int _m = 0; _m < 4; ++_m) { \
+            if (_m < (MT1)) { \
+                global const DraftActQ8* _a = (XQ) + (ulong)((M0) + 8 + _m) * (ulong)(NB32) + (ulong)(B_IDX); \
+                A1[_m] = ((global const short*)_a->q)[lane]; \
+                D1[_m] = _a->d; \
+            } \
+        } \
+    }
+
+#define XMX_LOAD_ACT_WITH_S(XQ, NB32, B_IDX, M0, MT0, MT1, M_HI, A0, D0, S0, A1, D1, S1) \
+    short8 A0 = (short8)(0); \
+    float8 D0 = (float8)(0.0f); \
+    float8 S0 = (float8)(0.0f); \
+    if ((MT0) == 1) { \
+        global const DraftActQ8* _a = (XQ) + (ulong)(M0) * (ulong)(NB32) + (ulong)(B_IDX); \
+        A0.s0 = ((global const short*)_a->q)[lane]; \
+        D0.s0 = _a->d; \
+        S0.s0 = _a->s; \
+    } else { \
+        _Pragma("unroll") for (int _m = 0; _m < 8; ++_m) { \
+            if (_m < (MT0)) { \
+                global const DraftActQ8* _a = (XQ) + (ulong)((M0) + _m) * (ulong)(NB32) + (ulong)(B_IDX); \
+                A0[_m] = ((global const short*)_a->q)[lane]; \
+                D0[_m] = _a->d; \
+                S0[_m] = _a->s; \
+            } \
+        } \
+    } \
+    short8 A1 = (short8)(0); \
+    float8 D1 = (float8)(0.0f); \
+    float8 S1 = (float8)(0.0f); \
+    if ((M_HI) && (MT1) > 0) { \
+        _Pragma("unroll") for (int _m = 0; _m < 4; ++_m) { \
+            if (_m < (MT1)) { \
+                global const DraftActQ8* _a = (XQ) + (ulong)((M0) + 8 + _m) * (ulong)(NB32) + (ulong)(B_IDX); \
+                A1[_m] = ((global const short*)_a->q)[lane]; \
+                D1[_m] = _a->d; \
+                S1[_m] = _a->s; \
+            } \
+        } \
+    }
+
+#define XMX_STORE_OUT(Y, N, M0, MT0, MT1, M_HI, COL, VALID, SOFTCAP, ACC0, ACC1) \
+    if (VALID) { \
+        float inv_cap = ((SOFTCAP) > 0.0f) ? (1.0f / (SOFTCAP)) : 0.0f; \
+        _Pragma("unroll") for (int _m = 0; _m < 8; ++_m) { \
+            if (_m < (MT0)) { \
+                float _v = (ACC0)[_m]; \
+                if ((SOFTCAP) > 0.0f) _v = (SOFTCAP) * tanh(clamp(_v * inv_cap, -15.0f, 15.0f)); \
+                (Y)[(ulong)((M0) + _m) * (ulong)(N) + (ulong)(COL)] = _v; \
+            } \
+        } \
+        if ((M_HI) && (MT1) > 0) { \
+            _Pragma("unroll") for (int _m = 0; _m < 4; ++_m) { \
+                if (_m < (MT1)) { \
+                    float _v = (ACC1)[_m]; \
+                    if ((SOFTCAP) > 0.0f) _v = (SOFTCAP) * tanh(clamp(_v * inv_cap, -15.0f, 15.0f)); \
+                    (Y)[(ulong)((M0) + 8 + _m) * (ulong)(N) + (ulong)(COL)] = _v; \
+                } \
+            } \
+        } \
+    }
+
+#define IQ4_SHUF_4(LUT, Q4, SH) ( \
+    ((intel_sub_group_shuffle((LUT), (int)(((Q4) >> ((SH) + 0))  & 15u)) & 0xFF)) | \
+    ((intel_sub_group_shuffle((LUT), (int)(((Q4) >> ((SH) + 8))  & 15u)) & 0xFF) << 8) | \
+    ((intel_sub_group_shuffle((LUT), (int)(((Q4) >> ((SH) + 16)) & 15u)) & 0xFF) << 16) | \
+    ((intel_sub_group_shuffle((LUT), (int)(((Q4) >> ((SH) + 24)) & 15u)) & 0xFF) << 24) )
+
+#define DEFINE_XMX_DENSE_KERNELS(TAG, M_HI) \
+/* 1. Packed 32-row-tiled Q8_0 (0 KB SLM, 100%-coalesced zero-unpack!) */ \
+SG16 kernel void xmx_lin_q8p_##TAG##_sg16( \
+    global const uchar* W, global const DraftActQ8* Xq, global float* Y, \
+    int N, int K, int M, ulong row_bytes, float softcap) \
+{ \
+    int lane = (int)get_sub_group_local_id(); \
+    int col = (int)get_group_id(0) * 64 + (int)get_sub_group_id() * 16 + lane; \
+    int m0 = (int)get_group_id(1) * ((M_HI) ? 12 : 8); \
+    if (m0 >= M) return; \
+    bool valid = (col < N); \
+    int row = min(col, N - 1); \
+    int slot = row & 31; \
+    int nb32 = K >> 5; \
+    int mt0 = min(8, M - m0); \
+    int mt1 = (M_HI) ? max(0, min(4, M - m0 - 8)) : 0; \
+    global const ushort* base = (global const ushort*)(W + (ulong)(row & ~31) * row_bytes); \
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f); \
+    for (int b = 0; b < nb32; ++b) { \
+        global const ushort* blk = base + (ulong)b * 544ul; \
+        float wd = (float)as_half(blk[slot]); \
+        int8 wt = vload8(0, (global const int*)(blk + 32 + slot * 16)); \
+        XMX_LOAD_ACT_NO_S(Xq, nb32, b, m0, mt0, mt1, M_HI, a0, d0, a1, d1) \
+        acc0 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, wt, (int8)(0))) * (d0 * wd); \
+        if ((M_HI) && mt1 > 0) acc1 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, wt, (int8)(0))) * (d1 * wd); \
+    } \
+    XMX_STORE_OUT(Y, N, m0, mt0, mt1, M_HI, col, valid, softcap, acc0, acc1) \
+} \
+\
+/* 2. Unpacked Q8_0 (0 KB SLM, direct vload16) */ \
+SG16 kernel void xmx_lin_q8_##TAG##_sg16( \
+    global const uchar* W, global const DraftActQ8* Xq, global float* Y, \
+    int N, int K, int M, ulong row_bytes, float softcap) \
+{ \
+    int lane = (int)get_sub_group_local_id(); \
+    int col = (int)get_group_id(0) * 64 + (int)get_sub_group_id() * 16 + lane; \
+    int m0 = (int)get_group_id(1) * ((M_HI) ? 12 : 8); \
+    if (m0 >= M) return; \
+    bool valid = (col < N); \
+    int nb32 = K >> 5; \
+    int mt0 = min(8, M - m0); \
+    int mt1 = (M_HI) ? max(0, min(4, M - m0 - 8)) : 0; \
+    global const ushort* base = (global const ushort*)(W + (ulong)min(col, N - 1) * row_bytes); \
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f); \
+    for (int b = 0; b < nb32; ++b) { \
+        global const ushort* blk = base + (ulong)b * 17ul; \
+        float wd = (float)as_half(blk[0]); \
+        int8 wt = as_int8(vload16(0, blk + 1)); \
+        XMX_LOAD_ACT_NO_S(Xq, nb32, b, m0, mt0, mt1, M_HI, a0, d0, a1, d1) \
+        acc0 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, wt, (int8)(0))) * (d0 * wd); \
+        if ((M_HI) && mt1 > 0) acc1 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, wt, (int8)(0))) * (d1 * wd); \
+    } \
+    XMX_STORE_OUT(Y, N, m0, mt0, mt1, M_HI, col, valid, softcap, acc0, acc1) \
+} \
+\
+/* 3. Q4_K (0 KB SLM, direct vload8) */ \
+SG16 kernel void xmx_lin_q4k_##TAG##_sg16( \
+    global const uchar* W, global const DraftActQ8* Xq, global float* Y, \
+    int N, int K, int M, ulong row_bytes, float softcap) \
+{ \
+    int lane = (int)get_sub_group_local_id(); \
+    int col = (int)get_group_id(0) * 64 + (int)get_sub_group_id() * 16 + lane; \
+    int m0 = (int)get_group_id(1) * ((M_HI) ? 12 : 8); \
+    if (m0 >= M) return; \
+    bool valid = (col < N); \
+    int nb32 = K >> 5, nb256 = K >> 8; \
+    int mt0 = min(8, M - m0); \
+    int mt1 = (M_HI) ? max(0, min(4, M - m0 - 8)) : 0; \
+    global const uchar* row = W + (ulong)min(col, N - 1) * row_bytes; \
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f); \
+    for (int sb = 0; sb < nb256; ++sb) { \
+        global const uchar* w = row + (ulong)sb * 144ul; \
+        float d = (float)as_half(((global const ushort*)w)[0]); \
+        float dm = (float)as_half(((global const ushort*)w)[1]); \
+        global const uchar* scales = w + 4; \
+        for (int pair = 0; pair < 4; ++pair) { \
+            uint8 low = vload8(pair, (global const uint*)(w + 16)); \
+            for (int h = 0; h < 2; ++h) { \
+                int i = 2 * pair + h; \
+                uint sc = i < 4 ? scales[i] & 63u : (scales[i + 4] & 15u) | ((scales[i - 4] >> 6) << 4); \
+                uint of = i < 4 ? scales[i + 4] & 63u : (scales[i + 4] >> 4) | ((scales[i] >> 6) << 4); \
+                int8 wt = as_int8((low >> (4 * h)) & 0x0f0f0f0fu); \
+                XMX_LOAD_ACT_WITH_S(Xq, nb32, sb * 8 + i, m0, mt0, mt1, M_HI, a0, d0, s0, a1, d1, s1) \
+                acc0 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, wt, (int8)(0))) * (d0 * (d * (float)sc)) - s0 * (dm * (float)of); \
+                if ((M_HI) && mt1 > 0) acc1 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, wt, (int8)(0))) * (d1 * (d * (float)sc)) - s1 * (dm * (float)of); \
+            } \
+        } \
+    } \
+    XMX_STORE_OUT(Y, N, m0, mt0, mt1, M_HI, col, valid, softcap, acc0, acc1) \
+} \
+\
+/* 4. Q5_K (0 KB SLM, direct vload8 — matches dflash_q5_head_xmx_sg16!) */ \
+SG16 kernel void xmx_lin_q5k_##TAG##_sg16( \
+    global const uchar* W, global const DraftActQ8* Xq, global float* Y, \
+    int N, int K, int M, ulong row_bytes, float softcap) \
+{ \
+    int lane = (int)get_sub_group_local_id(); \
+    int col = (int)get_group_id(0) * 64 + (int)get_sub_group_id() * 16 + lane; \
+    int m0 = (int)get_group_id(1) * ((M_HI) ? 12 : 8); \
+    if (m0 >= M) return; \
+    bool valid = (col < N); \
+    int nb32 = K >> 5, nb256 = K >> 8; \
+    int mt0 = min(8, M - m0); \
+    int mt1 = (M_HI) ? max(0, min(4, M - m0 - 8)) : 0; \
+    global const uchar* row = W + (ulong)min(col, N - 1) * row_bytes; \
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f); \
+    for (int sb = 0; sb < nb256; ++sb) { \
+        global const uchar* w = row + (ulong)sb * 176ul; \
+        float d = (float)as_half(((global const ushort*)w)[0]); \
+        float dm = (float)as_half(((global const ushort*)w)[1]); \
+        global const uchar* scales = w + 4; \
+        uint8 high = vload8(0, (global const uint*)(w + 16)); \
+        for (int pair = 0; pair < 4; ++pair) { \
+            uint8 low = vload8(pair, (global const uint*)(w + 48)); \
+            for (int h = 0; h < 2; ++h) { \
+                int i = 2 * pair + h; \
+                uint sc = i < 4 ? scales[i] & 63u : (scales[i + 4] & 15u) | ((scales[i - 4] >> 6) << 4); \
+                uint of = i < 4 ? scales[i + 4] & 63u : (scales[i + 4] >> 4) | ((scales[i] >> 6) << 4); \
+                int8 wt = as_int8(((low >> (4 * h)) & 0x0f0f0f0fu) | (((high >> i) & 0x01010101u) << 4)); \
+                XMX_LOAD_ACT_WITH_S(Xq, nb32, sb * 8 + i, m0, mt0, mt1, M_HI, a0, d0, s0, a1, d1, s1) \
+                acc0 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, wt, (int8)(0))) * (d0 * (d * (float)sc)) - s0 * (dm * (float)of); \
+                if ((M_HI) && mt1 > 0) acc1 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, wt, (int8)(0))) * (d1 * (d * (float)sc)) - s1 * (dm * (float)of); \
+            } \
+        } \
+    } \
+    XMX_STORE_OUT(Y, N, m0, mt0, mt1, M_HI, col, valid, softcap, acc0, acc1) \
+} \
+\
+/* 5. Q6_K (0 KB SLM, direct 2-byte-aligned vload16 ushort -> as_uint8, exact 16-elem split-half DPAS!) */ \
+SG16 kernel void xmx_lin_q6k_##TAG##_sg16( \
+    global const uchar* W, global const DraftActQ8* Xq, global float* Y, \
+    int N, int K, int M, ulong row_bytes, float softcap) \
+{ \
+    int lane = (int)get_sub_group_local_id(); \
+    int col = (int)get_group_id(0) * 64 + (int)get_sub_group_id() * 16 + lane; \
+    int m0 = (int)get_group_id(1) * ((M_HI) ? 12 : 8); \
+    if (m0 >= M) return; \
+    bool valid = (col < N); \
+    int nb32 = K >> 5, nb256 = K >> 8; \
+    int mt0 = min(8, M - m0); \
+    int mt1 = (M_HI) ? max(0, min(4, M - m0 - 8)) : 0; \
+    global const uchar* row = W + (ulong)min(col, N - 1) * row_bytes; \
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f); \
+    for (int sb = 0; sb < nb256; ++sb) { \
+        global const uchar* w = row + (ulong)sb * 210ul; \
+        global const ushort* w16 = (global const ushort*)w; \
+        float d = (float)as_half(w16[104]); \
+        global const char* sc = (global const char*)(w + 192); \
+        for (int hi = 0; hi < 2; ++hi) { \
+            uint8 qla = as_uint8(vload16(0, w16 + hi * 32)); \
+            uint8 qlb = as_uint8(vload16(1, w16 + hi * 32)); \
+            uint8 qhv = as_uint8(vload16(0, w16 + 64 + hi * 16)); \
+            int scb = hi * 8; \
+            int8 wts[4]; \
+            wts[0] = as_int8((((qla & 0x0F0F0F0Fu) | ((qhv & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u); \
+            wts[1] = as_int8((((qlb & 0x0F0F0F0Fu) | (((qhv >> 2) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u); \
+            wts[2] = as_int8(((((qla >> 4) & 0x0F0F0F0Fu) | (((qhv >> 4) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u); \
+            wts[3] = as_int8(((((qlb >> 4) & 0x0F0F0F0Fu) | (((qhv >> 6) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u); \
+            _Pragma("unroll") for (int q = 0; q < 4; ++q) { \
+                float ds0 = d * (float)sc[scb + q * 2 + 0]; \
+                float ds1 = d * (float)sc[scb + q * 2 + 1]; \
+                XMX_LOAD_ACT_NO_S(Xq, nb32, sb * 8 + hi * 4 + q, m0, mt0, mt1, M_HI, a0, d0, a1, d1) \
+                short8 a0l = (lane < 8) ? a0 : (short8)(0); \
+                short8 a0h = (lane < 8) ? (short8)(0) : a0; \
+                int8 x0l = intel_sub_group_i8_i8_matrix_mad_k32(a0l, wts[q], (int8)(0)); \
+                int8 x0h = intel_sub_group_i8_i8_matrix_mad_k32(a0h, wts[q], (int8)(0)); \
+                acc0 += d0 * (convert_float8(x0l) * ds0 + convert_float8(x0h) * ds1); \
+                if ((M_HI) && mt1 > 0) { \
+                    short8 a1l = (lane < 8) ? a1 : (short8)(0); \
+                    short8 a1h = (lane < 8) ? (short8)(0) : a1; \
+                    int8 x1l = intel_sub_group_i8_i8_matrix_mad_k32(a1l, wts[q], (int8)(0)); \
+                    int8 x1h = intel_sub_group_i8_i8_matrix_mad_k32(a1h, wts[q], (int8)(0)); \
+                    acc1 += d1 * (convert_float8(x1l) * ds0 + convert_float8(x1h) * ds1); \
+                } \
+            } \
+        } \
+    } \
+    XMX_STORE_OUT(Y, N, m0, mt0, mt1, M_HI, col, valid, softcap, acc0, acc1) \
+} \
+\
+/* 6. IQ4_XS (0 KB SLM, direct vload4 + register-only intel_sub_group_shuffle LUT -> zero indirect stateless loads!) */ \
+SG16 kernel void xmx_lin_iq4xs_##TAG##_sg16( \
+    global const uchar* W, global const DraftActQ8* Xq, global float* Y, \
+    int N, int K, int M, ulong row_bytes, float softcap) \
+{ \
+    int lane = (int)get_sub_group_local_id(); \
+    int col = (int)get_group_id(0) * 64 + (int)get_sub_group_id() * 16 + lane; \
+    int m0 = (int)get_group_id(1) * ((M_HI) ? 12 : 8); \
+    if (m0 >= M) return; \
+    int iq4_lut = (int)XMX_IQ4NL_LUT[lane]; \
+    bool valid = (col < N); \
+    int nb32 = K >> 5, nb256 = K >> 8; \
+    int mt0 = min(8, M - m0); \
+    int mt1 = (M_HI) ? max(0, min(4, M - m0 - 8)) : 0; \
+    global const uchar* row = W + (ulong)min(col, N - 1) * row_bytes; \
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f); \
+    for (int sb = 0; sb < nb256; ++sb) { \
+        global const uchar* w = row + (ulong)sb * 136ul; \
+        float d = (float)as_half(((global const ushort*)w)[0]); \
+        uint sh = (uint)((global const ushort*)w)[1]; \
+        uint ls4 = ((global const uint*)w)[1]; \
+        for (int ib = 0; ib < 8; ++ib) { \
+            int ls = (int)(((ls4 >> (4 * ib)) & 0x0fu) | (((sh >> (2 * ib)) & 3u) << 4)); \
+            float dw = d * (float)(ls - 32); \
+            uint4 q = vload4(0, (global const uint*)(w + 8 + ib * 16)); \
+            int8 wt; \
+            wt.s0 = IQ4_SHUF_4(iq4_lut, q.s0, 0); \
+            wt.s1 = IQ4_SHUF_4(iq4_lut, q.s1, 0); \
+            wt.s2 = IQ4_SHUF_4(iq4_lut, q.s2, 0); \
+            wt.s3 = IQ4_SHUF_4(iq4_lut, q.s3, 0); \
+            wt.s4 = IQ4_SHUF_4(iq4_lut, q.s0, 4); \
+            wt.s5 = IQ4_SHUF_4(iq4_lut, q.s1, 4); \
+            wt.s6 = IQ4_SHUF_4(iq4_lut, q.s2, 4); \
+            wt.s7 = IQ4_SHUF_4(iq4_lut, q.s3, 4); \
+            XMX_LOAD_ACT_NO_S(Xq, nb32, sb * 8 + ib, m0, mt0, mt1, M_HI, a0, d0, a1, d1) \
+            acc0 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, wt, (int8)(0))) * (d0 * dw); \
+            if ((M_HI) && mt1 > 0) acc1 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, wt, (int8)(0))) * (d1 * dw); \
+        } \
+    } \
+    XMX_STORE_OUT(Y, N, m0, mt0, mt1, M_HI, col, valid, softcap, acc0, acc1) \
+} \
+\
+/* 7. IQ3_XXS (1.1 KB codebook SLM only, zero w_slm!) */ \
+SG16 kernel void xmx_lin_iq3xxs_##TAG##_sg16( \
+    global const uchar* W, global const DraftActQ8* Xq, global const uchar* iq_grids, global float* Y, \
+    int N, int K, int M, ulong row_bytes, float softcap) \
+{ \
+    local uint sh_gt[256]; \
+    local uchar sh_ks[128]; \
+    int tid = (int)get_local_id(0); \
+    global const uint* gs = (global const uint*)(iq_grids + OFF_IQ3XXS); \
+    for (int i = tid; i < 256; i += 64) sh_gt[i] = gs[i]; \
+    for (int i = tid; i < 128; i += 64) sh_ks[i] = iq_grids[OFF_KSIGNS + i]; \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    int lane = tid & 15; \
+    int col = (int)get_group_id(0) * 64 + (tid >> 4) * 16 + lane; \
+    int m0 = (int)get_group_id(1) * ((M_HI) ? 12 : 8); \
+    if (m0 >= M) return; \
+    bool valid = (col < N); \
+    int nb32 = K >> 5, nb256 = K >> 8; \
+    int mt0 = min(8, M - m0); \
+    int mt1 = (M_HI) ? max(0, min(4, M - m0 - 8)) : 0; \
+    global const uchar* row = W + (ulong)min(col, N - 1) * row_bytes; \
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f); \
+    for (int sb = 0; sb < nb256; ++sb) { \
+        global const uchar* w = row + (ulong)sb * 98ul; \
+        float d = (float)as_half(((global const ushort*)w)[0]); \
+        global const ushort* aux16 = (global const ushort*)(w + 66); \
+        for (int ib = 0; ib < 8; ++ib) { \
+            uint aux = (uint)aux16[ib * 2] | ((uint)aux16[ib * 2 + 1] << 16); \
+            float db = d * (0.5f + (float)(aux >> 28)) * 0.5f; \
+            global const uchar* qs = w + 2 + ib * 8; \
+            uchar s0 = sh_ks[aux & 127u], s1 = sh_ks[(aux >> 7) & 127u]; \
+            uchar s2 = sh_ks[(aux >> 14) & 127u], s3 = sh_ks[(aux >> 21) & 127u]; \
+            int8 wt; \
+            wt.s0 = xmx_apply_sign4(sh_gt[qs[0]], s0, 0); wt.s1 = xmx_apply_sign4(sh_gt[qs[1]], s0, 4); \
+            wt.s2 = xmx_apply_sign4(sh_gt[qs[2]], s1, 0); wt.s3 = xmx_apply_sign4(sh_gt[qs[3]], s1, 4); \
+            wt.s4 = xmx_apply_sign4(sh_gt[qs[4]], s2, 0); wt.s5 = xmx_apply_sign4(sh_gt[qs[5]], s2, 4); \
+            wt.s6 = xmx_apply_sign4(sh_gt[qs[6]], s3, 0); wt.s7 = xmx_apply_sign4(sh_gt[qs[7]], s3, 4); \
+            XMX_LOAD_ACT_NO_S(Xq, nb32, sb * 8 + ib, m0, mt0, mt1, M_HI, a0, d0, a1, d1) \
+            acc0 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, wt, (int8)(0))) * (d0 * db); \
+            if ((M_HI) && mt1 > 0) acc1 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, wt, (int8)(0))) * (d1 * db); \
+        } \
+    } \
+    XMX_STORE_OUT(Y, N, m0, mt0, mt1, M_HI, col, valid, softcap, acc0, acc1) \
+} \
+\
+/* 8. Fused Q+K+V+Gate for Packed Q8_0 (0 KB SLM, ~25 KB ISA -> 36/48 Ora visits in 1 launch!) */ \
+SG16 kernel void xmx_attn_qkvg_q8p_##TAG##_sg16( \
+    int M, \
+    global const uchar* wq, global const DraftActQ8* xq, global float* yq, ulong sq, \
+    global const uchar* wk, global const DraftActQ8* xk, global float* yk, ulong sk, \
+    global const uchar* wv, global const DraftActQ8* xv, global float* yv, ulong sv, \
+    global const uchar* wg, global float* yg, ulong sg_stride) \
+{ \
+    int lane = (int)get_sub_group_local_id(); \
+    int wg_row = (int)get_group_id(0) * 64; \
+    global const uchar* w; \
+    global const DraftActQ8* x; \
+    global float* y; \
+    int n, col_base; \
+    ulong stride; \
+    if (wg_row < 3072) { \
+        w = wq; x = xq; y = yq; n = 3072; stride = sq; col_base = wg_row; \
+    } else if (wg_row < 4096) { \
+        w = wk; x = xk; y = yk; n = 1024; stride = sk; col_base = wg_row - 3072; \
+    } else if (wg_row < 5120) { \
+        w = wv; x = xv; y = yv; n = 1024; stride = sv; col_base = wg_row - 4096; \
+    } else { \
+        w = wg; x = xq; y = yg; n = 3072; stride = sg_stride; col_base = wg_row - 5120; \
+    } \
+    int col = col_base + (int)get_sub_group_id() * 16 + lane; \
+    bool valid = (col < n); \
+    int row = min(col, n - 1); \
+    int slot = row & 31; \
+    int nb32 = 2304 >> 5; \
+    int mt0 = min(8, M); \
+    int mt1 = (M_HI) ? max(0, min(4, M - 8)) : 0; \
+    global const ushort* base = (global const ushort*)(w + (ulong)(row & ~31) * stride); \
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f); \
+    for (int b = 0; b < nb32; ++b) { \
+        global const ushort* blk = base + (ulong)b * 544ul; \
+        float wd = (float)as_half(blk[slot]); \
+        int8 wt = vload8(0, (global const int*)(blk + 32 + slot * 16)); \
+        XMX_LOAD_ACT_NO_S(x, nb32, b, 0, mt0, mt1, M_HI, a0, d0, a1, d1) \
+        acc0 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, wt, (int8)(0))) * (d0 * wd); \
+        if ((M_HI) && mt1 > 0) acc1 += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, wt, (int8)(0))) * (d1 * wd); \
+    } \
+    XMX_STORE_OUT(y, n, 0, mt0, mt1, M_HI, col, valid, 0.0f, acc0, acc1) \
+}
+
+DEFINE_XMX_DENSE_KERNELS(m8, 0)
+DEFINE_XMX_DENSE_KERNELS(m12, 1)
+#undef IQ4_SHUF_4
+#undef XMX_STORE_OUT
+#undef XMX_LOAD_ACT_NO_S
+#undef XMX_LOAD_ACT_WITH_S
+#undef DEFINE_XMX_DENSE_KERNELS

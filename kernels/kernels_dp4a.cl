@@ -447,7 +447,23 @@ SG16 kernel void dequant_mat_to_f16_sg16(
     global const uchar* row = W + (ulong)r * row_bytes;
     global half* dst = W_f16 + (ulong)r * (ulong)K + (ulong)sb * 256ul;
 
-    if (ggml_type == 8) { // Q8_0 (8 blocks of 32 = 256)
+    if (ggml_type == 108) { // Packed 32-row-tiled Q8_0 (1088 B/tile-block: 64B scales + 1024B qs)
+        int sub = lane >> 3, k = lane & 7;
+        int tile_r = r & ~31;
+        int slot = r & 31;
+        global const uchar* tbase = W + (ulong)tile_r * row_bytes;
+        for (int b0 = 0; b0 < 8; b0 += 2) {
+            int b = b0 + sub;
+            global const uchar* blk = tbase + (ulong)(sb * 8 + b) * 1088ul;
+            float d = ld_f16_al(blk + slot * 2);
+            uint q4 = ((global const uint*)(blk + 64 + slot * 32))[k];
+            global half* out = dst + b * 32 + k * 4;
+            out[0] = (half)((float)(char)(q4 & 0xFFu) * d);
+            out[1] = (half)((float)(char)((q4 >> 8) & 0xFFu) * d);
+            out[2] = (half)((float)(char)((q4 >> 16) & 0xFFu) * d);
+            out[3] = (half)((float)(char)(q4 >> 24) * d);
+        }
+    } else if (ggml_type == 8) { // Q8_0 (8 blocks of 32 = 256)
         int sub = lane >> 3, k = lane & 7;
         for (int b0 = 0; b0 < 8; b0 += 2) {
             int b = b0 + sub;

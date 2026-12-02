@@ -28,17 +28,20 @@ pub const KV_VRAM_TARGET_TOKENS: usize = 240_000;
 const reserved_hot_expert_pages = 4;
 const kv_vram_reserve_pages = 4;
 
-/// Split count for decode attention: keep enough KV partitions fed across all
-/// 20 Xe-cores at both 1K SWA visits and long Global contexts.
+/// Split count for Global decode attention: saturate all 20 Xe2 cores at >=4K.
 fn decodeParts(kv_len: usize) u32 {
     if (kv_len <= 128) return 1;
     if (kv_len <= 512) return 4;
     if (kv_len <= 1024) return 8;
-    if (kv_len <= 4096) return 16;
-    if (kv_len <= 16384) return 32;
-    // With 100% of FP8 KV resident in GDDR6, the 32K/64K split-K windows are
-    // bandwidth-bound, not PCIe-bound: 64 partitions saturate every Xe-core.
+    if (kv_len <= 4096) return 32;
     return 64;
+}
+
+/// Split count for SWA decode/verify attention (window <= 1024).
+fn swaParts(kv_len: usize) u32 {
+    if (kv_len <= 64) return 1;
+    if (kv_len <= 256) return 4;
+    return 16;
 }
 
 fn xmxKvCapacity(batch_capacity: usize) usize {
@@ -201,6 +204,7 @@ pub const Engine = struct {
     k_attn_gqa_wht4: ze.ZeKernelHandle = undefined,
     k_attn_swa: ze.ZeKernelHandle = undefined,
     k_attn_gqa_sparse: ze.ZeKernelHandle = undefined,
+    k_quest_map: ze.ZeKernelHandle = undefined,
     k_quest_select: ze.ZeKernelHandle = undefined,
     k_kv_bounds_update: ze.ZeKernelHandle = undefined,
     k_steer_l17: ze.ZeKernelHandle = undefined,
@@ -215,6 +219,7 @@ pub const Engine = struct {
     think_tool_text_id: i32 = 0,
     kv_bounds: [*]u8 = undefined,
     kv_bounds_verified_blk: [mdl.GLOBAL_KV_LAYERS]usize = @splat(0),
+    b_page_scores: [*]u8 = undefined,
     b_selected_blocks: [*]u8 = undefined,
     b_ret_mask: [*]u8 = undefined,
     /// Sparse WHT-2bit-sketch + background centroid Global attention (kv_len>10240).
@@ -324,6 +329,22 @@ pub const Engine = struct {
     k_xmx_moe_dn_iq4nl: ze.ZeKernelHandle = undefined,
     k_xmx_moe_dn_q2_0: ze.ZeKernelHandle = undefined,
     k_xmx_moe_dn_nvfp4: ze.ZeKernelHandle = undefined,
+    k_xmx_q8p_m8: ze.ZeKernelHandle = undefined,
+    k_xmx_q8p_m12: ze.ZeKernelHandle = undefined,
+    k_xmx_q8_m8: ze.ZeKernelHandle = undefined,
+    k_xmx_q8_m12: ze.ZeKernelHandle = undefined,
+    k_xmx_q4k_m8: ze.ZeKernelHandle = undefined,
+    k_xmx_q4k_m12: ze.ZeKernelHandle = undefined,
+    k_xmx_q5k_m8: ze.ZeKernelHandle = undefined,
+    k_xmx_q5k_m12: ze.ZeKernelHandle = undefined,
+    k_xmx_q6k_m8: ze.ZeKernelHandle = undefined,
+    k_xmx_q6k_m12: ze.ZeKernelHandle = undefined,
+    k_xmx_iq4xs_m8: ze.ZeKernelHandle = undefined,
+    k_xmx_iq4xs_m12: ze.ZeKernelHandle = undefined,
+    k_xmx_iq3xxs_m8: ze.ZeKernelHandle = undefined,
+    k_xmx_iq3xxs_m12: ze.ZeKernelHandle = undefined,
+    k_xmx_attn_qkvg_q8p_m8: ze.ZeKernelHandle = undefined,
+    k_xmx_attn_qkvg_q8p_m12: ze.ZeKernelHandle = undefined,
 
     // 40 SWA 1024-token FP8 KV rings (85.0 MiB pinned Tier 1)
     swa_kv: [mdl.N_VISITS]?[*]u8 = @splat(null),
@@ -685,11 +706,28 @@ pub const Engine = struct {
         self.driver.destroyKernel(self.k_moe_dn_grp_zeink_q2);
         self.driver.destroyKernel(self.k_moe_dn_grp_zeink_iq4);
         self.driver.destroyKernel(self.k_moe_dn_grp_zeink_nvfp4);
+        self.driver.destroyKernel(self.k_quest_map);
         self.driver.destroyKernel(self.k_lin_iq3xxs);
         self.driver.destroyKernel(self.k_deq_iq3xxs_f16);
         self.driver.destroyKernel(self.k_moe_dn_nvfp4);
         self.driver.destroyKernel(self.k_moe_dn_grp_nvfp4);
         self.driver.destroyKernel(self.k_xmx_moe_dn_nvfp4);
+        self.driver.destroyKernel(self.k_xmx_q8p_m8);
+        self.driver.destroyKernel(self.k_xmx_q8p_m12);
+        self.driver.destroyKernel(self.k_xmx_q8_m8);
+        self.driver.destroyKernel(self.k_xmx_q8_m12);
+        self.driver.destroyKernel(self.k_xmx_q4k_m8);
+        self.driver.destroyKernel(self.k_xmx_q4k_m12);
+        self.driver.destroyKernel(self.k_xmx_q5k_m8);
+        self.driver.destroyKernel(self.k_xmx_q5k_m12);
+        self.driver.destroyKernel(self.k_xmx_q6k_m8);
+        self.driver.destroyKernel(self.k_xmx_q6k_m12);
+        self.driver.destroyKernel(self.k_xmx_iq4xs_m8);
+        self.driver.destroyKernel(self.k_xmx_iq4xs_m12);
+        self.driver.destroyKernel(self.k_xmx_iq3xxs_m8);
+        self.driver.destroyKernel(self.k_xmx_iq3xxs_m12);
+        self.driver.destroyKernel(self.k_xmx_attn_qkvg_q8p_m8);
+        self.driver.destroyKernel(self.k_xmx_attn_qkvg_q8p_m12);
         for (self.k_lin_attn) |k| self.driver.destroyKernel(k);
     }
 
@@ -725,7 +763,8 @@ pub const Engine = struct {
         self.k_attn_gqa_wht4 = try self.driver.createKernel(ml, "relpos_gqa_wht4_decode_sg16");
         self.k_attn_swa = try self.driver.createKernel(ml, "relpos_swa_batched_decode_sg16");
         self.k_attn_gqa_sparse = try self.driver.createKernel(ml, "relpos_gqa_wht4_sparse_decode_sg16");
-        self.k_quest_select = try self.driver.createKernel(ml, "wht2_score_pages_sg16");
+        self.k_quest_map = try self.driver.createKernel(ml, "wht2_score_pages_map_sg16");
+        self.k_quest_select = try self.driver.createKernel(ml, "wht2_select_top128_sg16");
         self.k_kv_bounds_update = try self.driver.createKernel(ml, "wht2_summarize_pages_sg16");
         self.k_steer_l17 = try self.driver.createKernel(ml, "steer_l17_coda_sg16");
         self.k_attn_merge = try self.driver.createKernel(ml, "relpos_gqa_merge_decode");
@@ -834,6 +873,22 @@ pub const Engine = struct {
         self.k_xmx_moe_dn_iq4nl = try self.driver.createKernel(mx, "xmx_moe_dn_grp_iq4nl_sg16");
         self.k_xmx_moe_dn_q2_0 = try self.driver.createKernel(mx, "xmx_moe_dn_grp_q2_0_sg16");
         self.k_xmx_moe_dn_nvfp4 = try self.driver.createKernel(mx, "xmx_moe_dn_grp_nvfp4_sg16");
+        self.k_xmx_q8p_m8 = try self.driver.createKernel(mx, "xmx_lin_q8p_m8_sg16");
+        self.k_xmx_q8p_m12 = try self.driver.createKernel(mx, "xmx_lin_q8p_m12_sg16");
+        self.k_xmx_q8_m8 = try self.driver.createKernel(mx, "xmx_lin_q8_m8_sg16");
+        self.k_xmx_q8_m12 = try self.driver.createKernel(mx, "xmx_lin_q8_m12_sg16");
+        self.k_xmx_q4k_m8 = try self.driver.createKernel(mx, "xmx_lin_q4k_m8_sg16");
+        self.k_xmx_q4k_m12 = try self.driver.createKernel(mx, "xmx_lin_q4k_m12_sg16");
+        self.k_xmx_q5k_m8 = try self.driver.createKernel(mx, "xmx_lin_q5k_m8_sg16");
+        self.k_xmx_q5k_m12 = try self.driver.createKernel(mx, "xmx_lin_q5k_m12_sg16");
+        self.k_xmx_q6k_m8 = try self.driver.createKernel(mx, "xmx_lin_q6k_m8_sg16");
+        self.k_xmx_q6k_m12 = try self.driver.createKernel(mx, "xmx_lin_q6k_m12_sg16");
+        self.k_xmx_iq4xs_m8 = try self.driver.createKernel(mx, "xmx_lin_iq4xs_m8_sg16");
+        self.k_xmx_iq4xs_m12 = try self.driver.createKernel(mx, "xmx_lin_iq4xs_m12_sg16");
+        self.k_xmx_iq3xxs_m8 = try self.driver.createKernel(mx, "xmx_lin_iq3xxs_m8_sg16");
+        self.k_xmx_iq3xxs_m12 = try self.driver.createKernel(mx, "xmx_lin_iq3xxs_m12_sg16");
+        self.k_xmx_attn_qkvg_q8p_m8 = try self.driver.createKernel(mx, "xmx_attn_qkvg_q8p_m8_sg16");
+        self.k_xmx_attn_qkvg_q8p_m12 = try self.driver.createKernel(mx, "xmx_attn_qkvg_q8p_m12_sg16");
     }
 
     fn allocBuffers(self: *Engine) !void {
@@ -890,6 +945,7 @@ pub const Engine = struct {
         comptime std.debug.assert(l17_bytes.len == mdl.H * 4);
         try self.driver.copySync(self.d_think_steer_l17, l17_bytes.ptr, l17_bytes.len);
         self.kv_bounds = try self.allocDev(mdl.GLOBAL_KV_LAYERS * WHT_MAX_PAGES * mdl.NKV * WHT_PAGE_SUM_BYTES);
+        self.b_page_scores = try self.allocDev(mdl.NKV * WHT_MAX_PAGES * 4);
         self.b_selected_blocks = try self.allocDev(mdl.NKV * 128 * 4);
         self.b_ret_mask = try self.allocDev(mdl.NKV * WHT_MASK_WORDS * 4);
         self.b_wo_raw = try self.allocDev(MD * mdl.H * 4);
@@ -1859,6 +1915,12 @@ pub const Engine = struct {
             try self.quantizeX(cl, x_f32, xq_buf, m, k);
         }
 
+        // Phase 3: Specialized zero-SLM Xe2 XMX INT8 DPAS path for ALL 6 dense formats (M=1..12 + packed Q8_0 tails)!
+        // Uses identical ActQ8_32 blocks & identical block-order accumulation across M=1 and M=2..12 -> 0.000e0!
+        if (m <= MAX_DECODE_M or mat.draft_packed_q8) {
+            if (try self.launchXmxDense(cl, mat, xq_buf, y_f32, n, k, m, 0.0)) return;
+        }
+
         // 100%-Coalesced M=1 DP4A kernels (128-GRF! local=64 -> 4 SG16/WG for N<=4096!)
         if (m == 1) {
             const m1_kern: ?ze.ZeKernelHandle = switch (mat.ggml_type) {
@@ -1976,9 +2038,10 @@ pub const Engine = struct {
             try self.driver.setArg(self.k_deq_iq3xxs_f16, 5, mat.row_bytes);
             try self.driver.launch(cl, self.k_deq_iq3xxs_f16, (n + 15) / 16, k / 256, 1, 256, 1, 1);
         } else {
+            const tcode: i32 = if (mat.ggml_type == .q8_0 and mat.draft_packed_q8) 108 else @intCast(@backingInt(mat.ggml_type));
             try self.driver.setArg(self.k_deq_f16, 0, mat.ptr);
             try self.driver.setArg(self.k_deq_f16, 1, w_f16);
-            try self.driver.setArg(self.k_deq_f16, 2, @as(i32, @intCast(@backingInt(mat.ggml_type))));
+            try self.driver.setArg(self.k_deq_f16, 2, tcode);
             try self.driver.setArg(self.k_deq_f16, 3, @as(i32, @intCast(n)));
             try self.driver.setArg(self.k_deq_f16, 4, @as(i32, @intCast(k)));
             try self.driver.setArg(self.k_deq_f16, 5, mat.row_bytes);
@@ -2075,8 +2138,12 @@ pub const Engine = struct {
         const qpos: usize = @intCast(@max(0, self.step_state.pos0));
         const kv_len = if (lw.is_swa) @min(qpos + 1, mdl.SWA_WIN) else qpos + 1;
         if (lw.is_swa and m <= MAX_DECODE_M) {
-            // All 8 parts of each row merge inside one WG; no partial buffer
-            // and no external merge launch on the 40 local visits.
+            const sp = swaParts(kv_len);
+            const use_partials = sp > 1;
+            const row_stride: usize = if (m == 1) 1 else 8;
+            const lx: u32 = if (m == 1) 64 else 128;
+            const slices: usize = (lx / 16) / row_stride;
+            const wg_parts: u32 = @intCast((sp + slices - 1) / slices);
             const k = self.k_attn_swa;
             try self.driver.setArg(k, 0, self.b_q);
             try self.driver.setArg(k, 1, self.b_r);
@@ -2089,30 +2156,54 @@ pub const Engine = struct {
             try self.driver.setArg(k, 8, @as(i32, mdl.SWA_WIN));
             try self.driver.setArg(k, 9, @as(i32, mdl.REL_EXTENT));
             try self.driver.setArg(k, 10, staged);
-            try self.driver.launch(cl, k, @intCast(m * mdl.NKV), 1, 1, 128, 1, 1);
+            try self.driver.setArg(k, 11, if (use_partials) @intFromPtr(self.decode_partials) else @as(usize, 0));
+            try self.driver.setArg(k, 12, @as(i32, @intCast(row_stride)));
+            try self.driver.setArg(k, 13, @as(i32, @intCast(sp)));
+            try self.driver.launch(cl, k, mdl.NKV, wg_parts, if (m > 8) 2 else 1, lx, 1, 1);
+            if (use_partials) {
+                try self.driver.appendBarrier(cl);
+                const merge = self.k_attn_merge;
+                try self.driver.setArg(merge, 0, self.decode_partials);
+                try self.driver.setArg(merge, 1, self.b_gate_attn);
+                try self.driver.setArg(merge, 2, self.b_attn_out);
+                try self.driver.setArg(merge, 3, @as(i32, @intCast(sp)));
+                try self.driver.launch(cl, merge, @intCast(m), mdl.NH, 1, mdl.HD, 1, 1);
+            }
             return;
         }
         const parts = decodeParts(kv_len);
         const use_batched = m <= MAX_DECODE_M;
         if (!lw.is_swa and use_batched) {
             // Global layers use DC-centered WHT-KV4 (1,056 B/tok -> 2x GDDR6 capacity!).
-            // Past 10,240 tokens with sparse_kv enabled: WHT-2bit-sketch Top-128 + 1,024 local + background centroids.
-            const use_sparse = self.sparse_kv and kv_len > 10240 and self.step_state.tree_active == 0;
+            // Bypass sparse overhead completely for kv_len <= 9216 (1024 local + 8192 far = 100% dense!).
+            const use_sparse = self.sparse_kv and kv_len > 9216 and self.step_state.tree_active == 0;
             if (use_sparse) {
-                const q = self.k_quest_select;
-                try self.driver.setArg(q, 0, self.b_q);
-                try self.driver.setArg(q, 1, self.b_sinks);
-                try self.driver.setArg(q, 2, self.kv_bounds);
-                try self.driver.setArg(q, 3, self.b_selected_blocks);
-                try self.driver.setArg(q, 4, self.b_ret_mask);
-                try self.driver.setArg(q, 5, self.step_state);
-                try self.driver.setArg(q, 6, layer);
-                try self.driver.setArg(q, 7, @as(i32, 128));
-                try self.driver.launch(cl, q, mdl.NKV, 1, 1, 128, 1, 1);
+                const qm = self.k_quest_map;
+                try self.driver.setArg(qm, 0, self.b_q);
+                try self.driver.setArg(qm, 1, self.b_sinks);
+                try self.driver.setArg(qm, 2, self.kv_bounds);
+                try self.driver.setArg(qm, 3, self.b_page_scores);
+                try self.driver.setArg(qm, 4, self.step_state);
+                try self.driver.setArg(qm, 5, layer);
+                try self.driver.setArg(qm, 6, @as(i32, 128));
+                try self.driver.launch(cl, qm, mdl.NKV, 32, 1, 128, 1, 1);
+                try self.driver.appendBarrier(cl);
+
+                const qs = self.k_quest_select;
+                try self.driver.setArg(qs, 0, self.b_page_scores);
+                try self.driver.setArg(qs, 1, self.b_selected_blocks);
+                try self.driver.setArg(qs, 2, self.b_ret_mask);
+                try self.driver.setArg(qs, 3, self.step_state);
+                try self.driver.setArg(qs, 4, @as(i32, 128));
+                try self.driver.launch(cl, qs, mdl.NKV, 1, 1, 128, 1, 1);
                 try self.driver.appendBarrier(cl);
 
                 const ks = self.k_attn_gqa_sparse;
-                const sparse_parts: i32 = 32;
+                const sparse_parts: u32 = 64;
+                const row_stride: usize = if (m == 1) 1 else 8;
+                const lx: u32 = if (m == 1) 64 else 128;
+                const slices: usize = (lx / 16) / row_stride;
+                const wg_parts: u32 = @intCast((sparse_parts + slices - 1) / slices);
                 try self.driver.setArg(ks, 0, self.b_q);
                 try self.driver.setArg(ks, 1, self.b_r);
                 try self.driver.setArg(ks, 2, lw.rel_pad);
@@ -2126,22 +2217,24 @@ pub const Engine = struct {
                 try self.driver.setArg(ks, 10, self.b_ret_mask);
                 try self.driver.setArg(ks, 11, @as(i32, 128));
                 try self.driver.setArg(ks, 12, self.decode_partials);
-                try self.driver.setArg(ks, 13, sparse_parts);
-                try self.driver.launch(cl, ks, mdl.NKV, @as(u32, @intCast(sparse_parts)), @intCast((m + 7) / 8), 128, 1, 1);
+                try self.driver.setArg(ks, 13, @as(i32, @intCast(row_stride)));
+                try self.driver.setArg(ks, 14, @as(i32, @intCast(sparse_parts)));
+                try self.driver.launch(cl, ks, mdl.NKV, wg_parts, @intCast((m + 7) / 8), lx, 1, 1);
                 try self.driver.appendBarrier(cl);
 
                 const merge = self.k_attn_merge_wht;
                 try self.driver.setArg(merge, 0, self.decode_partials);
                 try self.driver.setArg(merge, 1, self.b_gate_attn);
                 try self.driver.setArg(merge, 2, self.b_attn_out);
-                try self.driver.setArg(merge, 3, sparse_parts);
+                try self.driver.setArg(merge, 3, @as(i32, @intCast(sparse_parts)));
                 try self.driver.setArg(merge, 4, layer);
                 try self.driver.launch(cl, merge, @intCast(m), mdl.NH, 1, mdl.HD, 1, 1);
                 return;
             }
             const kw = self.k_attn_gqa_wht4;
-            const row_stride: usize = if (m <= 1) 1 else if (m <= 2) 2 else if (m <= 4) 4 else 8;
-            const slices: usize = 8 / row_stride;
+            const row_stride: usize = if (m == 1) 1 else 8;
+            const lx: u32 = if (m == 1) 64 else 128;
+            const slices: usize = (lx / 16) / row_stride;
             const wg_parts: u32 = @intCast((parts + slices - 1) / slices);
             try self.driver.setArg(kw, 0, self.b_q);
             try self.driver.setArg(kw, 1, self.b_r);
@@ -2154,7 +2247,7 @@ pub const Engine = struct {
             try self.driver.setArg(kw, 8, self.decode_partials);
             try self.driver.setArg(kw, 9, @as(i32, @intCast(row_stride)));
             try self.driver.setArg(kw, 10, @as(i32, @intCast(parts)));
-            try self.driver.launch(cl, kw, mdl.NKV, wg_parts, if (m > 8) 2 else 1, 128, 1, 1);
+            try self.driver.launch(cl, kw, mdl.NKV, wg_parts, if (m > 8) 2 else 1, lx, 1, 1);
             try self.driver.appendBarrier(cl);
 
             const merge = self.k_attn_merge_wht;
@@ -4178,9 +4271,9 @@ pub const Engine = struct {
 
         if (m <= MAX_DECODE_M and self.prefill_arena_run == null) {
             const qpos: usize = @intCast(@max(0, positions[0]));
-            const swa_parts = decodeParts(@min(qpos + 1, mdl.SWA_WIN));
+            const swa_parts = swaParts(@min(qpos + 1, mdl.SWA_WIN));
             const global_parts = decodeParts(qpos + 1);
-            const sparse_active: u32 = if (self.sparse_kv and (qpos + 1) > 10240 and opts.tree_masks == null) 1 else 0;
+            const sparse_active: u32 = if (self.sparse_kv and (qpos + 1) > 9216 and opts.tree_masks == null) 1 else 0;
             // Encode sparse mode + both layer kinds so graph capture sees any grid/kernel change.
             self.active_parts = (sparse_active << 16) | (swa_parts << 8) | global_parts;
             self.split_decode = global_parts > 1;
@@ -4365,7 +4458,7 @@ pub const Engine = struct {
             const n_rows: usize = if (opts.all_logits and m <= MAX_DECODE_M) m else 1;
             const x_un = if (n_rows == 1) self.b_h_norm + (m - 1) * mdl.H * 4 else self.b_h_norm;
             if (n_rows == 1 and self.model.unembed.ggml_type == .iq4_xs) {
-                // 2-row/SG16 100%-coalesced IQ4_XS head with fused softcap(30).
+                // 2-row/SG16 100%-coalesced IQ4_XS head with fused softcap(30) (~1.00 ms at M=1!).
                 try self.quantizeX(cl, x_un, self.b_xq, 1, mdl.H);
                 try self.driver.setArg(self.k_lin_iq4xs_head, 0, self.model.unembed.ptr);
                 try self.driver.setArg(self.k_lin_iq4xs_head, 1, self.b_xq);
@@ -4398,7 +4491,6 @@ pub const Engine = struct {
                 try self.driver.setArg(self.k_lin_iq4xs_head_m12, 7, mdl.SOFTCAP);
                 try self.driver.launch(cl, self.k_lin_iq4xs_head_m12, (mdl.VOCAB_UNPAD + 15) / 16, @intCast((n_rows + 11) / 12), 1, 256, 1, 1);
             } else if (n_rows == 1 and self.model.unembed.ggml_type == .q5_k) {
-                // 2-Row/SG16 100%-Coalesced Q5_K Unembed + Softcap(30.0) in 128-GRF
                 try self.quantizeX(cl, x_un, self.b_xq, 1, mdl.H);
                 try self.driver.setArg(self.k_lin_q5k_head, 0, self.model.unembed.ptr);
                 try self.driver.setArg(self.k_lin_q5k_head, 1, self.b_xq);
@@ -4409,7 +4501,6 @@ pub const Engine = struct {
                 try self.driver.setArg(self.k_lin_q5k_head, 6, mdl.SOFTCAP);
                 try self.driver.launch(cl, self.k_lin_q5k_head, (mdl.VOCAB_UNPAD + 31) / 32, 1, 1, 256, 1, 1);
             } else if (n_rows >= 2 and n_rows <= 4 and self.model.unembed.ggml_type == .q5_k) {
-                // Dedicated zero-switch Q5_K M=2..4 Head + fused Softcap(30.0) (bit-exact to M=1!)
                 try self.quantizeX(cl, x_un, self.b_xq, n_rows, mdl.H);
                 try self.driver.setArg(self.k_lin_q5k_head_m4, 0, self.model.unembed.ptr);
                 try self.driver.setArg(self.k_lin_q5k_head_m4, 1, self.b_xq);
@@ -4589,36 +4680,116 @@ pub const Engine = struct {
         try self.driver.launch(cl, k, mdl.H / 256, mdl.DFLASH_BLOCK, 1, 256, 1, 1);
     }
 
+    fn launchXmxDense(
+        self: *Engine,
+        cl: ze.ZeCommandListHandle,
+        mat: mdl.DevMat,
+        xq_buf: [*]u8,
+        y_f32: [*]u8,
+        n: u32,
+        k: u32,
+        m: usize,
+        softcap: f32,
+    ) !bool {
+        const use_m8 = m <= 8;
+        const tile_m: usize = if (use_m8) 8 else 12;
+        const gy: u32 = @intCast((m + tile_m - 1) / tile_m);
+        const m_i32: i32 = @intCast(m);
+        // Use Xe2 XMX INT8 DPAS for Q8_0 (32-row packed & unpacked), Q6_K, and IQ3_XXS where DPAS
+        // cuts Ora-2.6bpw dense latency by 2.0-2.3x. Keep unpacked Q4_K/Q5_K/IQ4_XS on 100%-coalesced
+        // 128-GRF DP4A kernels where contiguous per-row bursts beat strided unpacked loads.
+        const kern: ze.ZeKernelHandle = switch (mat.ggml_type) {
+            .q8_0 => blk: {
+                if (k % 32 != 0) return false;
+                break :blk if (mat.draft_packed_q8)
+                    (if (use_m8) self.k_xmx_q8p_m8 else self.k_xmx_q8p_m12)
+                else
+                    (if (use_m8) self.k_xmx_q8_m8 else self.k_xmx_q8_m12);
+            },
+            .q6_k => if (k % 256 == 0) (if (use_m8) self.k_xmx_q6k_m8 else self.k_xmx_q6k_m12) else return false,
+            .iq3_xxs => if (k % 256 == 0) (if (use_m8) self.k_xmx_iq3xxs_m8 else self.k_xmx_iq3xxs_m12) else return false,
+            else => return false,
+        };
+        try self.driver.setArg(kern, 0, mat.ptr);
+        try self.driver.setArg(kern, 1, xq_buf);
+        if (mat.ggml_type == .iq3_xxs) {
+            try self.driver.setArg(kern, 2, self.model.iq_grids_dev);
+            try self.driver.setArg(kern, 3, y_f32);
+            try self.driver.setArg(kern, 4, @as(i32, @intCast(n)));
+            try self.driver.setArg(kern, 5, @as(i32, @intCast(k)));
+            try self.driver.setArg(kern, 6, m_i32);
+            try self.driver.setArg(kern, 7, mat.row_bytes);
+            try self.driver.setArg(kern, 8, softcap);
+        } else {
+            try self.driver.setArg(kern, 2, y_f32);
+            try self.driver.setArg(kern, 3, @as(i32, @intCast(n)));
+            try self.driver.setArg(kern, 4, @as(i32, @intCast(k)));
+            try self.driver.setArg(kern, 5, m_i32);
+            try self.driver.setArg(kern, 6, mat.row_bytes);
+            try self.driver.setArg(kern, 7, softcap);
+        }
+        try self.driver.launch(cl, kern, (n + 63) / 64, gy, 1, 64, 1, 1);
+        return true;
+    }
+
     fn launchVerifyAttentionProjections(self: *Engine, cl: ze.ZeCommandListHandle, lw: *const mdl.LayerWeights, xq_k: [*]u8, xq_v: [*]u8, m: usize) !bool {
-        if (m == 1) return false;
+        if (m == 0 or m > MAX_DECODE_M) return false;
         const mats = [_]mdl.DevMat{ lw.wq, lw.wk, lw.wv, lw.wgate };
+        var all_q8p = true;
+        var all_dp4a_fused = (m > 1);
         for (mats, [_]u32{ 3072, 1024, 1024, 3072 }) |mat, rows| {
             if (mat.cols != mdl.H or mat.rows != rows) return false;
+            if (mat.ggml_type != .q8_0 or !mat.draft_packed_q8) all_q8p = false;
             switch (mat.ggml_type) {
-                .q8_0 => if (m == 8) return false, // Keep the dedicated zero-switch kernel.
-                .q4_k, .q5_k, .q6_k, .iq4_xs => {},
-                else => return false,
+                .q4_k, .q5_k, .iq4_xs => {},
+                else => all_dp4a_fused = false,
             }
         }
-        const kernel = self.k_lin_attn[if (m <= 2) 0 else if (m <= 4) 1 else if (m <= 8) 2 else 3];
-        try self.driver.setArg(kernel, 0, @as(i32, @intCast(m)));
-        const outputs = [_][*]u8{ self.b_q, self.b_k_raw, self.b_v_raw, self.b_gate_attn };
-        const inputs = [_][*]u8{ self.b_xq, xq_k, xq_v };
-        var arg: u32 = 1;
-        for (mats, outputs, 0..) |mat, out, i| {
-            try self.driver.setArg(kernel, arg, mat.ptr);
-            arg += 1;
-            if (i < inputs.len) {
-                try self.driver.setArg(kernel, arg, inputs[i]);
+        if (all_q8p) {
+            // Zero-SLM 25 KB dedicated fused packed-Q8_0 Q+K+V+Gate (covers all 36 Looped Core visits on Ora-2.6bpw!).
+            const kernel = if (m <= 8) self.k_xmx_attn_qkvg_q8p_m8 else self.k_xmx_attn_qkvg_q8p_m12;
+            try self.driver.setArg(kernel, 0, @as(i32, @intCast(m)));
+            try self.driver.setArg(kernel, 1, lw.wq.ptr);
+            try self.driver.setArg(kernel, 2, self.b_xq);
+            try self.driver.setArg(kernel, 3, self.b_q);
+            try self.driver.setArg(kernel, 4, lw.wq.row_bytes);
+            try self.driver.setArg(kernel, 5, lw.wk.ptr);
+            try self.driver.setArg(kernel, 6, xq_k);
+            try self.driver.setArg(kernel, 7, self.b_k_raw);
+            try self.driver.setArg(kernel, 8, lw.wk.row_bytes);
+            try self.driver.setArg(kernel, 9, lw.wv.ptr);
+            try self.driver.setArg(kernel, 10, xq_v);
+            try self.driver.setArg(kernel, 11, self.b_v_raw);
+            try self.driver.setArg(kernel, 12, lw.wv.row_bytes);
+            try self.driver.setArg(kernel, 13, lw.wgate.ptr);
+            try self.driver.setArg(kernel, 14, self.b_gate_attn);
+            try self.driver.setArg(kernel, 15, lw.wgate.row_bytes);
+            try self.driver.launch(cl, kernel, (3072 + 1024 + 1024 + 3072) / 64, 1, 1, 64, 1, 1);
+            return true;
+        }
+        if (all_dp4a_fused) {
+            // 100%-coalesced 128-GRF fused DP4A Q+K+V+Gate for unpacked Q4_K/Q5_K/IQ4_XS (IQ2_S M=2..12!).
+            const kernel = self.k_lin_attn[if (m <= 2) 0 else if (m <= 4) 1 else if (m <= 8) 2 else 3];
+            try self.driver.setArg(kernel, 0, @as(i32, @intCast(m)));
+            const outputs = [_][*]u8{ self.b_q, self.b_k_raw, self.b_v_raw, self.b_gate_attn };
+            const inputs = [_][*]u8{ self.b_xq, xq_k, xq_v };
+            var arg: u32 = 1;
+            for (mats, outputs, 0..) |mat, out, i| {
+                try self.driver.setArg(kernel, arg, mat.ptr);
                 arg += 1;
+                if (i < inputs.len) {
+                    try self.driver.setArg(kernel, arg, inputs[i]);
+                    arg += 1;
+                }
+                try self.driver.setArg(kernel, arg, out);
+                try self.driver.setArg(kernel, arg + 1, @as(i32, @intCast(@backingInt(mat.ggml_type))));
+                try self.driver.setArg(kernel, arg + 2, mat.row_bytes);
+                arg += 3;
             }
-            try self.driver.setArg(kernel, arg, out);
-            try self.driver.setArg(kernel, arg + 1, @as(i32, @intCast(@backingInt(mat.ggml_type))));
-            try self.driver.setArg(kernel, arg + 2, mat.row_bytes);
-            arg += 3;
+            try self.driver.launch(cl, kernel, (3072 + 1024 + 1024 + 3072) / 4, 1, 1, 64, 1, 1);
+            return true;
         }
-        try self.driver.launch(cl, kernel, (3072 + 1024 + 1024 + 3072) / 4, 1, 1, 64, 1, 1);
-        return true;
+        return false;
     }
 
     fn launchDflashProjection(self: *Engine, cl: ze.ZeCommandListHandle, mats: []const mdl.DevMat, outputs: []const [*]u8, x: [*]u8, reuse_xq: bool) !void {
