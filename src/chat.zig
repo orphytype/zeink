@@ -45,6 +45,7 @@ extern "c" fn llama_chat_render_gen_prefix(res: *const OpaqueRender, out_len: *u
 extern "c" fn llama_chat_render_is_raw(res: *const OpaqueRender) c_int;
 extern "c" fn llama_chat_render_tools_declared(res: *const OpaqueRender) c_int;
 extern "c" fn llama_chat_render_thinking_enabled(res: *const OpaqueRender) c_int;
+extern "c" fn llama_chat_render_reasoning_effort(res: *const OpaqueRender, out_len: *usize) [*]const u8;
 extern "c" fn llama_chat_render_forced_tool(res: *const OpaqueRender, out_len: *usize) [*]const u8;
 extern "c" fn llama_chat_render_image_count(res: *const OpaqueRender) usize;
 extern "c" fn llama_chat_render_image_url(res: *const OpaqueRender, idx: usize, out_len: *usize) [*]const u8;
@@ -128,6 +129,12 @@ pub const RenderResult = struct {
 
     pub fn thinkingEnabled(self: *const RenderResult) bool {
         return llama_chat_render_thinking_enabled(self.ptr) != 0;
+    }
+
+    pub fn reasoningEffort(self: *const RenderResult) []const u8 {
+        var len: usize = 0;
+        const p = llama_chat_render_reasoning_effort(self.ptr, &len);
+        return if (len > 0) p[0..len] else "high(default)";
     }
 
     pub fn forcedTool(self: *const RenderResult) ?[]const u8 {
@@ -441,4 +448,25 @@ test "official llama.cpp b12855 Inkling PEG parser streams reasoning, content, a
     try std.testing.expectEqualStrings("call_test1_0", tc.id);
     try std.testing.expectEqualStrings("write_file", tc.name);
     try std.testing.expectEqualStrings("{\"path\":\"a.txt\",\"content\":\"hi\"}", tc.arguments);
+}
+
+test "reasoning_effort forwards top-level, nested reasoning.effort, chat_template_kwargs, numeric, and default high" {
+    var tmpl = try initTestTemplate();
+    defer tmpl.deinit();
+
+    const cases = [_]struct { req: []const u8, expected: []const u8, label: []const u8 }{
+        .{ .req = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .expected = "Thinking effort level: 0.9", .label = "high(default)" },
+        .{ .req = "{\"reasoning_effort\":\"low\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .expected = "Thinking effort level: 0.2", .label = "low" },
+        .{ .req = "{\"reasoning_effort\":\"MEDIUM\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .expected = "Thinking effort level: 0.7", .label = "medium" },
+        .{ .req = "{\"reasoning\":{\"effort\":\"high\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .expected = "Thinking effort level: 0.9", .label = "high" },
+        .{ .req = "{\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .expected = "Thinking effort level: 0.2", .label = "low" },
+        .{ .req = "{\"reasoning_effort\":0.5,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .expected = "Thinking effort level: 0.5", .label = "0.5" },
+        .{ .req = "{\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .expected = "Thinking effort level: 0<", .label = "none(enable_thinking)" },
+    };
+    for (cases) |c| {
+        var res = try tmpl.render(c.req, false);
+        defer res.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, res.prompt(), c.expected) != null);
+        try std.testing.expectEqualStrings(c.label, res.reasoningEffort());
+    }
 }

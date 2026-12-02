@@ -6,9 +6,10 @@ const mdl = @import("model.zig");
 const eng = @import("engine.zig");
 const qc = @import("quant_cpu.zig");
 
-/// Ephemeral Vision ViT encoder (23L ViT + 2x2 merge -> 2304). 2D BF16 projections are
-/// transcoded to GGUF Q8_0 on load (or read from a packed Q8_0 mmproj), halving
-/// the ViT weight footprint to ~320 MiB and the elastic borrow to 24 pages.
+/// Ephemeral Vision ViT encoder (23L ViT + 2x2 merge -> 2304).
+/// Streams lossless BF16 (ggml_type = 30), F16, F32, or Q8_0 projections one
+/// block at a time inside the borrowed 24-page (384 MiB) Elastic Arena with
+/// zero lossy re-quantization and zero permanent VRAM overhead.
 pub const VisionEncoder = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -46,6 +47,7 @@ pub const VisionEncoder = struct {
             .mmproj_file = try gguf.GgufFile.open(io, alloc, mmproj_path),
         };
         errdefer self.deinit();
+        try self.mmproj_file.validateTypes();
 
         const ml = driver.mod_light.?;
         self.k_patchify = try driver.createKernel(ml, "vit_patchify_sg16");
@@ -128,8 +130,9 @@ pub const VisionEncoder = struct {
             self.engine.xmx_max_wk = saved_xmx_wk;
         }
 
-        // Helper: DMA upload a tensor via CopyQueue into the borrowed 384 MiB arena,
-        // transcoding 2D BF16 matrices to GGUF Q8_0 on the fly.
+        // Helper: DMA upload a tensor via CopyQueue into the borrowed 384 MiB arena.
+        // Preserves lossless BF16 (ggml_type = 30), F16, F32, and Q8_0 verbatim for
+        // 2D projections; upcasts BF16/F16 to F32 for 1D norms, biases, and pos embeds.
         const Uploader = struct {
             a: *LinearArena,
             drv: *ze.ZeDriver,
@@ -141,22 +144,9 @@ pub const VisionEncoder = struct {
                 const raw = u.f.tensorSlice(ti);
                 const cols: usize = @intCast(ti.cols());
                 const rows: usize = @intCast(ti.rows());
-                var gt = ti.ggml_type;
-                var payload = raw;
-                var cpu_buf: ?[]u8 = null;
-                defer if (cpu_buf) |b| u.alloc.free(b);
-                // 2D ViT linears with K % 32 == 0 become Q8_0; 1D norms,
-                // biases and irregular patch/pos embeddings stay BF16.
-                if (gt == .bf16 and ti.n_dims == 2 and cols % 32 == 0) {
-                    const dst_len: usize = @intCast(gguf.GgmlType.q8_0.tensorBytes(ti.dims[0..ti.n_dims]));
-                    const buf = try u.alloc.alloc(u8, dst_len);
-                    qc.quantizeBf16Q8(raw, buf, cols);
-                    cpu_buf = buf;
-                    payload = buf;
-                    gt = .q8_0;
-                }
-                const ptr = try u.a.alloc(payload.len);
-                try u.drv.copyAsync(ptr, payload.ptr, payload.len, 0);
+                const gt = ti.ggml_type;
+                const ptr = try u.a.alloc(raw.len);
+                try u.drv.copyAsync(ptr, raw.ptr, raw.len, 0);
                 try u.drv.waitCopy(0);
                 return .{
                     .ptr = ptr,
@@ -164,7 +154,47 @@ pub const VisionEncoder = struct {
                     .rows = @intCast(rows),
                     .cols = @intCast(cols),
                     .row_bytes = gt.rowBytes(cols),
-                    .bytes = payload.len,
+                    .bytes = raw.len,
+                };
+            }
+
+            fn uploadF32(u: *@This(), name: []const u8) !mdl.DevMat {
+                const ti = u.f.getTensor(name) orelse return error.MissingTensor;
+                const raw = u.f.tensorSlice(ti);
+                const cols: usize = @intCast(ti.cols());
+                const rows: usize = @intCast(ti.rows());
+                if (ti.ggml_type == .f32) {
+                    const ptr = try u.a.alloc(raw.len);
+                    try u.drv.copyAsync(ptr, raw.ptr, raw.len, 0);
+                    try u.drv.waitCopy(0);
+                    return .{
+                        .ptr = ptr,
+                        .ggml_type = .f32,
+                        .rows = @intCast(rows),
+                        .cols = @intCast(cols),
+                        .row_bytes = gguf.GgmlType.f32.rowBytes(cols),
+                        .bytes = raw.len,
+                    };
+                }
+                if (ti.ggml_type != .bf16 and ti.ggml_type != .f16) return error.UnsupportedQuantType;
+                const n_elem = raw.len / 2;
+                const tmp = try u.alloc.alloc(f32, n_elem);
+                defer u.alloc.free(tmp);
+                for (0..n_elem) |i| {
+                    const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+                    tmp[i] = if (ti.ggml_type == .bf16) qc.bf16ToF32(bits) else qc.fp16ToF32(bits);
+                }
+                const bytes = std.mem.sliceAsBytes(tmp);
+                const ptr = try u.a.alloc(bytes.len);
+                try u.drv.copyAsync(ptr, bytes.ptr, bytes.len, 0);
+                try u.drv.waitCopy(0);
+                return .{
+                    .ptr = ptr,
+                    .ggml_type = .f32,
+                    .rows = @intCast(rows),
+                    .cols = @intCast(cols),
+                    .row_bytes = gguf.GgmlType.f32.rowBytes(cols),
+                    .bytes = bytes.len,
                 };
             }
         };
@@ -207,9 +237,9 @@ pub const VisionEncoder = struct {
         w_patch.row_bytes = w_patch.ggml_type.rowBytes(1200);
         try self.engine.dispatchLinear(cl, w_patch, pix_dev, pemb_dev, Np, null, false);
 
-        const cls_w = try up.upload("v.class_embd");
-        const cpos_w = try up.upload("v.class_position_embd.weight");
-        const pos_w = try up.upload("v.position_embd.weight");
+        const cls_w = try up.uploadF32("v.class_embd");
+        const cpos_w = try up.uploadF32("v.class_position_embd.weight");
+        const pos_w = try up.uploadF32("v.position_embd.weight");
         try d.setArg(self.k_cls_pos, 0, pemb_dev);
         try d.setArg(self.k_cls_pos, 1, cls_w.ptr);
         try d.setArg(self.k_cls_pos, 2, cpos_w.ptr);
@@ -220,8 +250,8 @@ pub const VisionEncoder = struct {
         try d.setArg(self.k_cls_pos, 7, @as(i32, @intCast(gh)));
         try d.launch(cl, self.k_cls_pos, @intCast(S), 1, 1, 256, 1, 1);
 
-        const pre_w = try up.upload("v.pre_ln.weight");
-        const pre_b = try up.upload("v.pre_ln.bias");
+        const pre_w = try up.uploadF32("v.pre_ln.weight");
+        const pre_b = try up.uploadF32("v.pre_ln.bias");
         try self.launchLn(cl, x_dev, pre_w.ptr, pre_b.ptr, x_dev, S);
 
         // 4. 23 Pre-LN Transformer blocks (stream each block cleanly inside the 384 MiB arena!)
@@ -232,24 +262,24 @@ pub const VisionEncoder = struct {
             try d.syncImm();
             arena.off = reset_off;
 
-            const ln1_w = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.ln1.weight", .{il}));
-            const ln1_b = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.ln1.bias", .{il}));
+            const ln1_w = try up.uploadF32(try std.fmt.bufPrint(&nb, "v.blk.{d}.ln1.weight", .{il}));
+            const ln1_b = try up.uploadF32(try std.fmt.bufPrint(&nb, "v.blk.{d}.ln1.bias", .{il}));
             const wq = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.attn_q.weight", .{il}));
-            const bq = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.attn_q.bias", .{il}));
+            const bq = try up.uploadF32(try std.fmt.bufPrint(&nb, "v.blk.{d}.attn_q.bias", .{il}));
             const wk = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.attn_k.weight", .{il}));
-            const bk = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.attn_k.bias", .{il}));
+            const bk = try up.uploadF32(try std.fmt.bufPrint(&nb, "v.blk.{d}.attn_k.bias", .{il}));
             const wv = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.attn_v.weight", .{il}));
-            const bv = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.attn_v.bias", .{il}));
+            const bv = try up.uploadF32(try std.fmt.bufPrint(&nb, "v.blk.{d}.attn_v.bias", .{il}));
             const wo = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.attn_out.weight", .{il}));
-            const bo = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.attn_out.bias", .{il}));
-            const ls1 = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.ls1.weight", .{il}));
-            const ln2_w = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.ln2.weight", .{il}));
-            const ln2_b = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.ln2.bias", .{il}));
+            const bo = try up.uploadF32(try std.fmt.bufPrint(&nb, "v.blk.{d}.attn_out.bias", .{il}));
+            const ls1 = try up.uploadF32(try std.fmt.bufPrint(&nb, "v.blk.{d}.ls1.weight", .{il}));
+            const ln2_w = try up.uploadF32(try std.fmt.bufPrint(&nb, "v.blk.{d}.ln2.weight", .{il}));
+            const ln2_b = try up.uploadF32(try std.fmt.bufPrint(&nb, "v.blk.{d}.ln2.bias", .{il}));
             const wup = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.ffn_up.weight", .{il}));
-            const bup = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.ffn_up.bias", .{il}));
+            const bup = try up.uploadF32(try std.fmt.bufPrint(&nb, "v.blk.{d}.ffn_up.bias", .{il}));
             const wdn = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.ffn_down.weight", .{il}));
-            const bdn = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.ffn_down.bias", .{il}));
-            const ls2 = try up.upload(try std.fmt.bufPrint(&nb, "v.blk.{d}.ls2.weight", .{il}));
+            const bdn = try up.uploadF32(try std.fmt.bufPrint(&nb, "v.blk.{d}.ffn_down.bias", .{il}));
+            const ls2 = try up.uploadF32(try std.fmt.bufPrint(&nb, "v.blk.{d}.ls2.weight", .{il}));
 
             try self.launchLn(cl, x_dev, ln1_w.ptr, ln1_b.ptr, xn_dev, S);
             try self.engine.dispatchLinear(cl, wq, xn_dev, q_dev, S, null, false);

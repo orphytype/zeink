@@ -127,6 +127,7 @@ struct llama_chat_render_result {
     std::string              prompt;
     std::string              gen_prefix;
     std::string              forced_tool;
+    std::string              reasoning_effort;
     std::vector<std::string> images;
     bool                     is_raw = false;
     bool                     tools_declared = false;
@@ -229,21 +230,74 @@ static void normalize_content_parts(const json & val, const std::string & role, 
     out_parts.push_back(val);
 }
 
-static bool parse_thinking_enabled(const json & req) {
-    if (!req.contains("reasoning_effort") || req.at("reasoning_effort").is_null()) {
+static bool resolve_reasoning_effort(const json & req, json & out_eff, std::string & out_label) {
+    const json * raw = nullptr;
+    if (req.contains("reasoning_effort") && !req.at("reasoning_effort").is_null()) {
+        raw = &req.at("reasoning_effort");
+    } else if (req.contains("reasoning") && req.at("reasoning").is_object() &&
+               req.at("reasoning").contains("effort") && !req.at("reasoning").at("effort").is_null()) {
+        raw = &req.at("reasoning").at("effort");
+    } else if (req.contains("chat_template_kwargs") && req.at("chat_template_kwargs").is_object() &&
+               req.at("chat_template_kwargs").contains("reasoning_effort") &&
+               !req.at("chat_template_kwargs").at("reasoning_effort").is_null()) {
+        raw = &req.at("chat_template_kwargs").at("reasoning_effort");
+    } else if (req.contains("enable_thinking") && req.at("enable_thinking").is_boolean()) {
+        const bool en = req.at("enable_thinking").get<bool>();
+        out_eff = en ? json("high") : json("none");
+        out_label = en ? "high(enable_thinking)" : "none(enable_thinking)";
+        return en;
+    }
+
+    if (!raw) {
+        out_eff = json("high");
+        out_label = "high(default)";
         return true;
     }
-    const auto & eff = req.at("reasoning_effort");
-    if (eff.is_string()) {
-        std::string s = string_strip(eff.get<std::string>());
-        return s != "none" && s != "0" && s != "0.0";
+
+    if (raw->is_boolean()) {
+        const bool en = raw->get<bool>();
+        out_eff = en ? json("high") : json("none");
+        out_label = en ? "high" : "none";
+        return en;
     }
-    if (eff.is_number()) {
-        return eff.get<double>() > 0.0;
+    if (raw->is_number()) {
+        double v = raw->get<double>();
+        if (v > 0.99 && v <= 1.0) v = 0.99;
+        out_eff = json(v);
+        out_label = out_eff.dump();
+        return v > 0.0;
     }
-    if (eff.is_boolean()) {
-        return eff.get<bool>();
+    if (raw->is_string()) {
+        std::string s = string_strip(raw->get<std::string>());
+        std::string low = s;
+        std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (low == "off" || low == "disabled" || low == "false") {
+            out_eff = json("none");
+            out_label = "none";
+            return false;
+        }
+        if (low == "default" || low == "auto" || low == "true") {
+            out_eff = json("high");
+            out_label = "high";
+            return true;
+        }
+        // Accept numeric strings like "0", "0.5", "0.9".
+        try {
+            size_t parsed = 0;
+            double v = std::stod(low, &parsed);
+            if (parsed == low.size()) {
+                if (v > 0.99 && v <= 1.0) v = 0.99;
+                out_eff = json(v);
+                out_label = low;
+                return v > 0.0;
+            }
+        } catch (...) {}
+        out_eff = json(low);
+        out_label = low;
+        return low != "none";
     }
+    out_eff = *raw;
+    out_label = raw->dump();
     return true;
 }
 
@@ -503,7 +557,8 @@ llama_chat_render_result * llama_chat_render(
         bool has_tools = false;
         parse_tools_and_choice(req, tools_val, choice, res->forced_tool, has_tools);
         res->tools_declared = has_tools;
-        res->thinking_enabled = parse_thinking_enabled(req);
+        json resolved_eff;
+        res->thinking_enabled = resolve_reasoning_effort(req, resolved_eff, res->reasoning_effort);
 
         // Normalize messages (OpenAI -> Jinja template input)
         json norm_msgs = json::array();
@@ -583,14 +638,7 @@ llama_chat_render_result * llama_chat_render(
         if (has_tools) {
             inp["tools"] = std::move(tools_val);
         }
-        if (req.contains("reasoning_effort") && !req.at("reasoning_effort").is_null()) {
-            const auto & eff = req.at("reasoning_effort");
-            if (eff.is_boolean()) {
-                inp["reasoning_effort"] = eff.get<bool>() ? json(0.9) : json(0.0);
-            } else {
-                inp["reasoning_effort"] = eff;
-            }
-        }
+        inp["reasoning_effort"] = std::move(resolved_eff);
 
         jinja::global_from_json(ctx, inp, false);
         jinja::runtime runtime(ctx);
@@ -635,6 +683,12 @@ int llama_chat_render_tools_declared(const llama_chat_render_result * res) {
 
 int llama_chat_render_thinking_enabled(const llama_chat_render_result * res) {
     return res && res->thinking_enabled ? 1 : 0;
+}
+
+const char * llama_chat_render_reasoning_effort(const llama_chat_render_result * res, size_t * out_len) {
+    if (!res || res->reasoning_effort.empty()) { if (out_len) *out_len = 0; return ""; }
+    if (out_len) *out_len = res->reasoning_effort.size();
+    return res->reasoning_effort.c_str();
 }
 
 const char * llama_chat_render_forced_tool(const llama_chat_render_result * res, size_t * out_len) {

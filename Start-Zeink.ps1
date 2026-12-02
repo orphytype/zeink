@@ -1,123 +1,117 @@
-[CmdletBinding()]
+[CmdletBinding(PositionalBinding = $false)]
 param(
+    [ValidateSet('Serve', 'Debug', 'Turbo', 'Exact', 'Check', 'Bench', 'Pack')]
+    [string]$Mode = 'Serve',
+
+    # 'Ora' (default -> Inkling-2-Mini-Ora-2.6bpw.zeink), 'Iq2s' (IQ2_S.zeink), or custom file path.
+    [string]$Model = 'Ora',
+
     [ValidateRange(1, 65535)]
     [int]$Port = 8080,
 
     [ValidateRange(1024, 493440)]
-    [int]$Context = 200000,
+    [int]$Ctx = 190000,
 
-    # 0 = let zeink auto-detect the real B580 WDDM budget (~10,650 MiB).
     [ValidateRange(0, 16384)]
-    [int]$VramCap = 0,
+    [int]$VramCap = 9400,
+
+    [ValidateSet('Auto', 'Kv8', 'Kv4')]
+    [string]$KvMode = 'Auto',
+
+    [ValidateRange(0.0, 20.0)]
+    [double]$ThinkScale = 0.0,
 
     [string]$HostAddr = '127.0.0.1',
 
-    [string]$Model,
+    [ValidateRange(256, 493000)]
+    [int]$Depth = 16384,
 
-    [switch]$NoZeink,
-    [switch]$OraModel,
-    [switch]$Iq2sModel,
-    [switch]$MidModel,
-    [switch]$QualityModel,
     [switch]$NoDraft,
-    [switch]$NoDraftTree,
-    [switch]$Fast,
-    [switch]$Slow,
-    [switch]$Exact,
-    [switch]$LoopCD,
-    [switch]$TurboFast,
-    [switch]$SparseKv,
-    [switch]$NoTurboFast,
-    [switch]$NoSparseKv,
     [switch]$NoVision,
-    [switch]$Help,
-    [switch]$DryRun,
+    [switch]$Rebuild,
 
-    # Anything else goes straight to zeink.exe (e.g. --info, --bench-decode).
+    [string]$LogFile = '',
+
+    [switch]$DryRun,
+    [switch]$Help,
+
+    # Extra arguments forwarded directly to zeink.exe (e.g. --decode, spec, --no-adaptive).
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs
 )
 
 $ErrorActionPreference = 'Stop'
 
-# Level Zero / WDDM large-allocation unlock for Battlemage. Without these the
-# driver caps a single device allocation far below the real 12 GB budget.
-$env:NEOReadDebugKeys = "1"
-$env:OverrideMaxMemAllocSize = "4294967295"
-$env:ZE_FLAT_DEVICE_HIERARCHY = "FLAT"
+# Level Zero / WDDM large-allocation unlock for Intel Arc B580 (Battlemage).
+$env:NEOReadDebugKeys = '1'
+$env:OverrideMaxMemAllocSize = '4294967295'
+$env:ZE_FLAT_DEVICE_HIERARCHY = 'FLAT'
 
 $repo = $PSScriptRoot
 $exe = Join-Path $repo 'zig-out\bin\zeink.exe'
 
 function Show-Help {
     @'
-Start-Zeink.ps1 - Zeink (Inkling-2-Mini on Intel Arc B580), OpenAI-compatible API.
+Start-Zeink.ps1 - Launcher for zeink (Inkling-2-Mini on Intel Arc B580)
 
 Usage:
-  .\Start-Zeink.cmd
-  .\Start-Zeink.ps1 [-Model <path>] [-OraModel | -Iq2sModel | -MidModel | -QualityModel] [-NoZeink]
-                    [-NoDraft] [-NoVision] [-Context <n>] [-HostAddr <addr>]
-                    [-Port <n>] [-Help] [-DryRun] [zeink CLI flags...]
+  .\Start-Zeink.ps1 [-Mode Serve|Debug|Turbo|Exact|Check|Bench|Pack] [-Model Ora|Iq2s|<path>]
+                    [-Port 8080] [-Ctx 190000] [-VramCap 9400] [-KvMode Auto|Kv8|Kv4]
+                    [-ThinkScale 0.0] [-NoDraft] [-NoVision] [-Rebuild] [-LogFile <path>]
+                    [-DryRun] [extra args...]
 
-Launcher options:
-  -Model <path>     Explicit model path (.gguf or packed .zeink).
-  -OraModel         Ora-2.6bpw profile (default when present, falls back to IQ2_S).
-  -Iq2sModel        IQ2_S profile explicitly.
-  -MidModel         Q2_K_XL profile.
-  -QualityModel     IQ3_S profile.
-  -NoZeink          Choose .gguf even when a packed .zeink sibling exists.
-  -NoDraft          Disable the DFlash 2 drafter.
-  -Fast             Flagship preset (DEFAULT ON): WS3P + L17-Coda 5.0 + WHT-KV4 Sparse.
-  -Slow / -Exact    Disable --fast and run unmodified exact 3-pass top-8 dense baseline.
-  -LoopCD           Opt in to LoopCD contrastive rescoring (default: OFF).
-  -NoVision         Disable the mmproj vision projector.
-  -Context <n>      Context length, default 200000.
-  -VramCap <MiB>    VRAM ceiling, 0 = auto (~10,650 MiB on B580).
-  -HostAddr <addr>  Bind address, default 127.0.0.1.
-  -Port <n>         HTTP port, default 8080.
-  -Help             Show this text and the resolved launch configuration.
-  -DryRun           Print the resolved command line without starting zeink.exe.
+Modes:
+  Serve    100% Exact Intelligence OpenAI server (default): Top-8 + FP8 KV8 + FP32 glue + DFlash 2
+  Debug    Serve with --debug verbose trace (sampling/effort/cache), teeing to logs\zeink-debug.log
+  Turbo    Opt-in speed preset (--turbo): WS3P + L17-Coda 5.0 + WHT-KV4 + Sparse Top-128
+  Exact    Explicit alias for exact Serve mode
+  Check    Run GPU qualification suite (all, or pass spec | prefix | needle | fidelity | vision)
+  Bench    Run GPU profiler / decode benchmark (use -Depth 16384|65536, or pass --decode)
+  Pack     Pack a .gguf model into 64B-aligned .zeink (-Model <in.gguf> [out.zeink])
 
-All remaining arguments are passed to zeink.exe unchanged, so every CLI flag
-works. Examples:
-  .\Start-Zeink.ps1 -DryRun --info
-  .\Start-Zeink.ps1 --turbo --draft-depth 7
-  .\Start-Zeink.ps1 --bench-decode --depth 2048 --temperature 0.7
-
-Model discovery (first existing file wins):
-  1. -Model path
-  2. $env:ZEINK_MODELS_DIR
-  3. .\models
-  4. ..\
-  5. $env:USERPROFILE\llm
-
-The packed .zeink sibling is preferred over .gguf unless -NoZeink is set.
+Examples:
+  .\Start-Zeink.ps1                                   # Serve Ora-2.6bpw (Exact + FP8 KV8) on :8080
+  .\Start-Zeink.ps1 -Mode Debug -Rebuild              # Rebuild & trace to logs\zeink-debug.log
+  .\Start-Zeink.ps1 -Mode Turbo                       # Serve with --turbo (WS3P + WHT-KV4 + Sparse)
+  .\Start-Zeink.ps1 -Mode Check                       # Full GPU check (spec + prefix + needle)
+  .\Start-Zeink.ps1 -Mode Bench -Depth 65536 --decode # 64K decode benchmark
+  .\Start-Zeink.ps1 -Model Iq2s -NoVision             # Serve IQ2_S without vision projector
 '@ | Write-Host
 }
 
-# Ordered model search paths; an explicit -Model directory is tried first.
+if ($Help) {
+    Show-Help
+    return
+}
+
 $modelDirs = @()
 if ($env:ZEINK_MODELS_DIR) { $modelDirs += $env:ZEINK_MODELS_DIR }
 $modelDirs += Join-Path $repo 'models'
 $modelDirs += Split-Path -Parent $repo
 if ($env:USERPROFILE) { $modelDirs += Join-Path $env:USERPROFILE 'llm' }
 
-function Resolve-ModelPath {
+function Resolve-ModelFile {
     param(
-        [string]$Name,
+        [string]$Spec,
         [string[]]$Dirs,
         [bool]$PreferPacked
     )
 
-    $extension = [IO.Path]::GetExtension($Name)
-    if ($extension -ieq '.gguf' -or $extension -ieq '.zeink') {
-        $base = [IO.Path]::GetFileNameWithoutExtension($Name)
-        $explicitDir = [IO.Path]::GetDirectoryName($Name)
+    if (-not $Spec) { return $null }
+
+    if (Test-Path -LiteralPath $Spec -PathType Leaf) {
+        return (Resolve-Path -LiteralPath $Spec).ProviderPath
+    }
+
+    $ext = [IO.Path]::GetExtension($Spec)
+    if ($ext -ieq '.gguf' -or $ext -ieq '.zeink') {
+        $base = [IO.Path]::GetFileNameWithoutExtension($Spec)
+        $explicitDir = [IO.Path]::GetDirectoryName($Spec)
         if ($explicitDir -and -not [IO.Path]::IsPathRooted($explicitDir)) {
             $explicitDir = Join-Path $repo $explicitDir
         }
     } else {
-        $base = $Name
+        $base = $Spec
         $explicitDir = $null
     }
 
@@ -125,11 +119,11 @@ function Resolve-ModelPath {
     if ($explicitDir) { $searchDirs += $explicitDir }
     $searchDirs += $Dirs
 
-    $extensions = if ($PreferPacked) { @('.zeink', '.gguf') } else { @('.gguf') }
+    $exts = if ($PreferPacked) { @('.zeink', '.gguf') } else { @('.gguf') }
     foreach ($dir in $searchDirs) {
         if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
-        foreach ($ext in $extensions) {
-            $candidate = Join-Path $dir "$base$ext"
+        foreach ($e in $exts) {
+            $candidate = Join-Path $dir "$base$e"
             if (Test-Path -LiteralPath $candidate -PathType Leaf) {
                 return (Resolve-Path -LiteralPath $candidate).ProviderPath
             }
@@ -138,123 +132,177 @@ function Resolve-ModelPath {
     return $null
 }
 
-$profileFlags = @($OraModel, $Iq2sModel, $MidModel, $QualityModel) | Where-Object { $_ }
-if ($profileFlags.Count -gt 1) {
-    throw 'Use at most one of -OraModel, -Iq2sModel, -MidModel, or -QualityModel.'
-}
-
-if ($Model) {
-    $modelPath = Resolve-ModelPath -Name $Model -Dirs $modelDirs -PreferPacked (-not $NoZeink)
-} elseif ($QualityModel) {
-    $modelPath = Resolve-ModelPath -Name 'Inkling-2-Mini-GSQ-RCO-IQ3_S' -Dirs $modelDirs -PreferPacked (-not $NoZeink)
-} elseif ($MidModel) {
-    $modelPath = Resolve-ModelPath -Name 'Inkling-2-Mini-GSQ-RCO-Q2_K_XL' -Dirs $modelDirs -PreferPacked (-not $NoZeink)
-} elseif ($Iq2sModel) {
-    $modelPath = Resolve-ModelPath -Name 'Inkling-2-Mini-GSQ-RCO-IQ2_S' -Dirs $modelDirs -PreferPacked (-not $NoZeink)
-} elseif ($OraModel) {
-    $modelPath = Resolve-ModelPath -Name 'Inkling-2-Mini-Ora-2.6bpw' -Dirs $modelDirs -PreferPacked (-not $NoZeink)
-} else {
-    $modelPath = Resolve-ModelPath -Name 'Inkling-2-Mini-Ora-2.6bpw' -Dirs $modelDirs -PreferPacked (-not $NoZeink)
-    if (-not $modelPath) {
-        $modelPath = Resolve-ModelPath -Name 'Inkling-2-Mini-GSQ-RCO-IQ2_S' -Dirs $modelDirs -PreferPacked (-not $NoZeink)
+$preferPacked = ($Mode -ne 'Pack')
+$modelPath = $null
+if ($Mode -eq 'Pack' -and $ExtraArgs -and $ExtraArgs.Count -ge 1 -and -not $PSBoundParameters.ContainsKey('Model')) {
+    $modelPath = Resolve-ModelFile -Spec $ExtraArgs[0] -Dirs $modelDirs -PreferPacked $false
+} elseif ($Model -ieq 'Ora') {
+    $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-Ora-2.6bpw' -Dirs $modelDirs -PreferPacked $preferPacked
+    if (-not $modelPath -and $preferPacked) {
+        $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-GSQ-RCO-IQ2_S' -Dirs $modelDirs -PreferPacked $true
     }
+} elseif ($Model -ieq 'Iq2s') {
+    $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-GSQ-RCO-IQ2_S' -Dirs $modelDirs -PreferPacked $preferPacked
+} else {
+    $modelPath = Resolve-ModelFile -Spec $Model -Dirs $modelDirs -PreferPacked $preferPacked
 }
 
-# Optional siblings are looked up beside the model first, then in the search dirs.
 $modelFolder = if ($modelPath) { Split-Path -Parent $modelPath } else { $modelDirs[0] }
 $auxDirs = @($modelFolder) + $modelDirs
 
 $draftPath = $null
-if (-not $NoDraft) {
-    # Prefer the fast fused-XMX Q8_0 draft; Q6_K is a half-size fallback.
-    $draftPath = Resolve-ModelPath -Name 'Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf' -Dirs $auxDirs -PreferPacked $false
+if (-not $NoDraft -and $Mode -ne 'Pack') {
+    $draftPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf' -Dirs $auxDirs -PreferPacked $false
     if (-not $draftPath) {
-        $draftPath = Resolve-ModelPath -Name 'Inkling-2-Mini-DFlash2-Draft-Q6_K.gguf' -Dirs $auxDirs -PreferPacked $false
+        $draftPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-DFlash2-Draft-Q6_K.gguf' -Dirs $auxDirs -PreferPacked $false
     }
 }
+
 $mmprojPath = $null
-if (-not $NoVision) {
-    # Prefer the half-size Q8_0 projector when packed; fall back to BF16
-    # (zeink transcodes it to Q8_0 on load).
-    $mmprojPath = Resolve-ModelPath -Name 'mmproj-Inkling-2-Mini-Q8_0.gguf' -Dirs $auxDirs -PreferPacked $false
+if (-not $NoVision -and ($Mode -in @('Serve', 'Debug', 'Turbo', 'Exact', 'Check'))) {
+    $mmprojPath = Resolve-ModelFile -Spec 'mmproj-Inkling-2-Mini-BF16.gguf' -Dirs $auxDirs -PreferPacked $false
     if (-not $mmprojPath) {
-        $mmprojPath = Resolve-ModelPath -Name 'mmproj-Inkling-2-Mini-BF16.gguf' -Dirs $auxDirs -PreferPacked $false
+        $mmprojPath = Resolve-ModelFile -Spec 'mmproj-Inkling-2-Mini-F16.gguf' -Dirs $auxDirs -PreferPacked $false
+    }
+    if (-not $mmprojPath) {
+        $mmprojPath = Resolve-ModelFile -Spec 'mmproj-Inkling-2-Mini-Q8_0.gguf' -Dirs $auxDirs -PreferPacked $false
     }
 }
 
+# Build zeink subcommand and flags.
 $zeinkArgs = @()
-if ($modelPath) { $zeinkArgs += @('--model', $modelPath) }
-$zeinkArgs += @('--host', $HostAddr, '--port', "$Port", '--context', "$Context")
-# Flagship --fast preset by default (WS3P + L17-Coda 5.0 + WHT-KV4 Sparse; LoopCD OFF).
-if ($NoDraftTree) { $zeinkArgs += @('--no-draft-tree') }
-if ($Slow -or $Exact) {
-    $zeinkArgs += @('--slow')
-} else {
-    $zeinkArgs += @('--fast')
-    if ($NoTurboFast) { $zeinkArgs += @('--no-turbo-fast') }
-    if ($NoSparseKv) { $zeinkArgs += @('--no-sparse-kv') }
+$extra = @(if ($ExtraArgs) { $ExtraArgs })
+$effKv = if ($KvMode -ne 'Auto') { $KvMode } elseif ($Mode -eq 'Turbo') { 'Kv4' } else { 'Kv8' }
+
+switch ($Mode) {
+    'Pack' {
+        $zeinkArgs += 'pack'
+        if ($PSBoundParameters.ContainsKey('Model')) {
+            if ($modelPath) { $zeinkArgs += $modelPath }
+            if ($extra.Count -gt 0) { $zeinkArgs += $extra }
+        } else {
+            if ($extra.Count -ge 1) {
+                $zeinkArgs += $(if ($modelPath) { $modelPath } else { $extra[0] })
+                if ($extra.Count -gt 1) { $zeinkArgs += $extra[1..($extra.Count - 1)] }
+            } elseif ($modelPath) {
+                $zeinkArgs += $modelPath
+            }
+        }
+    }
+    'Check' {
+        $zeinkArgs += 'check'
+        if ($extra.Count -ge 1 -and ($extra[0] -in @('all', 'spec', 'prefix', 'needle', 'fidelity', 'vision'))) {
+            $zeinkArgs += $extra[0]
+            $extra = @(if ($extra.Count -gt 1) { $extra[1..($extra.Count - 1)] })
+        } else {
+            $zeinkArgs += 'all'
+        }
+        if ($modelPath) { $zeinkArgs += @('--model', $modelPath) }
+        if ($VramCap -gt 0) { $zeinkArgs += @('--vram-cap', "$VramCap") }
+        if ($KvMode -eq 'Kv4') { $zeinkArgs += '--kv4' } elseif ($KvMode -eq 'Kv8') { $zeinkArgs += '--kv8' }
+        if ($NoDraft -or -not $draftPath) { $zeinkArgs += @('--draft', 'none') } else { $zeinkArgs += @('--draft', $draftPath) }
+        if ($NoVision -or -not $mmprojPath) { $zeinkArgs += @('--mmproj', 'none') } else { $zeinkArgs += @('--mmproj', $mmprojPath) }
+        if ($extra.Count -gt 0) { $zeinkArgs += $extra }
+    }
+    'Bench' {
+        $zeinkArgs += @('bench', '--depth', "$Depth")
+        if ($modelPath) { $zeinkArgs += @('--model', $modelPath) }
+        if ($VramCap -gt 0) { $zeinkArgs += @('--vram-cap', "$VramCap") }
+        if ($KvMode -eq 'Kv4') { $zeinkArgs += '--kv4' } elseif ($KvMode -eq 'Kv8') { $zeinkArgs += '--kv8' }
+        if ($NoDraft -or -not $draftPath) { $zeinkArgs += @('--draft', 'none') } else { $zeinkArgs += @('--draft', $draftPath) }
+        if ($extra.Count -gt 0) { $zeinkArgs += $extra }
+    }
+    default {
+        # Serve | Debug | Turbo | Exact
+        $zeinkArgs += @('serve', '--host', $HostAddr, '--port', "$Port", '--ctx', "$Ctx")
+        if ($modelPath) { $zeinkArgs += @('--model', $modelPath) }
+        if ($VramCap -gt 0) { $zeinkArgs += @('--vram-cap', "$VramCap") }
+        if ($Mode -eq 'Turbo') {
+            $zeinkArgs += '--turbo'
+            if ($PSBoundParameters.ContainsKey('ThinkScale')) {
+                $zeinkArgs += @('--think-scale', $ThinkScale.ToString([Globalization.CultureInfo]::InvariantCulture))
+            }
+        } else {
+            if ($PSBoundParameters.ContainsKey('ThinkScale')) {
+                $zeinkArgs += @('--think-scale', $ThinkScale.ToString([Globalization.CultureInfo]::InvariantCulture))
+            }
+        }
+        if ($KvMode -eq 'Kv4') { $zeinkArgs += '--kv4' } elseif ($KvMode -eq 'Kv8') { $zeinkArgs += '--kv8' }
+        if ($Mode -eq 'Debug') { $zeinkArgs += '--debug' }
+        if ($NoDraft -or -not $draftPath) { $zeinkArgs += @('--draft', 'none') } else { $zeinkArgs += @('--draft', $draftPath) }
+        if ($NoVision -or -not $mmprojPath) { $zeinkArgs += @('--mmproj', 'none') } else { $zeinkArgs += @('--mmproj', $mmprojPath) }
+        if ($extra.Count -gt 0) { $zeinkArgs += $extra }
+    }
 }
-if ($LoopCD) { $zeinkArgs += @('--loopcd') }
-if ($VramCap -ne 0) { $zeinkArgs += @('--vram-cap', "$VramCap") }
 
-if ($NoVision) {
-    # There is no --no-mmproj flag: Zeink's optional vision init is wrapped in
-    # `catch null`, so a path that cannot exist cleanly disables vision.
-    $zeinkArgs += @('--mmproj', (Join-Path $repo '.zeink-vision-disabled'))
-} elseif ($mmprojPath) {
-    $zeinkArgs += @('--mmproj', $mmprojPath)
+$resolvedLog = $null
+if (-not [string]::IsNullOrWhiteSpace($LogFile)) {
+    $resolvedLog = if ([IO.Path]::IsPathRooted($LogFile)) { $LogFile } else { Join-Path $repo $LogFile }
+} elseif ($Mode -eq 'Debug') {
+    $resolvedLog = Join-Path $repo 'logs\zeink-debug.log'
 }
-
-if ($NoDraft -or -not $draftPath) {
-    $zeinkArgs += '--no-draft'
-} else {
-    $zeinkArgs += @('--draft', $draftPath)
-}
-
-if ($ExtraArgs) { $zeinkArgs += $ExtraArgs }
-
-$modelKind = if ($modelPath -and [IO.Path]::GetExtension($modelPath) -ieq '.zeink') { 'packed .zeink' } else { 'GGUF' }
-$modelLine = if ($modelPath) { "$modelPath [$modelKind]" } else { 'NOT FOUND' }
-$draftStatus = if ($NoDraft) { 'disabled (-NoDraft)' }
-               elseif ($draftPath) { $draftPath }
-               else { 'not found (draft disabled)' }
-$visionStatus = if ($NoVision) { 'disabled (-NoVision)' }
-                elseif ($mmprojPath) { $mmprojPath }
-                else { 'not found (vision disabled)' }
-
-if ($Help) { Show-Help }
-
-Write-Host ''
-Write-Host '  ZEINK  |  Inkling-2-Mini on Intel Arc B580' -ForegroundColor Cyan
-Write-Host '  ----------------------------------------' -ForegroundColor DarkCyan
-Write-Host "  Binary    : $exe"
-Write-Host "  Model     : $modelLine"
-Write-Host "  Draft     : $draftStatus"
-Write-Host "  Vision    : $visionStatus"
-Write-Host "  Context   : $Context"
-Write-Host "  VRAM Cap  : $(if ($VramCap -eq 0) { 'auto (~10650 MiB)' } else { "$VramCap MiB" })"
-Write-Host "  Endpoint  : http://${HostAddr}:${Port}/v1"
-Write-Host ''
 
 $preview = @($exe) + $zeinkArgs | ForEach-Object {
     if ("$_" -match '\s') { '"' + $_ + '"' } else { "$_" }
 }
 $commandLine = $preview -join ' '
 
-if ($Help -or $DryRun) {
-    Write-Host "  $commandLine"
-    Write-Host ''
-    if ($DryRun -and -not $Help) { Write-Host '  Dry run - zeink.exe was not started.' }
+$modelName = if ($modelPath) { [IO.Path]::GetFileName($modelPath) } else { 'NOT FOUND' }
+$draftName = if ($Mode -eq 'Pack') { 'n/a' }
+             elseif ($NoDraft) { 'disabled (-NoDraft)' }
+             elseif ($draftPath) { [IO.Path]::GetFileName($draftPath) }
+             else { 'not found (disabled)' }
+$visionName = if ($Mode -notin @('Serve', 'Debug', 'Turbo', 'Exact', 'Check')) { 'n/a' }
+              elseif ($NoVision) { 'disabled (-NoVision)' }
+              elseif ($mmprojPath) { [IO.Path]::GetFileName($mmprojPath) }
+              else { 'not found (disabled)' }
+
+Write-Host ''
+Write-Host "  ZEINK  |  Mode: $Mode  |  Intel Arc B580 (bmg_g21)" -ForegroundColor Cyan
+Write-Host '  --------------------------------------------------------' -ForegroundColor DarkCyan
+Write-Host "  Model     : $modelName"
+Write-Host "  Draft     : $draftName"
+Write-Host "  Vision    : $visionName"
+Write-Host "  VRAM Cap  : $(if ($VramCap -eq 0) { 'auto (9400 MiB)' } else { "$VramCap MiB" })"
+if ($Mode -in @('Serve', 'Debug', 'Turbo', 'Exact')) {
+    $thinkShown = if ($PSBoundParameters.ContainsKey('ThinkScale')) {
+        $ThinkScale.ToString([Globalization.CultureInfo]::InvariantCulture)
+    } elseif ($Mode -eq 'Turbo') {
+        '5.0 (turbo)'
+    } else {
+        '0.0 (unsteered)'
+    }
+    Write-Host "  Endpoint  : http://${HostAddr}:${Port}/v1  (ctx=$Ctx, kv=$effKv, think=$thinkShown)"
+} elseif ($Mode -eq 'Bench') {
+    Write-Host "  Depth     : $Depth tokens (kv=$effKv)"
+}
+if ($resolvedLog) {
+    Write-Host "  Log File  : $resolvedLog" -ForegroundColor Yellow
+}
+if ($Mode -eq 'Debug' -or $DryRun) {
+    Write-Host "  Command   : $commandLine" -ForegroundColor DarkGray
+}
+Write-Host ''
+
+if ($DryRun) {
+    Write-Host '  Dry run - zeink.exe was not started.'
     return
 }
 
-if (-not $modelPath) {
-    throw "No model found. Searched: $($modelDirs -join ', ')"
+if (-not $modelPath -and $Mode -ne 'Pack') {
+    throw "No model found for '$Model'. Searched: $($modelDirs -join ', ')"
 }
 
 Push-Location -LiteralPath $repo
 try {
-    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+    $needsBuild = $Rebuild -or -not (Test-Path -LiteralPath $exe -PathType Leaf)
+    if ($needsBuild) {
+        if (-not $env:OCLOC) {
+            $defaultOcloc = 'C:\Program Files (x86)\Intel\oneAPI\2025.1\bin\ocloc.exe'
+            if (Test-Path -LiteralPath $defaultOcloc -PathType Leaf) {
+                $env:OCLOC = $defaultOcloc
+            }
+        }
         $zig = (Get-Command zig.exe -CommandType Application -ErrorAction SilentlyContinue).Source
         if (-not $zig) {
             $zig = Get-ChildItem -LiteralPath (Join-Path $repo '.toolchain') -Directory -Filter 'zig-*' -ErrorAction SilentlyContinue |
@@ -263,16 +311,33 @@ try {
                 Select-Object -First 1
         }
         if (-not $zig) {
-            throw 'zeink.exe is missing and Zig was not found on PATH or under .toolchain\zig-*\zig.exe.'
+            throw 'Zig was not found on PATH or under .toolchain\zig-*\zig.exe.'
         }
-        Write-Host "  Building zeink.exe: $zig build install -Doptimize=ReleaseFast" -ForegroundColor Yellow
-        & $zig build install -Doptimize=ReleaseFast
-        if ($LASTEXITCODE -ne 0) { throw "zig build install failed with exit code $LASTEXITCODE." }
+        Write-Host "  Building ReleaseFast: $zig build -Doptimize=ReleaseFast" -ForegroundColor Yellow
+        & $zig build -Doptimize=ReleaseFast
+        if ($LASTEXITCODE -ne 0) { throw "zig build failed with exit code $LASTEXITCODE." }
         if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Build succeeded but $exe is missing." }
+        Write-Host ''
     }
 
-    & $exe @zeinkArgs
-    $exitCode = $LASTEXITCODE
+    if ($resolvedLog) {
+        $logDir = Split-Path -Parent $resolvedLog
+        if ($logDir -and -not (Test-Path -LiteralPath $logDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+        }
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $exe @zeinkArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $resolvedLog
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+    } else {
+        & $exe @zeinkArgs
+        $exitCode = $LASTEXITCODE
+    }
+
     if ($exitCode -eq -1073741510) { return } # Ctrl+C / console close
     if ($exitCode -ne 0) { throw "zeink.exe exited with code $exitCode." }
 } finally {

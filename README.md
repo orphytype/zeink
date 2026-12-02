@@ -2,9 +2,9 @@
 
 zeink runs Thinking Machines Lab's Inkling-2-Mini, a roughly 26B-parameter looped MoE, on a 12 GB Intel Arc B580. The engine uses Zig 0.17.1, the Intel Level Zero C ABI, and native GenISA kernels compiled offline with `ocloc` for `bmg_g21`. Decode uses SG16 DP4A, while prefill uses Xe2 XMX DPAS. The executable needs no Python, CMake, or llama.cpp at runtime. [Inkling-2-Mini model card](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
 
-- **.zeink** packs all 48 MoE expert tensors in IQ2_S at their original byte sizes and preserves native GGUF dense projections. The engine reads the GGUF v3 container directly.
-- **Generation (`--fast` default ON for `serve`, `--slow` / `--exact` for unmodified exact baseline)** uses DC-centered orthogonal `WHT-KV4` Global KV (`1,056 B/tok` -> `15,887` tok/16 MiB Elastic page, doubling GDDR6 capacity to ~64K–79K tokens with zero Host-USM spill), `WHT-2bit-sketch` + page-centroid sparse decode past 10K, batch-invariant `WS3P` stage-differential MoE routing (`[m85, tk2, m70, m75, m85]` with decoupled geometric renorm), thinking-only `L17-Coda` steering (`scale = 5.0`, 0.000% effect outside `<|content_thinking|>`), native DFlash 2 block-diffusion drafting with exact Leviathan rejection sampling, and native agent sampling defaults (`temperature = 1.0, top_p = 0.95, top_k = 64`). `LoopCD` is opt-in (`--loopcd`, default OFF). All 3 core loop cycles always run.
-- **Vision and serving** support a GPU `mmproj` encoder, BLAKE3-keyed multimodal prefix caching, a 4-slot strict in-memory `PromptState` snapshot ring (abort-safe and exact across stripped-`<think>` multi-turn rewinds, including WHT-KV4 per-head DC mean), and an OpenAI-compatible `/v1/chat/completions` endpoint. Prompts and streaming tool-call deltas are driven directly by vendored official `llama.cpp` (`b12855`) C++17 Jinja + Inkling PEG parser + `common_chat_msg_diff` compiled straight into `zeink.exe` via `zig c++` against the verbatim `tokenizer.chat_template` loaded from the GGUF/`.zeink` metadata. Zed, OpenCode, and Cline can use the local endpoint.
+- **.zeink** packs all 48 MoE expert tensors (Ora-2.6bpw `IQ2_XXS`/`NVFP4` or `IQ2_S`) at their original byte sizes and preserves native GGUF dense projections. The engine reads the GGUF v3 container directly.
+- **Quality-First Default (`zeink serve` / `zeink run` / `Start-Zeink.ps1`)** runs 100% uncompromised intelligence out of the box: full native `top-8` expert routing on all 48 visits (`WS3P` OFF), unsteered native `<|content_thinking|>` (`--think-scale 0.0`), full exact Global attention (no sparse page dropping), lossless-indentation **FP8 (`--kv8`)** Global KV (`2,176 B/tok` -> `7,710` tok/16 MiB Elastic page, ~54K zero-spill in GDDR6 on `Ora-2.6bpw.zeink` inside the 9,400 MiB VRAM cap with seamless Host-USM staging up to 493K tokens), exact **FP32 inter-pass loop routing glue** (`ctrl_down`, `ctrl_apply`, `wsink`, `wk_dyn`, `wv_dyn`), native DFlash 2 block-diffusion drafting with adaptive verify width & exact Leviathan rejection sampling, and clean native sampling defaults (`temperature = 1.0, top_p = 0.95, top_k = 64`, ignoring destructive OpenAI client penalty defaults). Pass **`--turbo`** (`-Mode Turbo`) to opt into `WS3P + L17-Coda (5.0) + WHT-KV4 + Sparse Top-128`, or **`--kv4`** for compact DC-centered `WHT-KV4` (`1,056 B/tok` -> `15,887` tok/page, ~95K–111K zero-spill in GDDR6).
+- **Lossless BF16 Vision and Serving** auto-discovers `mmproj-Inkling-2-Mini-BF16.gguf` (falling back to `F16` / `Q8_0`), streams all 140 2D BF16 ViT + projector weights natively with zero lossy CPU re-quantization inside the borrowed 384 MiB Elastic Arena, supports BLAKE3-keyed multimodal prefix caching, a 6-slot strict in-memory `PromptState` snapshot ring (abort-safe and `0.000e0` bit-exact across stripped-`<think>` multi-turn rewinds), and an OpenAI-compatible `/v1/chat/completions` endpoint. Prompts, `reasoning_effort` (`low`/`medium`/`high`/numeric, top-level or nested `reasoning.effort` / `chat_template_kwargs`, defaulting to `high`), and streaming tool-call deltas are driven directly by vendored official `llama.cpp` (`b12855`) C++17 Jinja + Inkling PEG parser + `common_chat_msg_diff` compiled straight into `zeink.exe` via `zig c++` against the verbatim `tokenizer.chat_template` loaded from the GGUF/`.zeink` metadata. Zed, OpenCode, and Cline can use the local endpoint.
 
 ## Arc B580 measurements
 
@@ -32,38 +32,40 @@ Download the main model. The drafter and projector are optional.
 
 | Role | Filename and source |
 |---|---|
-| Main | [Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/blob/main/Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf) |
+| Main (Primary) | `Inkling-2-Mini-Ora-2.6bpw.zeink` (auto-preferred; falls back to `Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink`) |
+| Main (IQ2_S) | [Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/blob/main/Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf) |
 | DFlash 2 | [Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf](https://huggingface.co/maternion/Inkling-2-Mini-DFlash2-GGUF/blob/main/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf) |
-| Vision | [mmproj-Inkling-2-Mini-BF16.gguf](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/blob/main/mmproj-Inkling-2-Mini-BF16.gguf) |
+| Vision (Lossless BF16) | [mmproj-Inkling-2-Mini-BF16.gguf](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/blob/main/mmproj-Inkling-2-Mini-BF16.gguf) (auto-preferred; falls back to `F16` / `Q8_0`) |
 
-Put the files in `models/`. Double-click `Start-Zeink.cmd` to build if needed and serve at `http://127.0.0.1:8080/v1` with a 240,000-token context. You can also build and pack from PowerShell.
+Put the files in `models/` or the parent folder (`..`, e.g. `C:\Users\qwrur\llm\` when the repo is `C:\Users\qwrur\llm\zeink`). Double-click `Start-Zeink.cmd` to build if needed and serve at `http://127.0.0.1:8080/v1` with a 190,000-token context in 100% Exact + FP8 KV8 mode. You can also build and pack from PowerShell:
 
 ```powershell
-zig build install -Doptimize=ReleaseFast
-$base = '.\models\Inkling-2-Mini-GSQ-RCO-IQ2_S'
-.\zig-out\bin\zeink.exe --pack "$base.gguf" "$base.zeink"
+zig build -Doptimize=ReleaseFast
+.\zig-out\bin\zeink.exe pack ..\Inkling-2-Mini-Ora-2.6bpw.gguf ..\Inkling-2-Mini-Ora-2.6bpw.zeink
 .\Start-Zeink.ps1
 ```
 
-The packer requires a new output filename. For an upgrade, pack to a new file and replace the old `.zeink` after the command succeeds. The launcher prefers the packed sibling when present. Use `-NoZeink` to select GGUF. Existing expert-only packs still load. If a previously packed file contains dense tiles, regenerate it from the original GGUF.
+The packer requires a new output filename. For an upgrade, pack to a new file and replace the old `.zeink` after the command succeeds. The launcher prefers the packed `.zeink` sibling when present.
 
 ### Launcher
 
-`Start-Zeink.cmd` is the one-click wrapper: it sets a UTF-8 console, moves to the repository directory, calls `Start-Zeink.ps1`, and pauses on a non-zero exit so a missing model or busy port stays readable. `Start-Zeink.ps1` builds `zig-out\bin\zeink.exe` only when that binary is missing.
+`Start-Zeink.cmd` is the one-click wrapper: it sets a UTF-8 console, moves to the repository directory, calls `Start-Zeink.ps1`, and pauses on a non-zero exit so a missing model or busy port stays readable. `Start-Zeink.ps1` builds `zig-out\bin\zeink.exe` only when that binary is missing (or when `-Rebuild` is passed).
 
 | Switch | Effect |
 |---|---|
-| `-Model <path>` | Explicit GGUF or packed `.zeink` path (highest discovery priority) |
-| `-MidModel` / `-QualityModel` | Q2_K_XL / IQ3_S profile instead of the default IQ2_S |
-| `-NoZeink` | Select `.gguf` even when a packed `.zeink` sibling exists |
+| `-Mode <mode>` | `Serve` (default: 100% Exact + FP8 KV8), `Debug` (`--debug` + `logs\zeink-debug.log`), `Turbo` (`--turbo`), `Exact`, `Check`, `Bench`, `Pack` |
+| `-Model <spec>` | `Ora` (default), `Iq2s`, or explicit `.zeink` / `.gguf` path |
+| `-KvMode <mode>` | `Auto` (`Kv8` in Serve/Debug/Exact, `Kv4` in Turbo), `Kv8` (`--kv8`), or `Kv4` (`--kv4`) |
+| `-ThinkScale <f>` | Override L17-Coda thinking steering scale (`0.0` default; `5.0` in `-Mode Turbo`) |
 | `-NoDraft` / `-NoVision` | Skip the DFlash 2 drafter / `mmproj` projector |
-| `-Context <n>` | Context length, default `200000` |
+| `-Ctx <n>` / `-VramCap <mib>` | Context length (default `190000`) and GDDR6 cap (default `9400`) |
 | `-HostAddr <addr>` / `-Port <n>` | Bind address and port, defaults `127.0.0.1` / `8080` |
-| `-Help` / `-DryRun` | Show usage, or print the resolved command without launching |
+| `-LogFile <path>` | Optional log path (defaults to `logs\zeink-debug.log` in `-Mode Debug`) |
+| `-Rebuild` / `-Help` / `-DryRun` | Force `ReleaseFast` rebuild, show usage, or print resolved command |
 
-Any remaining arguments go to `zeink.exe` unchanged, so every CLI flag works: `.\Start-Zeink.ps1 --info` or `.\Start-Zeink.ps1 --bench-decode --depth 2048 --temperature 0.7`. The default profile is IQ2_S with its `.zeink` sibling when present.
+Any remaining arguments go to `zeink.exe` unchanged (e.g. `.\Start-Zeink.ps1 -Mode Check fidelity` or `.\Start-Zeink.ps1 -Mode Bench -Depth 65536 --decode`).
 
-Explicit CLI paths take precedence. Set `ZEINK_MODELS_DIR` to choose a default directory. With the variable unset, Zeink checks `models/`, the parent directory, and `%USERPROFILE%\llm` in order. Missing optional draft weights disable DFlash 2.
+Explicit CLI paths take precedence. Set `ZEINK_MODELS_DIR` to choose a default directory. With the variable unset, Zeink checks `models/`, the parent directory (`..`), and `%USERPROFILE%\llm` in order. Missing optional draft weights disable DFlash 2.
 
 
 ## Memory & precision overhaul (before / after)
@@ -82,11 +84,17 @@ Explicit CLI paths take precedence. Set `ZEINK_MODELS_DIR` to choose a default d
 
 The launcher exports `NEOReadDebugKeys=1`, `OverrideMaxMemAllocSize=4294967295`, and `ZE_FLAT_DEVICE_HIERARCHY=FLAT` before starting `zeink.exe` so Level Zero can make large flat device allocations.
 
-**Verification status:** `zig build install -Doptimize=ReleaseFast` compiles C++17 `llama.cpp` (`b12855`) Jinja/PEG + Zig + Xe2 `WHT-KV4`/`WS3P`/`L17-Coda` kernels cleanly into a single standalone `zeink.exe`. Measured on Intel Arc B580:
-- `--slow --spec-check 32` & `--fast --spec-check 32`: **32/32 exact token matches**, `M=1 vs M=12` **`max|dlogit| = 0.000e0`** (1536/1536 shortlist exactness), 74.3% DFlash 2 accept, tree rollback **`0.000e0`**.
-- `--slow --prefix-check`: 3-step multi-page (`S1=17,947 -> S2=26,129 -> S3=33,054` spanning 3 WHT-KV4 pages + 64-part Global decode merge + 1,500-tok SWA-wrapping `<think>` + 0-tok client abort + stripped-thinking rewind) — **0/128 ID mismatches, `max|dlogit| = 0.000e0`** across all 3 steps and `+1` >33K decode.
-- `--fast --needle-64k`: **3/3 exact verbatim needle recall** at 10% / 50% / 90% depth inside **65,589 tokens**, **`46.2 tok/s`** at 40K and **`47.3 tok/s`** at 64K with **`host_kv_pages = 0`** (zero PCIe spill!).
-- `tools/chat_roundtrip.py`: passes forced, same-turn thinking+tool, multi-turn tool-result, AND live **14K–16K-token 4-turn streaming agent loop** with `--fast` ON (`0 -> 14,575 -> 14,690 -> 15,863` cached snapshot hits, crisp `L17-Coda` completions: 52 tok -> 1,153 tok `index.html` -> 33 tok -> 133 tok summary).
+**Verification status (Intel Arc B580, `Ora-2.6bpw.zeink`, ReleaseFast, default Exact + FP8 KV8 + FP32 routing glue):**
+- `zig build test`: **6/6 steps passed** (all Xe2 XMX INT8/DP4A/SWA kernel parity tests, `reasoning_effort` forwarding tests, sampling/penalty sanitization tests, adaptive DFlash 2 budget tests, and PNG QA tests).
+- `zeink check all`:
+  - `spec`: **32/32 exact token matches**, `M=1 vs M=12` **`max|dlogit| = 0.000e0`** (1536/1536 shortlist exactness), 74.3% DFlash 2 accept, tree rollback **`0.000e0`**.
+  - `prefix`: 3-step multi-page (`S1=17,947 -> S2=26,129 -> S3=33,054` spanning 5 FP8-KV8 pages + 64-part Global decode merge + 1,500-tok SWA-wrapping `<think>` + 0-tok client abort + stripped-thinking rewind + Turn-4 post-decode delta) — **0/128 ID mismatches, `max|dlogit| = 0.000e0`** across every step.
+  - `needle`: **3/3 exact verbatim needle recall** at 10% / 50% / 90% depth inside **65,589 tokens** (`40K` prefill `531.5 tok/s` with `host_kv_pages = 0`, `64K` prefill `458.1 tok/s`).
+- `zeink check fidelity`:
+  - **2(b) Inter-pass routing glue (`M=114` multi-pass reasoning prompt)**: FP16 XMX glue drifted by `max|dlogit| = 9.144e-1` (`7/128` shortlist drops) relative to exact FP32 glue; keeping `ctrl_down / ctrl_apply / wsink / wk_dyn / wv_dyn` in exact FP32 eliminates that drift with zero decode overhead.
+  - **2(c) Phase 3 XMX INT8 DPAS vs FP32-activation reference (`32` generated tokens)**: **32/32 teacher-forced top-1 matches** and **32/32 exact free-running token matches** (`avg_mean|dlogit| = 0.264`).
+- `zeink check vision`: lossless BF16 `mmproj-Inkling-2-Mini-BF16.gguf` (422 tensors: 140 BF16 + 282 F32) encodes 800×600 -> 300 tokens in **438.4 ms** (`non_finite=0`, `ONCE=12/12`) and accurately names all four colored corner shapes.
+- `tools/chat_template_parity.py`: **1,269/1,269 bytes** exact parity, **34/34** `<|...|>` tags single control IDs `>= 200000`.
 
 ### Official `llama.cpp` (`b12855`) Chat Template & Inkling PEG Streaming Parser
 
@@ -107,25 +115,22 @@ Four checks pin the behavior:
 
 ### CLI
 
-| Flag | Purpose |
+| Command / Flag | Purpose |
 |---|---|
-| `--model <path>` | Load a GGUF or packed .zeink model |
-| `--draft <path>` / `--no-draft` | Select or disable the DFlash 2 drafter |
-| `--mmproj <path>` | Select the vision projector |
-| `--pack <input.gguf> <output.zeink>` | Write a packed model |
-| `--host <addr>`, `--port <n>`, `--context <n>` | Configure the HTTP listener and context limit |
-| `--dump-requests <dir>` | Dump raw incoming `/v1/chat/completions` & `/v1/prefill` JSON bodies to `<dir>/req_NNNN_*.json` |
-| `--fast` / `--slow` (`--exact`) | Flagship preset (DEFAULT ON for `serve`: WS3P + L17-Coda 5.0 + WHT-KV4 Sparse) vs exact 3-pass top-8 dense baseline |
-| `--think-compress <f>` | Override thinking-only L17-Coda steering scale (`0.0` = off, default `5.0` under `--fast`) |
-| `--loopcd` | Opt in to LoopCD contrastive rescoring (default OFF) |
-| `--needle-64k` | Run 40K/64K decode benchmark + 65,536-token 3-needle verbatim recall check (10%/50%/90%) |
-| `--spec-check 32 --slow` | Check batch logits (`0.000e0`), greedy speculative output, and tree rollback |
-| `--prefix-check --slow` | Verify 3-page (`17.9K -> 33K`) SWA-wrapping + 64-part decode + abort bit-exactness (`0.000e0`) |
-| `--render-chat <request.json>` | Print the exact GGUF chat-template render (no GPU) |
-| `--tokenize-chat <request.json>` | Print the template + generation prompt and its token IDs (no GPU) |
-| `--profile --depth 2048` | Measure synchronized M=1 and M=8 verify buckets |
-| `--bench-decode --depth 2048 --temperature 0.7 --bench-samples 6` | Run the chat and SVG decode benchmark |
-| `--bench-prefill --depth 4096` | Measure 4K prefill throughput |
+| `zeink [serve]` | Start OpenAI-compatible HTTP server (default: Exact Top-8 + FP8 KV8 + FP32 glue) |
+| `zeink run -p "<prompt>"` | One-shot CLI generation (`--max-tokens`, `--temperature`) |
+| `zeink pack <in.gguf> [out.zeink]` | Pack GGUF into 64B-aligned `.zeink` |
+| `zeink check [all\|spec\|prefix\|needle\|fidelity\|vision]` | Run GPU qualification / fidelity / BF16 vision suites |
+| `zeink bench [--depth N] [--decode]` | Measure verify latency buckets or decode tok/s |
+| `--model <path>` | Load a `.zeink` or `.gguf` model (auto: `Ora-2.6bpw` -> `IQ2_S`) |
+| `--draft <path\|none>` | Select or disable the DFlash 2 drafter |
+| `--mmproj <path\|none>` | Select or disable the vision projector (auto: `BF16` -> `F16` -> `Q8_0`) |
+| `--host <addr>`, `--port <n>`, `--ctx <n>` | Configure HTTP listener and context limit (default `190000`) |
+| `--kv8` / `--kv4` | Lossless-indentation FP8 Global KV (default) vs compact WHT-KV4 (2x GDDR6 depth) |
+| `--turbo` / `--exact` | Opt-in speed preset (`WS3P + L17-Coda 5.0 + WHT-KV4 + Sparse Top-128`) vs exact default |
+| `--think-scale <f>` | Override thinking-only L17-Coda steering scale (`0.0` default; `5.0` under `--turbo`) |
+| `--debug` / `--trace` | Verbose request, sampling/effort, prefix-cache, tool, and step diagnostics |
+| `--render-chat` / `--tokenize-chat <req.json>` | Print exact GGUF Jinja render or token IDs (no GPU) |
 
 Run `zig build install test -Doptimize=ReleaseFast` for the full suite. Tests that need GGUF fixtures skip when those files are missing. Xe2 kernel tests need a Level Zero device.
 
@@ -170,9 +175,9 @@ zeink запускает Inkling-2-Mini на Intel Arc B580 12 ГБ через Z
 Portions of the long-context KV compression, sparse retrieval, stage-differential routing, and thinking-only effort-circuit steering are ported from [Eriskii/erisinky](https://github.com/Eriskii/erisinky) (Copyright (C) 2026 Eris, GPL-3.0-or-later), including `assets/think_effort_l17.f32` and the `WHT-KV4`, `WHT-2bit-sketch` + page centroids, `WS3P`, and `L17-Coda` algorithms. See [LICENSE-ggml](LICENSE-ggml) for the GGML-derived quantization tables and [stb_image.h](src/third_party/stb_image.h) for the vendored image decoder's license. Model downloads carry their own terms.
 
 
-## Flagship `--fast` Preset (`WHT-KV4` + `WHT-2bit-sketch` + `WS3P` + `L17-Coda`) & Strict 4-Slot Snapshots
+## Opt-in `--turbo` Preset (`WHT-KV4` + `WHT-2bit-sketch` + `WS3P` + `L17-Coda`) & Strict 6-Slot Snapshots
 
-`--fast` is ON by default for `serve` and `Start-Zeink.ps1`; pass `--slow` / `--exact` (or `-Slow` / `-Exact`) for the unmodified exact 3-pass top-8 dense baseline. Native agent sampling defaults are `temperature = 1.0, top_p = 0.95, top_k = 64` when omitted by clients, and `LoopCD` is OFF by default (`--loopcd` opt-in).
+100% Exact Intelligence (`top-8` routing on all 48 visits, `think_scale = 0.0`, dense FP8 `--kv8` Global KV, exact FP32 inter-pass loop routing glue) is **ON by default** for `zeink serve`, `zeink run`, and `Start-Zeink.ps1`. Pass `--turbo` (or `-Mode Turbo`) to opt into the speed preset below. Native agent sampling defaults are `temperature = 1.0, top_p = 0.95, top_k = 64` when omitted by clients, and `LoopCD` is OFF by default.
 
 ### 1. DC-Centered `WHT-KV4` + `WHT-2bit-sketch` + Background Centroids (`--sparse-kv`, default ON under `--fast`)
 All 8 Global KV layers store orthogonal Rademacher + Walsh-Hadamard rotated, DC-centered 4-bit KV (`1,056 B/tok`, 16-byte aligned -> `15,887` tokens per 16 MiB Elastic page, doubling GDDR6 capacity to ~64K–79K tokens with zero PCIe spill!). Per-head key DC means (`16 KiB`) are calibrated once at `pos0 = 0` over the first 256 tokens with exact attention-sink adjustment (`eff_sink = sink - dot(q, mu)`). Compact `KvPageWht2` summaries (`416 B/head/page`: 8 sub-block WHT-2bit Lloyd-Max sketches + WHT-4bit K/V centroids) score far pages in WHT space, selecting pinned early anchors + Top-128 far pages (`8,192` sharp far tokens) + `1,024` local window tokens + background centroids for unselected far pages in 32-way split-K decode.

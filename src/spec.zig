@@ -10,19 +10,20 @@ pub const SpecEngine = struct {
     engine: *eng.Engine,
     io: std.Io,
 
-    plain_ms: f64 = 42,
+    plain_ms: f64 = 24,
     block_timing: DraftTiming = .{},
     tree_timing: DraftTiming = .{},
 
     draft_depth: ?usize = null,
     draft_tree: bool = false,
-    /// Optional Medusa/EAGLE-style typical-threshold acceptance (disabled by default;
-    /// lossless Leviathan rejection sampling is always the default).
-    relaxed_spec: bool = false,
-    gate_epsilon: f32 = 0.075,
-    gate_delta: f32 = 0.09,
-    gate_gamma: f32 = 0.18,
-    dflash_proposal: DflashProposal = .full,
+    /// Adaptive DFlash 2 verify budget (EMA tracker selecting verify width M in {4, 6, 8}
+    /// per stream: trims rejected tail tokens during high-entropy <think> while snapping
+    /// immediately back to full M=8 during structured code generation).
+    adaptive_verify: bool = true,
+    ema_accepted: f32 = 4.5,
+    ema_steps: u32 = 0,
+    last_full_accept: bool = false,
+    verify_width_counts: [eng.MAX_DECODE_M + 1]u64 = @splat(0),
     dflash_calls: u64 = 0,
     dflash_verify_rows: [8]u64 = @splat(0),
     dflash_ns: i96 = 0,
@@ -31,8 +32,6 @@ pub const SpecEngine = struct {
     tree_verify_calls: u64 = 0,
     total_drafted: u64 = 0,
     total_accepted: u64 = 0,
-
-    pub const DflashProposal = enum { full, point_mass, truncated };
 
     const DraftTree = struct {
         tokens: [8]i32,
@@ -69,9 +68,13 @@ pub const SpecEngine = struct {
     }
 
     pub fn resetStats(self: *SpecEngine) void {
-        self.plain_ms = 42;
+        self.plain_ms = 24;
         self.block_timing = .{};
         self.tree_timing = .{};
+        self.ema_accepted = 4.5;
+        self.ema_steps = 0;
+        self.last_full_accept = false;
+        self.verify_width_counts = @splat(0);
         self.dflash_calls = 0;
         self.dflash_verify_rows = @splat(0);
         self.dflash_ns = 0;
@@ -80,6 +83,32 @@ pub const SpecEngine = struct {
         self.tree_verify_calls = 0;
         self.total_drafted = 0;
         self.total_accepted = 0;
+    }
+
+    /// Select the per-step DFlash 2 draft chain length k_max (verify width M = 1 + k_max):
+    ///   - M = 8 (k_max = 7) when optimistic, full-accept burst, or EMA accepted >= 3.5 (code/JSON)
+    ///   - M = 6 (k_max = 5) when 1.8 <= EMA accepted < 3.5 (medium-entropy prose)
+    ///   - M = 4 (k_max = 3) when EMA accepted < 1.8 (high-entropy <think> planning)
+    pub fn selectDraftChainLimit(self: *const SpecEngine) usize {
+        if (self.draft_depth) |d| return d;
+        if (!self.adaptive_verify) return mdl.DFLASH_BLOCK - 1;
+        if (self.ema_steps < 2 or self.last_full_accept or self.ema_accepted >= 3.5) return 7; // M=8
+        if (self.ema_accepted >= 1.8) return 5; // M=6
+        return 3; // M=4
+    }
+
+    pub fn observeAcceptance(self: *SpecEngine, k_got: usize, accepted: usize) void {
+        const full = accepted == k_got and k_got > 0;
+        self.last_full_accept = full;
+        const alpha: f32 = if (self.ema_steps == 0) 0.5 else 0.25;
+        self.ema_accepted = (1.0 - alpha) * self.ema_accepted + alpha * @as(f32, @floatFromInt(accepted));
+        // Snap immediately back up to M=8 on a full-block accept (e.g. <think> -> code transition).
+        if (full and k_got < mdl.DFLASH_BLOCK - 1) {
+            self.ema_accepted = @max(self.ema_accepted, 4.0);
+        }
+        self.ema_steps +|= 1;
+        const m = 1 + k_got;
+        if (m < self.verify_width_counts.len) self.verify_width_counts[m] += 1;
     }
 
     fn selectorRow(book: []const u8, token: i32, out: *[mdl.DFLASH_RANK]f32, t: gguf.GgmlType, row_bytes: usize) void {
@@ -115,20 +144,14 @@ pub const SpecEngine = struct {
         return top;
     }
 
-    fn dflashRow(self: *const SpecEngine, predecessor: i32, row: usize, temp: f32) eng.Top128Result {
-        var top = dflashProposal(
+    fn dflashRow(self: *const SpecEngine, predecessor: i32, row: usize) eng.Top128Result {
+        return dflashProposal(
             &self.model.dflash.?,
             predecessor,
             self.engine.h_mlp_in[row * mdl.DFLASH_RANK ..][0..mdl.DFLASH_RANK],
             self.engine.h_top_idx[row * 128 ..][0..mdl.DFLASH_TOPK],
             self.engine.h_top_val[row * 128 ..][0..mdl.DFLASH_TOPK],
         );
-        switch (self.dflash_proposal) {
-            .full => {},
-            .point_mass => return pointMass(top.idx[0]),
-            .truncated => truncateProposal(&top, temp),
-        }
-        return top;
     }
 
     fn makeTree(self: *const SpecEngine, anchor: i32, root: eng.Top128Result, temp: f32, rng: *std.Random.DefaultPrng) DraftTree {
@@ -159,7 +182,7 @@ pub const SpecEngine = struct {
                 const top = tree.proposals[parent].idx;
                 tree.tokens[row] = if (tree.tokens[primary] != top[0]) top[0] else top[1];
             } else {
-                const proposal = self.dflashRow(tree.tokens[parent], depth - 1, temp);
+                const proposal = self.dflashRow(tree.tokens[parent], depth - 1);
                 tree.proposals[parent] = proposal;
                 tree.primary[parent] = @intCast(row);
                 tree.tokens[row] = sampleWithProb(&proposal, temp, 1, 0, rng).tok;
@@ -179,7 +202,7 @@ pub const SpecEngine = struct {
         var confidence: f32 = 1;
         var count: usize = 0;
         for (draft, q_slots, 0..) |*token, *proposal, j| {
-            proposal.* = self.dflashRow(predecessor, j, temp);
+            proposal.* = self.dflashRow(predecessor, j);
             if (j == 0) if (tree) |dest| {
                 var probs: [128]f32 = undefined;
                 _ = top128Distribution(proposal, temp, 1, 0, &probs);
@@ -188,13 +211,12 @@ pub const SpecEngine = struct {
                     return 0;
                 }
             };
-            const sampled = sampleWithProb(proposal, if (self.dflash_proposal == .point_mass) 0 else temp, 1, 0, rng);
+            const sampled = sampleWithProb(proposal, temp, 1, 0, rng);
             token.* = sampled.tok;
             predecessor = token.*;
             confidence *= sampled.p;
             count = j + 1;
-            const stop_conf: f32 = if (self.relaxed_spec and temp > 1e-4) 0.02 else 0.22;
-            if (gate_verify and count % 2 == 1 and confidence < stop_conf) break;
+            if (gate_verify and count % 2 == 1 and confidence < 0.22) break;
         }
         return count;
     }
@@ -202,11 +224,8 @@ pub const SpecEngine = struct {
     pub fn checkDflashBlock(self: *SpecEngine, anchor: i32, pos: usize) !void {
         const engine = self.engine;
         const saved = engine.torque_enabled;
-        const saved_q = self.dflash_proposal;
-        self.dflash_proposal = .full;
         defer {
             engine.torque_enabled = saved;
-            self.dflash_proposal = saved_q;
             self.resetStats();
         }
         var eager: [mdl.DFLASH_BLOCK - 1]eng.Top128Result = undefined;
@@ -338,24 +357,6 @@ pub const SpecEngine = struct {
         return ratio >= 1.0 or rng.random().float(f32) < ratio;
     }
 
-    /// Typical / posterior-threshold gate. On deterministic syntax (low H,
-    /// p_max ~ 1) the relative floor demands p >= ~0.18, so code/SVG stay
-    /// syntax-safe. On prose (H ~ 2.2) the entropy-scaled floor drops to ~0.01
-    /// and several fluent synonyms in the target shortlist pass every slot.
-    const TypicalGate = struct { floor: f32, rel_floor: f32 };
-    fn typicalGate(self: *const SpecEngine, probs: *const [128]f32, cut: usize) TypicalGate {
-        var h: f32 = 0.0;
-        for (0..cut) |i| {
-            const p = probs[i];
-            if (p > 0.0) h -= p * @log(p);
-        }
-        const floor = @min(self.gate_epsilon, self.gate_delta * @exp(-h));
-        return .{ .floor = floor, .rel_floor = self.gate_gamma * probs[0] };
-    }
-    fn acceptTypical(p_d: f32, gate: TypicalGate) bool {
-        return p_d >= gate.floor and p_d >= gate.rel_floor;
-    }
-
     /// Sample a token from GPU Top-128 candidates (exact greedy when temp <= 0, temperature + top_k + top_p otherwise).
     pub fn sampleTop128(top: *const eng.Top128Result, temp: f32, top_p: f32, top_k: u32, rng: *std.Random.DefaultPrng) i32 {
         return SpecEngine.sampleWithProb(top, temp, top_p, top_k, rng).tok;
@@ -422,19 +423,10 @@ pub const SpecEngine = struct {
                         break;
                     }
                 }
-                const relaxed = self.relaxed_spec and temp > 1e-4;
-                const gate: TypicalGate = if (relaxed) self.typicalGate(&p_probs, p_cut) else .{ .floor = 0.0, .rel_floor = 0.0 };
-                if (if (relaxed)
-                    SpecEngine.acceptTypical(p_d, gate)
-                else
-                    SpecEngine.acceptDraft(p_d, q_d, rng))
-                {
+                if (SpecEngine.acceptDraft(p_d, q_d, rng)) {
                     break :sample draft;
                 }
-                break :sample if (relaxed)
-                    sampleTop128(p, temp, top_p, top_k, rng)
-                else
-                    sampleTop128Residual(p, proposal, temp, top_p, top_k, rng);
+                break :sample sampleTop128Residual(p, proposal, temp, top_p, top_k, rng);
             } else sampleTop128(p, temp, top_p, top_k, rng);
             out[count] = token;
             if (std.mem.indexOfScalar(i32, constraints.boundaries, token) != null) break;
@@ -475,7 +467,7 @@ pub const SpecEngine = struct {
     ) !usize {
         const auto = self.draft_depth == null;
         const started = std.Io.Clock.awake.now(self.io);
-        const max_chain = @min(self.draft_depth orelse (mdl.DFLASH_BLOCK - 1), limit -| 1);
+        const max_chain = @min(self.selectDraftChainLimit(), limit -| 1);
         var timing: ?*DraftTiming = null;
         var draft: [eng.MAX_DECODE_M - 1]i32 = undefined;
         var q_slots: [eng.MAX_DECODE_M - 1]eng.Top128Result = undefined;
@@ -485,7 +477,7 @@ pub const SpecEngine = struct {
             timing = &self.block_timing;
             const block_chain = if (auto and max_chain % 2 == 0) max_chain - 1 else max_chain;
             var tree: ?DraftTree = null;
-            const branch = self.draft_tree and self.dflash_proposal != .point_mass and auto and block_chain == 7 and temp > 1e-4 and self.tree_timing.tryDraft();
+            const branch = self.draft_tree and auto and block_chain == 7 and temp > 1e-4 and self.tree_timing.tryDraft();
             k_got = try self.draftDflash(last_tok, cur_pos, draft[0..block_chain], q_slots[0..block_chain], temp, rng, auto, if (branch) &tree else null);
             if (tree) |*proposals| {
                 const count = try self.verifyTree(proposals, cur_pos, opts, temp, top_p, top_k, rng, constraints, out_tokens);
@@ -513,6 +505,7 @@ pub const SpecEngine = struct {
             try self.engine.forward(&tids, &pss, fopts, &top);
             constraints.filter(&top[0]);
             out_tokens[0] = sampleTop128(&top[0], temp, top_p, top_k, rng);
+            self.verify_width_counts[1] += 1;
             if (auto) {
                 const elapsed = started.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds;
                 self.plain_ms += 0.25 * (@as(f64, @floatFromInt(elapsed)) / 1e6 - self.plain_ms);
@@ -559,9 +552,7 @@ pub const SpecEngine = struct {
                     break;
                 }
             }
-            const relaxed = self.relaxed_spec and temp > 1e-4;
-            const gate: TypicalGate = if (relaxed) self.typicalGate(&probs, cut) else .{ .floor = 0.0, .rel_floor = 0.0 };
-            if (if (relaxed) SpecEngine.acceptTypical(p_d, gate) else SpecEngine.acceptDraft(p_d, q_d, rng)) {
+            if (SpecEngine.acceptDraft(p_d, q_d, rng)) {
                 out_tokens[accepted] = d;
                 if (std.mem.indexOfScalar(i32, constraints.boundaries, d) != null) {
                     accepted += 1;
@@ -569,10 +560,7 @@ pub const SpecEngine = struct {
                     break;
                 }
             } else {
-                bonus_tok = if (relaxed)
-                    sampleTop128(&tops[accepted], temp, top_p, top_k, rng)
-                else
-                    SpecEngine.sampleTop128Residual(&tops[accepted], q_top, temp, top_p, top_k, rng);
+                bonus_tok = SpecEngine.sampleTop128Residual(&tops[accepted], q_top, temp, top_p, top_k, rng);
                 break;
             }
         }
@@ -589,6 +577,7 @@ pub const SpecEngine = struct {
         }
         if (!accepted_boundary) out_tokens[accepted] = bonus_tok;
 
+        self.observeAcceptance(k_got, accepted);
         if (auto) {
             if (timing) |stats| {
                 const elapsed = started.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds;
@@ -745,4 +734,30 @@ test "DFlash 2 selector scores the conditional codebooks before applying softcap
     try std.testing.expectEqual(@as(i32, 0), no_correction.idx[0]);
     try std.testing.expectEqual(@as(i32, 3), corrected.idx[0]);
     try std.testing.expectApproxEqAbs(mdl.SOFTCAP * std.math.tanh(@as(f32, 38) / mdl.SOFTCAP), corrected.val[0], 1e-6);
+}
+
+test "adaptive DFlash 2 verify budget trims low-accept streams and snaps back up on full accept" {
+    var se: SpecEngine = .{
+        .model = undefined,
+        .engine = undefined,
+        .io = undefined,
+    };
+    // Starts optimistic at M=8 (k_max=7).
+    try std.testing.expectEqual(@as(usize, 7), se.selectDraftChainLimit());
+    // Low-acceptance thinking steps drop budget M=8 -> M=6 -> M=4.
+    se.observeAcceptance(7, 1);
+    se.observeAcceptance(7, 1);
+    try std.testing.expectEqual(@as(usize, 5), se.selectDraftChainLimit());
+    se.observeAcceptance(5, 1);
+    se.observeAcceptance(5, 1);
+    se.observeAcceptance(5, 1);
+    try std.testing.expectEqual(@as(usize, 3), se.selectDraftChainLimit());
+    // A single full-block accept immediately snaps back to M=8 (k_max=7).
+    se.observeAcceptance(3, 3);
+    try std.testing.expectEqual(@as(usize, 7), se.selectDraftChainLimit());
+    // Disabling adaptive_verify pins full M=8 regardless of EMA.
+    se.adaptive_verify = false;
+    se.ema_accepted = 0.5;
+    se.last_full_accept = false;
+    try std.testing.expectEqual(@as(usize, 7), se.selectDraftChainLimit());
 }

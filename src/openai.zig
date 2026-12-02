@@ -10,6 +10,8 @@ pub const ChatOptions = struct {
     temperature: f32 = 1.0,
     top_p: f32 = 0.95,
     top_k: u32 = 64,
+    presence_penalty: f32 = 0.0,
+    frequency_penalty: f32 = 0.0,
     stream: bool = false,
     include_usage: bool = false,
     parallel_tools: bool = true,
@@ -73,8 +75,10 @@ pub const ChatOptions = struct {
             if (v != .null and (v != .integer or v.integer != 1)) return error.UnsupportedChoiceCount;
         }
         if (try boolean(obj.get("logprobs"), false)) return error.UnsupportedLogprobs;
-        if (try number(obj.get("presence_penalty"), 0, -2, 2) != 0 or
-            try number(obj.get("frequency_penalty"), 0, -2, 2) != 0) return error.UnsupportedPenalty;
+        // Validate client penalties when supplied, but ignore them during sampling
+        // so default OpenAI client penalties never corrupt code/JSON syntax.
+        options.presence_penalty = try number(obj.get("presence_penalty"), 0, -2, 2);
+        options.frequency_penalty = try number(obj.get("frequency_penalty"), 0, -2, 2);
         if (obj.get("tool_choice")) |v| switch (v) {
             .null => {},
             .string => |s| {
@@ -244,4 +248,20 @@ test "stop strings are withheld until a split match is resolved" {
     const mismatch = scanStops("abc</step>", 7, stops);
     try std.testing.expectEqual(@as(usize, 10), mismatch.end);
     try std.testing.expect(!mismatch.stopped);
+}
+
+test "ChatOptions preserves native sampling defaults and accepts sanitized penalties" {
+    const alloc = std.testing.allocator;
+    const raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"frequency_penalty":0.3,"presence_penalty":0.2}
+    ;
+    var parsed = try std.json.parseFromSlice(Value, alloc, raw, .{});
+    defer parsed.deinit();
+    var stops: [4][]const u8 = undefined;
+    const opts = try ChatOptions.parse(parsed.value, &stops);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), opts.temperature, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.95), opts.top_p, 1e-6);
+    try std.testing.expectEqual(@as(u32, 64), opts.top_k);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), opts.frequency_penalty, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), opts.presence_penalty, 1e-6);
 }

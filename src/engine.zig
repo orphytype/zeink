@@ -13,9 +13,13 @@ const decode_attention_parts: u32 = 64; // 64 splits keep all 20 Xe-cores fed at
 const decode_partials_bytes = MAX_DECODE_M * mdl.NH * decode_attention_parts * (mdl.HD + 2) * @sizeOf(f32);
 const SWA_SLOTS: usize = mdl.SWA_WIN + MAX_DECODE_M; // INK_SWA_SLOTS in kernels_light.cl
 pub const SWA_KV_TOK_BYTES: usize = 2176; // SWA 1024-tok FP8 ring (8 K * 136B + 8 V * 136B)
-pub const KV_TOK_BYTES: usize = 1056; // Global WHT-KV4 (8 K * 64B + 8 V * 64B + 16B K scales + 16B V scales, 16B aligned!)
-pub const KV_TOKENS_PER_PAGE: usize = mp.ELASTIC_PAGE_BYTES / KV_TOK_BYTES; // 15,887 tokens / 16 MiB Elastic page!
-pub const MAX_KV_PAGES_PER_LAYER: usize = 64; // up to 1,016,768 tokens (>1M!)
+pub const KV_TOK_BYTES_FP8: usize = 2176; // Global FP8 (--kv8): 8 K * 136B + 8 V * 136B (near-FP16 exact indentation!)
+pub const KV_TOK_BYTES_WHT4: usize = 1056; // Global WHT-KV4 (--kv4): 8 K * 64B + 8 V * 64B + 16B K scales + 16B V scales
+pub const KV_TOKENS_PER_PAGE_FP8: usize = mp.ELASTIC_PAGE_BYTES / KV_TOK_BYTES_FP8; // 7,710 tokens / 16 MiB page
+pub const KV_TOKENS_PER_PAGE_WHT4: usize = mp.ELASTIC_PAGE_BYTES / KV_TOK_BYTES_WHT4; // 15,887 tokens / 16 MiB page
+pub const KV_TOK_BYTES: usize = KV_TOK_BYTES_FP8; // default Global KV byte stride (--kv8)
+pub const KV_TOKENS_PER_PAGE: usize = KV_TOKENS_PER_PAGE_FP8; // default Global KV tokens / 16 MiB page
+pub const MAX_KV_PAGES_PER_LAYER: usize = 64; // 493,440 tok (FP8) / 1,016,768 tok (WHT-KV4)
 pub const WHT_PAGE_TOKS: usize = 64;
 pub const WHT_MAX_PAGES: usize = 3125; // 200K sparse summary capacity
 pub const WHT_MASK_WORDS: usize = 100;
@@ -78,7 +82,8 @@ pub const Top128Result = struct {
     finite: u8 = 1,
 };
 
-pub const RoutingMode = enum { exact, turbo, turbo_max };
+pub const RoutingMode = enum { exact, turbo };
+pub const KvMode = enum(u8) { fp8 = 0, wht4 = 1 };
 
 /// A contiguous run of image embedding rows starting at absolute token position
 /// `pos`. `embeds` holds `n_tokens * mdl.H` f32 values.
@@ -217,13 +222,21 @@ pub const Engine = struct {
     think_text_id: i32 = 0,
     think_tool_json_id: i32 = 0,
     think_tool_text_id: i32 = 0,
-    kv_bounds: [*]u8 = undefined,
+    kv_bounds: ?[*]u8 = null,
     kv_bounds_verified_blk: [mdl.GLOBAL_KV_LAYERS]usize = @splat(0),
-    b_page_scores: [*]u8 = undefined,
-    b_selected_blocks: [*]u8 = undefined,
-    b_ret_mask: [*]u8 = undefined,
-    /// Sparse WHT-2bit-sketch + background centroid Global attention (kv_len>10240).
+    b_page_scores: ?[*]u8 = null,
+    b_selected_blocks: ?[*]u8 = null,
+    b_ret_mask: ?[*]u8 = null,
+    /// Global KV precision mode: `.fp8` (--kv8 default, 7,710 tok/page, lossless indentation)
+    /// or `.wht4` (--kv4 / --turbo, 15,887 tok/page, 2x GDDR6 capacity + sparse retrieval).
+    kv_mode: KvMode = .fp8,
+    /// Sparse WHT-2bit-sketch + background centroid Global attention (kv_mode == .wht4, kv_len > 9216).
     sparse_kv: bool = false,
+    /// Keep inter-pass loop routing glue (ctrl_down, ctrl_apply, wsink, wk_dyn, wv_dyn) in exact FP32
+    /// during prefill so end-of-Pass-0/1 activation spikes are never clipped by FP16 XMX casting.
+    fp32_routing_glue: bool = true,
+    /// Diagnostic-only: run exact FP32-activation reference for q8p/q8_0/q6_k/iq3_xxs (Phase 3 audit).
+    audit_f32act_dense: bool = false,
     k_attn_merge: ze.ZeKernelHandle = undefined,
     k_attn_merge_wht: ze.ZeKernelHandle = undefined,
     decode_partials: [*]u8 = undefined,
@@ -246,8 +259,10 @@ pub const Engine = struct {
     k_rms_quant: ze.ZeKernelHandle = undefined,
     k_lin_f32: ze.ZeKernelHandle = undefined,
     k_lin_bf16: ze.ZeKernelHandle = undefined,
+    k_lin_f16: ze.ZeKernelHandle = undefined,
     k_lin_f32_sn: ze.ZeKernelHandle = undefined,
     k_lin_bf16_sn: ze.ZeKernelHandle = undefined,
+    k_ref_f32act: ze.ZeKernelHandle = undefined,
     k_lin_q4k_m1: ze.ZeKernelHandle = undefined,
     k_lin_q5k_m1: ze.ZeKernelHandle = undefined,
     k_lin_q5k_head: ze.ZeKernelHandle = undefined,
@@ -485,9 +500,6 @@ pub const Engine = struct {
     max_dn_eb: usize = 0,
     prefill_arena_run: ?mdl.Model.ContigElasticRun = null,
     prefill_kv_capacity: usize = 0,
-    // Fixed for the lifetime of the engine so every active visit has a
-    // complete KV history, including when a cached prefix is reused.
-    fast_loop: bool = false,
     prefill_arena_m: usize = 0,
     prestaged_cold_ip: ?usize = null,
     prestage_list: ?ze.ZeCommandListHandle = null,
@@ -681,8 +693,9 @@ pub const Engine = struct {
             self.k_attn_gqa_sparse,    self.k_quest_select,      self.k_kv_bounds_update,  self.k_steer_l17,         self.k_attn_merge,
             self.k_attn_merge_wht,     self.k_router,            self.k_moe_red,           self.k_moe_scat,          self.k_softcap,
             self.k_topk128,            self.k_loopcd,            self.k_loopcd_snap,       self.k_f32_f16,           self.k_unpack_kv,
-            self.k_quant,              self.k_rms_quant,         self.k_lin_f32,           self.k_lin_bf16,          self.k_lin_f32_sn,
-            self.k_lin_bf16_sn,        self.k_lin_q4k_m1,        self.k_lin_q5k_m1,        self.k_lin_q5k_head,      self.k_lin_q5k_head_m4,
+            self.k_quant,              self.k_rms_quant,         self.k_lin_f32,           self.k_lin_bf16,          self.k_lin_f16,
+            self.k_lin_f32_sn,         self.k_lin_bf16_sn,       self.k_ref_f32act,        self.k_lin_q4k_m1,        self.k_lin_q5k_m1,
+            self.k_lin_q5k_head,       self.k_lin_q5k_head_m4,
             self.k_lin_q6k_m1,         self.k_lin_q8_0_m1,       self.k_lin_q8_0_m8,       self.k_lin_iq4xs_m1,      self.k_deq_f16,
             self.k_lin_qk_m2,          self.k_lin_qk_m4,         self.k_lin_qk_m8,         self.k_lin_qk_m12,        self.k_lin_dp4a,
             self.k_unemb128,           self.k_unemb128_iq4xs,    self.k_lin_iq4xs_head,    self.k_lin_iq4xs_head_m4, self.k_lin_iq4xs_head_m12,
@@ -783,8 +796,10 @@ pub const Engine = struct {
         self.k_rms_quant = try self.driver.createKernel(md, "rms_quant_q8_32_sg16");
         self.k_lin_f32 = try self.driver.createKernel(md, "linear_f32_sg16");
         self.k_lin_bf16 = try self.driver.createKernel(md, "linear_bf16_sg16");
+        self.k_lin_f16 = try self.driver.createKernel(md, "linear_f16_sg16");
         self.k_lin_f32_sn = try self.driver.createKernel(md, "linear_f32_smalln_sg16");
         self.k_lin_bf16_sn = try self.driver.createKernel(md, "linear_bf16_smalln_sg16");
+        self.k_ref_f32act = try self.driver.createKernel(md, "ref_f32act_dense_sg16");
         self.k_lin_q4k_m1 = try self.driver.createKernel(md, "linear_q4k_m1_sg16");
         self.k_lin_q5k_m1 = try self.driver.createKernel(md, "linear_q5k_m1_sg16");
         self.k_lin_q5k_head = try self.driver.createKernel(md, "linear_q5k_head_m1_sg16");
@@ -944,10 +959,8 @@ pub const Engine = struct {
         const l17_bytes = @embedFile("think_effort_l17");
         comptime std.debug.assert(l17_bytes.len == mdl.H * 4);
         try self.driver.copySync(self.d_think_steer_l17, l17_bytes.ptr, l17_bytes.len);
-        self.kv_bounds = try self.allocDev(mdl.GLOBAL_KV_LAYERS * WHT_MAX_PAGES * mdl.NKV * WHT_PAGE_SUM_BYTES);
-        self.b_page_scores = try self.allocDev(mdl.NKV * WHT_MAX_PAGES * 4);
-        self.b_selected_blocks = try self.allocDev(mdl.NKV * 128 * 4);
-        self.b_ret_mask = try self.allocDev(mdl.NKV * WHT_MASK_WORDS * 4);
+        // WHT-2bit-sketch summary buffers (~81.3 MiB) are allocated lazily via
+        // ensureSparseBuffers() ONLY when sparse_kv is enabled (reclaims +5 Elastic pages in default KV8 mode!).
         self.b_wo_raw = try self.allocDev(MD * mdl.H * 4);
         self.b_wo = try self.allocDev(MD * mdl.H * 4);
         self.b_mlp_in = try self.allocDev(MD * mdl.H * 4);
@@ -1489,6 +1502,44 @@ pub const Engine = struct {
     /// Every free Elastic page may hold 8-bit FP8 Global KV while ONCE = 12/12
     /// stays resident. Only a four-page reserve remains for hot experts and
     /// decode staging. This is the window that removes the 30K PCIe cliff.
+    pub fn kvTokBytes(self: *const Engine) usize {
+        return switch (self.kv_mode) {
+            .fp8 => KV_TOK_BYTES_FP8,
+            .wht4 => KV_TOK_BYTES_WHT4,
+        };
+    }
+
+    pub fn kvTokensPerPage(self: *const Engine) usize {
+        return switch (self.kv_mode) {
+            .fp8 => KV_TOKENS_PER_PAGE_FP8,
+            .wht4 => KV_TOKENS_PER_PAGE_WHT4,
+        };
+    }
+
+    pub fn maxContextTokens(self: *const Engine) usize {
+        return self.kvTokensPerPage() * MAX_KV_PAGES_PER_LAYER;
+    }
+
+    pub fn setKvMode(self: *Engine, mode: KvMode) void {
+        self.kv_mode = mode;
+        self.step_state.kv_tokens_per_page = @intCast(self.kvTokensPerPage());
+        if (mode != .wht4) self.sparse_kv = false;
+    }
+
+    pub fn enableSparseKv(self: *Engine) !void {
+        if (self.kv_mode != .wht4) return;
+        try self.ensureSparseBuffers();
+        self.sparse_kv = true;
+    }
+
+    fn ensureSparseBuffers(self: *Engine) !void {
+        if (self.kv_bounds != null) return;
+        self.kv_bounds = try self.allocDev(mdl.GLOBAL_KV_LAYERS * WHT_MAX_PAGES * mdl.NKV * WHT_PAGE_SUM_BYTES);
+        self.b_page_scores = try self.allocDev(mdl.NKV * WHT_MAX_PAGES * 4);
+        self.b_selected_blocks = try self.allocDev(mdl.NKV * 128 * 4);
+        self.b_ret_mask = try self.allocDev(mdl.NKV * WHT_MASK_WORDS * 4);
+    }
+
     fn kvDevicePageLimit(self: *const Engine) usize {
         return self.model.elastic_pages_total -| kv_vram_reserve_pages;
     }
@@ -1507,7 +1558,7 @@ pub const Engine = struct {
             const old = self.pool.pages[elastic_idx].ptr.?;
             const host = try self.pool.allocHostPinned(mp.ELASTIC_PAGE_BYTES, 4096);
             errdefer self.pool.freeHostPinned(host, mp.ELASTIC_PAGE_BYTES);
-            try self.driver.copySync(host, old, KV_TOKENS_PER_PAGE * KV_TOK_BYTES);
+            try self.driver.copySync(host, old, self.kvTokensPerPage() * self.kvTokBytes());
             self.step_state.kv_page_ptrs[g][old_page] = @intFromPtr(host);
             self.kv_page_is_vram[g][old_page] = false;
             self.pool.pages[elastic_idx].tag = tag;
@@ -1520,7 +1571,9 @@ pub const Engine = struct {
     /// Ensure Global FP8 KV page tables cover `max_pos` across all 8 Global layers.
     /// Tier 2 leaves a contiguous region available for prefill and uses pinned host memory for the tail.
     pub fn ensureGlobalKvCapacity(self: *Engine, max_pos: usize) !void {
-        const need_pages = (max_pos / KV_TOKENS_PER_PAGE) + 1;
+        const tpp = self.kvTokensPerPage();
+        self.step_state.kv_tokens_per_page = @intCast(tpp);
+        const need_pages = (max_pos / tpp) + 1;
         if (need_pages > MAX_KV_PAGES_PER_LAYER) return error.ContextLimitExceeded;
         if (self.kv_pages_allocated[7] >= need_pages) return;
         self.clearDecodeElastic();
@@ -1572,7 +1625,7 @@ pub const Engine = struct {
     }
 
     fn prepareDecodeKvStage(self: *Engine, tokens: usize) void {
-        const active_pages = (tokens - 1) / KV_TOKENS_PER_PAGE + 1;
+        const active_pages = (tokens - 1) / self.kvTokensPerPage() + 1;
         if (self.decode_kv_active_pages == active_pages) return;
         self.clearDecodeElastic();
         if (self.kv_tail_pages_used == 0) return;
@@ -1609,7 +1662,7 @@ pub const Engine = struct {
             if (self.kv_page_is_vram[global][page]) continue;
             const dst = run.ptr + staged * mp.ELASTIC_PAGE_BYTES;
             const src: [*]const u8 = @ptrFromInt(table[page]);
-            try self.d2d(cl, dst, src, KV_TOKENS_PER_PAGE * KV_TOK_BYTES);
+            try self.d2d(cl, dst, src, self.kvTokensPerPage() * self.kvTokBytes());
             table[page] = @intFromPtr(dst);
             staged += 1;
         }
@@ -1723,8 +1776,9 @@ pub const Engine = struct {
     }
 
     fn globalKvRow(self: *const Engine, g: usize, pos: usize) [*]u8 {
-        const page: [*]u8 = @ptrFromInt(self.step_state.kv_page_ptrs[g][pos / KV_TOKENS_PER_PAGE]);
-        return page + (pos % KV_TOKENS_PER_PAGE) * KV_TOK_BYTES;
+        const tpp = self.kvTokensPerPage();
+        const page: [*]u8 = @ptrFromInt(self.step_state.kv_page_ptrs[g][pos / tpp]);
+        return page + (pos % tpp) * self.kvTokBytes();
     }
 
     /// A host KV page would otherwise cross PCIe again for every query tile.
@@ -1739,7 +1793,9 @@ pub const Engine = struct {
         const pages = self.step_state.kv_page_ptrs[global];
         const table = &self.prefill_kv_pages[global];
         table.* = pages;
-        const count = (tokens - 1) / KV_TOKENS_PER_PAGE + 1;
+        const tpp = self.kvTokensPerPage();
+        const tok_b = self.kvTokBytes();
+        const count = (tokens - 1) / tpp + 1;
         var host_pages: usize = 0;
         var first_host: usize = count;
         for (0..count) |page| {
@@ -1765,8 +1821,8 @@ pub const Engine = struct {
         var staged_count: usize = 0;
         for (0..count) |page| {
             if (self.kv_page_is_vram[global][page]) continue;
-            const page_tokens = @min(KV_TOKENS_PER_PAGE, tokens - page * KV_TOKENS_PER_PAGE);
-            const bytes = page_tokens * KV_TOK_BYTES;
+            const page_tokens = @min(tpp, tokens - page * tpp);
+            const bytes = page_tokens * tok_b;
             var dst: ?[*]u8 = null;
             // staged_count is the staging SLOT index, not the absolute KV page index.
             // Using `page` here left host pages (page>=4) unstaged -> PCIe stall at 43K.
@@ -1801,7 +1857,7 @@ pub const Engine = struct {
             const src = pos0 + row;
             const dst = pos0 + depth;
             for (0..8) |g| {
-                try self.d2d(cl, self.globalKvRow(g, dst), self.globalKvRow(g, src), KV_TOK_BYTES);
+                try self.d2d(cl, self.globalKvRow(g, dst), self.globalKvRow(g, src), self.kvTokBytes());
             }
             for (self.swa_kv) |maybe_ring| {
                 const ring = maybe_ring orelse continue;
@@ -1863,13 +1919,38 @@ pub const Engine = struct {
         const m_i32: i32 = @intCast(m);
 
         // Xe2 XMX FP16 DPAS fast path (116 TFLOPS) whenever Ephemeral Prefill/Vision Arena is bound (32 <= M <= xmx_max_m)!
-        // Supports ALL N >= 16 and K <= 4608 (covers QKV, Gate, Wo, Wr, Router 128, CtrlDown 64x4608, Sinks, K/V Dyn!)
-        const xmx_ok = (self.xmx_max_m > 0) and (m >= 32) and (m <= self.xmx_max_m) and (n >= 16) and (k % 256 == 0) and (@as(usize, n) * @as(usize, k) <= self.xmx_max_wk) and (k <= 4608) and switch (mat.ggml_type) {
-            .q8_0, .q4_k, .q5_k, .q6_k, .iq4_xs, .iq3_xxs, .bf16, .f32 => true,
+        // When `fp32_routing_glue` is ON (default), keep tiny N<=64 inter-pass routing glue
+        // (ctrl_down, wsink, wk_dyn, wv_dyn) in exact FP32 so end-of-Pass-0/1 spikes never clip!
+        const min_xmx_n: u32 = if (self.fp32_routing_glue) 65 else 16;
+        const xmx_ok = (self.xmx_max_m > 0) and (m >= 32) and (m <= self.xmx_max_m) and (n >= min_xmx_n) and (k % 256 == 0) and (@as(usize, n) * @as(usize, k) <= self.xmx_max_wk) and (k <= 4608) and switch (mat.ggml_type) {
+            .q8_0, .q4_k, .q5_k, .q6_k, .iq4_xs, .iq3_xxs, .bf16, .f16, .f32 => true,
             else => false,
         };
         if (xmx_ok)
             return self.launchXmxLinear(cl, mat, x_f32, y_f32, m, n, self.d_a_f16, self.d_w_f16, reuse_xq);
+
+        // Diagnostic FP32-activation reference for Phase 3 audit (q8p / q8_0 / q6_k / iq3_xxs).
+        if (self.audit_f32act_dense and m <= MAX_DECODE_M) {
+            const ref_mode: ?i32 = switch (mat.ggml_type) {
+                .q8_0 => if (mat.draft_packed_q8) @as(i32, 0) else @as(i32, 1),
+                .q6_k => if (k % 256 == 0) @as(i32, 2) else null,
+                .iq3_xxs => if (k % 256 == 0) @as(i32, 3) else null,
+                else => null,
+            };
+            if (ref_mode) |rm| {
+                try self.driver.setArg(self.k_ref_f32act, 0, mat.ptr);
+                try self.driver.setArg(self.k_ref_f32act, 1, x_f32);
+                try self.driver.setArg(self.k_ref_f32act, 2, self.model.iq_grids_dev);
+                try self.driver.setArg(self.k_ref_f32act, 3, y_f32);
+                try self.driver.setArg(self.k_ref_f32act, 4, rm);
+                try self.driver.setArg(self.k_ref_f32act, 5, @as(i32, @intCast(n)));
+                try self.driver.setArg(self.k_ref_f32act, 6, @as(i32, @intCast(k)));
+                try self.driver.setArg(self.k_ref_f32act, 7, m_i32);
+                try self.driver.setArg(self.k_ref_f32act, 8, mat.row_bytes);
+                try self.driver.launch(cl, self.k_ref_f32act, (n + 15) / 16, @intCast(m), 1, 256, 1, 1);
+                return;
+            }
+        }
 
         if (mat.ggml_type == .f32) {
             if (n <= 512 and m <= MAX_DECODE_M) {
@@ -1909,6 +1990,16 @@ pub const Engine = struct {
                 try self.driver.setArg(self.k_lin_bf16, 5, m_i32);
                 try self.driver.launch(cl, self.k_lin_bf16, (n + 15) / 16, @intCast((m + 7) / 8), 1, 256, 1, 1);
             }
+            return;
+        }
+        if (mat.ggml_type == .f16) {
+            try self.driver.setArg(self.k_lin_f16, 0, mat.ptr);
+            try self.driver.setArg(self.k_lin_f16, 1, x_f32);
+            try self.driver.setArg(self.k_lin_f16, 2, y_f32);
+            try self.driver.setArg(self.k_lin_f16, 3, @as(i32, @intCast(n)));
+            try self.driver.setArg(self.k_lin_f16, 4, @as(i32, @intCast(k)));
+            try self.driver.setArg(self.k_lin_f16, 5, m_i32);
+            try self.driver.launch(cl, self.k_lin_f16, (n + 15) / 16, @intCast((m + 7) / 8), 1, 256, 1, 1);
             return;
         }
         if (!reuse_xq) {
@@ -2088,14 +2179,16 @@ pub const Engine = struct {
     }
 
     fn launchKvBoundsUpdate(self: *Engine, cl: ze.ZeCommandListHandle, global_idx: i32, kv_len: usize, in_graph: bool) !void {
-        if (!self.sparse_kv or global_idx < 0) return;
+        if (!self.sparse_kv or self.kv_mode != .wht4 or global_idx < 0) return;
+        try self.ensureSparseBuffers();
+        const bounds = self.kv_bounds.?;
         const g: usize = @intCast(global_idx);
-        const tpp: i32 = @intCast(KV_TOKENS_PER_PAGE);
+        const tpp: i32 = @intCast(self.kvTokensPerPage());
         const k = self.k_kv_bounds_update;
         if (in_graph) {
             // Inside static Torque OOO graphs: always update the last 2 pages dynamically from st->pos0 + st->m.
             try self.driver.setArg(k, 0, self.step_state);
-            try self.driver.setArg(k, 1, self.kv_bounds);
+            try self.driver.setArg(k, 1, bounds);
             try self.driver.setArg(k, 2, global_idx);
             try self.driver.setArg(k, 3, @as(i32, 0));
             try self.driver.setArg(k, 4, tpp);
@@ -2112,7 +2205,7 @@ pub const Engine = struct {
         const dirty_start_arg: i32 = @intCast(verified);
         const count: u32 = @intCast(num_blocks - verified);
         try self.driver.setArg(k, 0, self.step_state);
-        try self.driver.setArg(k, 1, self.kv_bounds);
+        try self.driver.setArg(k, 1, bounds);
         try self.driver.setArg(k, 2, global_idx);
         try self.driver.setArg(k, 3, total);
         try self.driver.setArg(k, 4, tpp);
@@ -2122,7 +2215,7 @@ pub const Engine = struct {
     }
 
     fn ensureWhtSummariesFresh(self: *Engine, cl: ze.ZeCommandListHandle, kv_len: usize) !void {
-        if (!self.sparse_kv or kv_len == 0) return;
+        if (!self.sparse_kv or self.kv_mode != .wht4 or kv_len == 0) return;
         const num_blocks: usize = @min((kv_len + WHT_PAGE_TOKS - 1) / WHT_PAGE_TOKS, WHT_MAX_PAGES);
         if (num_blocks == 0) return;
         for (0..mdl.GLOBAL_KV_LAYERS) |g| {
@@ -2173,16 +2266,21 @@ pub const Engine = struct {
         }
         const parts = decodeParts(kv_len);
         const use_batched = m <= MAX_DECODE_M;
-        if (!lw.is_swa and use_batched) {
-            // Global layers use DC-centered WHT-KV4 (1,056 B/tok -> 2x GDDR6 capacity!).
+        if (!lw.is_swa and use_batched and self.kv_mode == .wht4) {
+            // Global layers in WHT-KV4 mode (1,056 B/tok -> 2x GDDR6 capacity!).
             // Bypass sparse overhead completely for kv_len <= 9216 (1024 local + 8192 far = 100% dense!).
             const use_sparse = self.sparse_kv and kv_len > 9216 and self.step_state.tree_active == 0;
             if (use_sparse) {
+                try self.ensureSparseBuffers();
+                const bounds = self.kv_bounds.?;
+                const page_scores = self.b_page_scores.?;
+                const selected_blocks = self.b_selected_blocks.?;
+                const ret_mask = self.b_ret_mask.?;
                 const qm = self.k_quest_map;
                 try self.driver.setArg(qm, 0, self.b_q);
                 try self.driver.setArg(qm, 1, self.b_sinks);
-                try self.driver.setArg(qm, 2, self.kv_bounds);
-                try self.driver.setArg(qm, 3, self.b_page_scores);
+                try self.driver.setArg(qm, 2, bounds);
+                try self.driver.setArg(qm, 3, page_scores);
                 try self.driver.setArg(qm, 4, self.step_state);
                 try self.driver.setArg(qm, 5, layer);
                 try self.driver.setArg(qm, 6, @as(i32, 128));
@@ -2190,9 +2288,9 @@ pub const Engine = struct {
                 try self.driver.appendBarrier(cl);
 
                 const qs = self.k_quest_select;
-                try self.driver.setArg(qs, 0, self.b_page_scores);
-                try self.driver.setArg(qs, 1, self.b_selected_blocks);
-                try self.driver.setArg(qs, 2, self.b_ret_mask);
+                try self.driver.setArg(qs, 0, page_scores);
+                try self.driver.setArg(qs, 1, selected_blocks);
+                try self.driver.setArg(qs, 2, ret_mask);
                 try self.driver.setArg(qs, 3, self.step_state);
                 try self.driver.setArg(qs, 4, @as(i32, 128));
                 try self.driver.launch(cl, qs, mdl.NKV, 1, 1, 128, 1, 1);
@@ -2212,9 +2310,9 @@ pub const Engine = struct {
                 try self.driver.setArg(ks, 5, layer);
                 try self.driver.setArg(ks, 6, @as(i32, mdl.REL_EXTENT));
                 try self.driver.setArg(ks, 7, staged);
-                try self.driver.setArg(ks, 8, self.kv_bounds);
-                try self.driver.setArg(ks, 9, self.b_selected_blocks);
-                try self.driver.setArg(ks, 10, self.b_ret_mask);
+                try self.driver.setArg(ks, 8, bounds);
+                try self.driver.setArg(ks, 9, selected_blocks);
+                try self.driver.setArg(ks, 10, ret_mask);
                 try self.driver.setArg(ks, 11, @as(i32, 128));
                 try self.driver.setArg(ks, 12, self.decode_partials);
                 try self.driver.setArg(ks, 13, @as(i32, @intCast(row_stride)));
@@ -2404,7 +2502,6 @@ pub const Engine = struct {
         return switch (self.routing_mode) {
             .exact => mdl.TOPK,
             .turbo => 6,
-            .turbo_max => 5,
         };
     }
 
@@ -2511,8 +2608,7 @@ pub const Engine = struct {
         // DFlash 2 taps [5, 23, 41] before visit
         if (record_draft and self.model.hasDraft()) {
             inline for (0..3) |ti| {
-                const tap = if (ti == 2 and self.fast_loop) mdl.DRAFT_TAPS[ti] - (mdl.CORE_END - mdl.CORE_START) else mdl.DRAFT_TAPS[ti];
-                if (visit == tap) {
+                if (visit == mdl.DRAFT_TAPS[ti]) {
                     try self.d2d(cl, self.b_taps4 + ti * m_bytes, self.b_cur, m_bytes);
                 }
             }
@@ -2550,7 +2646,7 @@ pub const Engine = struct {
 
                 try self.dispatchLinear(cl, lw.ctrl_down[j].?, self.b_cat, self.b_ctrl_gate, m, null, false);
 
-                if (self.xmx_max_m > 0 and m >= 32) {
+                if (!self.fp32_routing_glue and self.xmx_max_m > 0 and m >= 32) {
                     try self.driver.setArg(self.k_xmx_ctrl_app, 0, inp);
                     try self.driver.setArg(self.k_xmx_ctrl_app, 1, msg);
                     try self.driver.setArg(self.k_xmx_ctrl_app, 2, self.b_ctrl_gate);
@@ -2633,35 +2729,54 @@ pub const Engine = struct {
         const end_pos = pos0 + m;
 
         if (!lw.is_swa) {
-            // One-shot per-head clipped key DC mean calibration over first 256 tokens at pos0 == 0.
-            if (self.calibrating_dc_mean) {
-                try self.driver.setArg(self.k_compute_dc_mean, 0, self.b_k);
-                try self.driver.setArg(self.k_compute_dc_mean, 1, self.d_k_dc_mean);
-                try self.driver.setArg(self.k_compute_dc_mean, 2, g_idx);
-                try self.driver.setArg(self.k_compute_dc_mean, 3, @as(i32, 256));
-                try self.driver.launch(cl, self.k_compute_dc_mean, mdl.NKV, 1, 1, mdl.HD, 1, 1);
+            if (self.kv_mode == .wht4) {
+                // One-shot per-head clipped key DC mean calibration over first 256 tokens at pos0 == 0.
+                if (self.calibrating_dc_mean) {
+                    try self.driver.setArg(self.k_compute_dc_mean, 0, self.b_k);
+                    try self.driver.setArg(self.k_compute_dc_mean, 1, self.d_k_dc_mean);
+                    try self.driver.setArg(self.k_compute_dc_mean, 2, g_idx);
+                    try self.driver.setArg(self.k_compute_dc_mean, 3, @as(i32, 256));
+                    try self.driver.launch(cl, self.k_compute_dc_mean, mdl.NKV, 1, 1, mdl.HD, 1, 1);
+                }
+                // Global Q/R clip + tau + sink-exact DC bias + orthogonal WHT-128(D * q)
+                try self.driver.setArg(self.k_qr_wht, 0, self.b_q);
+                try self.driver.setArg(self.k_qr_wht, 1, lw.q_clip);
+                try self.driver.setArg(self.k_qr_wht, 2, self.b_r);
+                try self.driver.setArg(self.k_qr_wht, 3, lw.r_clip);
+                try self.driver.setArg(self.k_qr_wht, 4, self.b_sinks);
+                try self.driver.setArg(self.k_qr_wht, 5, self.d_k_dc_mean);
+                try self.driver.setArg(self.k_qr_wht, 6, self.step_state);
+                try self.driver.setArg(self.k_qr_wht, 7, g_idx);
+                try self.driver.launch(cl, self.k_qr_wht, @intCast(m), mdl.NH, 1, mdl.HD, 1, 1);
+
+                // Global DC-centered WHT-KV4 paged store (1,056 B/tok -> 15,887 tok/page!)
+                try self.driver.setArg(self.k_kv_store_wht4, 0, self.b_k);
+                try self.driver.setArg(self.k_kv_store_wht4, 1, self.b_v);
+                try self.driver.setArg(self.k_kv_store_wht4, 2, self.d_k_dc_mean);
+                try self.driver.setArg(self.k_kv_store_wht4, 3, self.step_state);
+                try self.driver.setArg(self.k_kv_store_wht4, 4, g_idx);
+                try self.driver.launch(cl, self.k_kv_store_wht4, @intCast(m), mdl.NKV, 1, mdl.HD, 1, 1);
+
+                // Keep WHT-2bit-sketch + WHT-4bit centroid page summaries up to date incrementally.
+                if (self.sparse_kv) try self.launchKvBoundsUpdate(cl, g_idx, end_pos, false);
+            } else {
+                // Global FP8 (--kv8): exact Q/R clip + paged FP8_E4M3 store (2,176 B/tok -> 7,710 tok/page).
+                try self.driver.setArg(self.k_qr, 0, self.b_q);
+                try self.driver.setArg(self.k_qr, 1, lw.q_clip);
+                try self.driver.setArg(self.k_qr, 2, self.b_r);
+                try self.driver.setArg(self.k_qr, 3, lw.r_clip);
+                try self.driver.setArg(self.k_qr, 4, self.step_state);
+                try self.driver.setArg(self.k_qr, 5, @as(i32, 0));
+                try self.driver.launch(cl, self.k_qr, @intCast(m), mdl.NH, 1, mdl.HD, 1, 1);
+
+                try self.driver.setArg(self.k_kv_store, 0, self.b_k);
+                try self.driver.setArg(self.k_kv_store, 1, self.b_v);
+                try self.driver.setArg(self.k_kv_store, 2, @as(usize, 0));
+                try self.driver.setArg(self.k_kv_store, 3, self.step_state);
+                try self.driver.setArg(self.k_kv_store, 4, @as(i32, 0));
+                try self.driver.setArg(self.k_kv_store, 5, g_idx);
+                try self.driver.launch(cl, self.k_kv_store, @intCast(m), mdl.NKV, 1, mdl.HD, 1, 1);
             }
-            // Global Q/R clip + tau + sink-exact DC bias + orthogonal WHT-128(D * q)
-            try self.driver.setArg(self.k_qr_wht, 0, self.b_q);
-            try self.driver.setArg(self.k_qr_wht, 1, lw.q_clip);
-            try self.driver.setArg(self.k_qr_wht, 2, self.b_r);
-            try self.driver.setArg(self.k_qr_wht, 3, lw.r_clip);
-            try self.driver.setArg(self.k_qr_wht, 4, self.b_sinks);
-            try self.driver.setArg(self.k_qr_wht, 5, self.d_k_dc_mean);
-            try self.driver.setArg(self.k_qr_wht, 6, self.step_state);
-            try self.driver.setArg(self.k_qr_wht, 7, g_idx);
-            try self.driver.launch(cl, self.k_qr_wht, @intCast(m), mdl.NH, 1, mdl.HD, 1, 1);
-
-            // Global DC-centered WHT-KV4 paged store (1,056 B/tok -> 15,887 tok/page!)
-            try self.driver.setArg(self.k_kv_store_wht4, 0, self.b_k);
-            try self.driver.setArg(self.k_kv_store_wht4, 1, self.b_v);
-            try self.driver.setArg(self.k_kv_store_wht4, 2, self.d_k_dc_mean);
-            try self.driver.setArg(self.k_kv_store_wht4, 3, self.step_state);
-            try self.driver.setArg(self.k_kv_store_wht4, 4, g_idx);
-            try self.driver.launch(cl, self.k_kv_store_wht4, @intCast(m), mdl.NKV, 1, mdl.HD, 1, 1);
-
-            // Keep WHT-2bit-sketch + WHT-4bit centroid page summaries up to date incrementally.
-            if (self.sparse_kv) try self.launchKvBoundsUpdate(cl, g_idx, end_pos, false);
         } else {
             // SWA Q/R L2 Clip + FP8_E4M3 1024-token ring store
             try self.driver.setArg(self.k_qr, 0, self.b_q);
@@ -2696,23 +2811,42 @@ pub const Engine = struct {
             try self.driver.launch(cl, self.k_f32_f16, (q_elems + 255) / 256, 1, 1, 256, 1, 1);
 
             if (!lw.is_swa) {
-                // Global prefill ALWAYS uses direct paged WHT-KV4 XMX FlashAttention (no FP16 unpack pass!).
                 const pages = try self.stagePagedPrefillKv(cl, @intCast(g_idx), end_pos);
-                const kw = self.k_xmx_paged_wht4_fa;
-                try self.driver.setArg(kw, 0, self.d_q_f16);
-                try self.driver.setArg(kw, 1, self.b_r);
-                try self.driver.setArg(kw, 2, lw.rel_pad);
-                try self.driver.setArg(kw, 3, self.b_sinks);
-                try self.driver.setArg(kw, 4, self.b_gate_attn);
-                try self.driver.setArg(kw, 5, pages);
-                try self.driver.setArg(kw, 6, @as(i32, @intCast(KV_TOKENS_PER_PAGE)));
-                try self.driver.setArg(kw, 7, self.b_attn_out);
-                try self.driver.setArg(kw, 8, @as(i32, @intCast(m)));
-                try self.driver.setArg(kw, 9, @as(i32, @intCast(end_pos)));
-                try self.driver.setArg(kw, 10, @as(i32, @intCast(pos0)));
-                try self.driver.setArg(kw, 11, g_idx);
-                try self.driver.setArg(kw, 12, @as(i32, mdl.REL_EXTENT));
-                try self.driver.launch(cl, kw, @intCast((m + 31) / 32), mdl.NH, 1, 64, 1, 1);
+                const tpp: i32 = @intCast(self.kvTokensPerPage());
+                if (self.kv_mode == .wht4) {
+                    const kw = self.k_xmx_paged_wht4_fa;
+                    try self.driver.setArg(kw, 0, self.d_q_f16);
+                    try self.driver.setArg(kw, 1, self.b_r);
+                    try self.driver.setArg(kw, 2, lw.rel_pad);
+                    try self.driver.setArg(kw, 3, self.b_sinks);
+                    try self.driver.setArg(kw, 4, self.b_gate_attn);
+                    try self.driver.setArg(kw, 5, pages);
+                    try self.driver.setArg(kw, 6, tpp);
+                    try self.driver.setArg(kw, 7, self.b_attn_out);
+                    try self.driver.setArg(kw, 8, @as(i32, @intCast(m)));
+                    try self.driver.setArg(kw, 9, @as(i32, @intCast(end_pos)));
+                    try self.driver.setArg(kw, 10, @as(i32, @intCast(pos0)));
+                    try self.driver.setArg(kw, 11, g_idx);
+                    try self.driver.setArg(kw, 12, @as(i32, mdl.REL_EXTENT));
+                    try self.driver.launch(cl, kw, @intCast((m + 31) / 32), mdl.NH, 1, 64, 1, 1);
+                } else {
+                    const kp = self.k_xmx_paged_fa;
+                    try self.driver.setArg(kp, 0, self.d_q_f16);
+                    try self.driver.setArg(kp, 1, self.b_r);
+                    try self.driver.setArg(kp, 2, lw.rel_pad);
+                    try self.driver.setArg(kp, 3, self.b_sinks);
+                    try self.driver.setArg(kp, 4, self.b_gate_attn);
+                    try self.driver.setArg(kp, 5, pages);
+                    try self.driver.setArg(kp, 6, tpp);
+                    try self.driver.setArg(kp, 7, self.b_attn_out);
+                    try self.driver.setArg(kp, 8, @as(i32, @intCast(m)));
+                    try self.driver.setArg(kp, 9, @as(i32, @intCast(end_pos)));
+                    try self.driver.setArg(kp, 10, @as(i32, @intCast(pos0)));
+                    try self.driver.setArg(kp, 11, @as(i32, 0));
+                    try self.driver.setArg(kp, 12, @as(i32, mdl.SWA_WIN));
+                    try self.driver.setArg(kp, 13, @as(i32, mdl.REL_EXTENT));
+                    try self.driver.launch(cl, kp, @intCast((m + 31) / 32), mdl.NH, 1, 64, 1, 1);
+                }
             } else {
                 // Align SWA unpack origin down to a global multiple of 16 so every
                 // 16-key FlashAttention tile stays invariant across chunk boundaries.
@@ -2789,7 +2923,7 @@ pub const Engine = struct {
 
             try self.dispatchLinear(cl, lw.ctrl_down[3].?, self.b_cat, self.b_ctrl_gate, m, null, false);
 
-            if (self.xmx_max_m > 0 and m >= 32) {
+            if (!self.fp32_routing_glue and self.xmx_max_m > 0 and m >= 32) {
                 try self.driver.setArg(self.k_xmx_ctrl_app, 0, self.b_mlp_in);
                 try self.driver.setArg(self.k_xmx_ctrl_app, 1, msg);
                 try self.driver.setArg(self.k_xmx_ctrl_app, 2, self.b_ctrl_gate);
@@ -2945,7 +3079,7 @@ pub const Engine = struct {
         const start = std.Io.Clock.awake.now(io);
         try self.forward(tokens, positions, opts, tops);
         const wall_ms = @as(f64, @floatFromInt(start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
-        const expected_visits = mdl.N_VISITS - (if (self.fast_loop) mdl.CORE_END - mdl.CORE_START else 0);
+        const expected_visits = mdl.N_VISITS;
         if (audit.visits != expected_visits) return error.IncompleteVerifyAudit;
         const tick_ms = @as(f64, @floatFromInt(self.driver.props.timer_resolution)) / 1e6;
         var buckets: [@typeInfo(VerifyBucket).@"enum".field_names.len]f64 = @splat(0);
@@ -3059,8 +3193,7 @@ pub const Engine = struct {
         // Group A: DFlash 2 tap + Armix (or ip==0 copy) concurrently
         if (record_draft and self.model.hasDraft()) {
             inline for (0..3) |ti| {
-                const tap = if (ti == 2 and self.fast_loop) mdl.DRAFT_TAPS[ti] - (mdl.CORE_END - mdl.CORE_START) else mdl.DRAFT_TAPS[ti];
-                if (visit == tap) {
+                if (visit == mdl.DRAFT_TAPS[ti]) {
                     try self.d2d(cl, self.b_taps4 + ti * m_bytes, self.b_cur, m_bytes);
                 }
             }
@@ -3162,7 +3295,7 @@ pub const Engine = struct {
         const g_idx = mdl.globalIndexForVisit(visit);
         try self.launchSconv(cl, self.b_k_raw, lw.sc_k, if (lw.is_swa) null else self.b_kd_taps, self.sc_hist_k[visit], self.sc_ring_k[visit], self.b_k, 1024, !lw.is_swa, m, false);
         try self.launchSconv(cl, self.b_v_raw, lw.sc_v, if (lw.is_swa) null else self.b_vd_taps, self.sc_hist_v[visit], self.sc_ring_v[visit], self.b_v, 1024, !lw.is_swa, m, false);
-        if (!lw.is_swa) {
+        if (!lw.is_swa and self.kv_mode == .wht4) {
             try self.driver.setArg(self.k_qr_wht, 0, self.b_q);
             try self.driver.setArg(self.k_qr_wht, 1, lw.q_clip);
             try self.driver.setArg(self.k_qr_wht, 2, self.b_r);
@@ -3178,7 +3311,7 @@ pub const Engine = struct {
             try self.driver.setArg(self.k_qr, 2, self.b_r);
             try self.driver.setArg(self.k_qr, 3, lw.r_clip);
             try self.driver.setArg(self.k_qr, 4, self.step_state);
-            try self.driver.setArg(self.k_qr, 5, @as(i32, 1));
+            try self.driver.setArg(self.k_qr, 5, @as(i32, if (lw.is_swa) 1 else 0));
             try self.driver.launch(cl, self.k_qr, @intCast(m), mdl.NH, 1, mdl.HD, 1, 1);
         }
         try self.driver.appendBarrier(cl);
@@ -3186,7 +3319,7 @@ pub const Engine = struct {
         try self.verifyMark(cl, .shortconv);
         // KV Store -> WHT-2bit page summary tail update -> Attention -> QuantX -> Wo -> SConv(Wo)
         const swa_ptr: usize = if (self.swa_kv[visit]) |p| @intFromPtr(p) else 0;
-        if (!lw.is_swa) {
+        if (!lw.is_swa and self.kv_mode == .wht4) {
             try self.driver.setArg(self.k_kv_store_wht4, 0, self.b_k);
             try self.driver.setArg(self.k_kv_store_wht4, 1, self.b_v);
             try self.driver.setArg(self.k_kv_store_wht4, 2, self.d_k_dc_mean);
@@ -3198,9 +3331,9 @@ pub const Engine = struct {
         } else {
             try self.driver.setArg(self.k_kv_store, 0, self.b_k);
             try self.driver.setArg(self.k_kv_store, 1, self.b_v);
-            try self.driver.setArg(self.k_kv_store, 2, swa_ptr);
+            try self.driver.setArg(self.k_kv_store, 2, if (lw.is_swa) swa_ptr else @as(usize, 0));
             try self.driver.setArg(self.k_kv_store, 3, self.step_state);
-            try self.driver.setArg(self.k_kv_store, 4, @as(i32, 1));
+            try self.driver.setArg(self.k_kv_store, 4, @as(i32, if (lw.is_swa) 1 else 0));
             try self.driver.setArg(self.k_kv_store, 5, g_idx);
             try self.driver.launch(cl, self.k_kv_store, @intCast(m), mdl.NKV, 1, mdl.HD, 1, 1);
             try self.driver.appendBarrier(cl);
@@ -4175,8 +4308,7 @@ pub const Engine = struct {
 
         var n_blocks = prelude_nb;
         var visit: usize = mdl.CORE_START;
-        const passes = mdl.LOOP_COUNT - @as(usize, @intFromBool(self.fast_loop));
-        for (0..passes) |p_idx| {
+        for (0..mdl.LOOP_COUNT) |p_idx| {
             var bank_n: usize = 0;
             if (p_idx > 0) {
                 bank_n = n_blocks - (prelude_nb + 1);
@@ -4201,22 +4333,23 @@ pub const Engine = struct {
                 }
                 visit += 1;
             }
-            // Scale-Exact LoopCD: conditional USM-indirect snapshot of h^(1) after visit 17 (works inside OOO Torque graphs!)
-            if (p_idx == 0 and m <= MAX_DECODE_M and (in_graph or loopcd)) {
-                const n_elem: u32 = @intCast(m * mdl.H);
-                try self.driver.setArg(self.k_loopcd_snap, 0, self.b_cur);
-                try self.driver.setArg(self.k_loopcd_snap, 1, self.b_h1_snap);
-                try self.driver.setArg(self.k_loopcd_snap, 2, self.step_state);
-                try self.driver.setArg(self.k_loopcd_snap, 3, @as(i32, @intCast(n_elem)));
-                try self.driver.launch(cl, self.k_loopcd_snap, (n_elem + 255) / 256, 1, 1, 256, 1, 1);
-                if (in_graph) try self.driver.appendBarrier(cl);
-            } else if (p_idx == 0 and loopcd) {
-                // Large prefills only request logits for the last row.
-                try self.d2d(cl, self.b_h1_snap, self.b_cur + (m - 1) * mdl.H * 4, mdl.H * 4);
+            // Scale-Exact LoopCD: skip useless snapshot + barrier when LoopCD is disabled!
+            if (p_idx == 0 and loopcd) {
+                if (m <= MAX_DECODE_M) {
+                    const n_elem: u32 = @intCast(m * mdl.H);
+                    try self.driver.setArg(self.k_loopcd_snap, 0, self.b_cur);
+                    try self.driver.setArg(self.k_loopcd_snap, 1, self.b_h1_snap);
+                    try self.driver.setArg(self.k_loopcd_snap, 2, self.step_state);
+                    try self.driver.setArg(self.k_loopcd_snap, 3, @as(i32, @intCast(n_elem)));
+                    try self.driver.launch(cl, self.k_loopcd_snap, (n_elem + 255) / 256, 1, 1, 256, 1, 1);
+                    if (in_graph) try self.driver.appendBarrier(cl);
+                } else {
+                    try self.d2d(cl, self.b_h1_snap, self.b_cur + (m - 1) * mdl.H * 4, mdl.H * 4);
+                }
             }
             // Mechanistic Thinking-Only L17-Coda Steering: strictly at Pass-2 L17 exit -> Coda!
-            // Zero perturbation (0.000000) outside <|content_thinking|> (USM-indirect via StepState).
-            if (p_idx + 1 == passes and m <= MAX_DECODE_M) {
+            // Skip launch + barrier completely when think_steer_scale == 0.0 (--exact / --think-scale 0).
+            if (p_idx + 1 == mdl.LOOP_COUNT and m <= MAX_DECODE_M and self.think_steer_scale != 0.0) {
                 const n_elem: u32 = @intCast(m * mdl.H);
                 try self.driver.setArg(self.k_steer_l17, 0, self.b_cur);
                 try self.driver.setArg(self.k_steer_l17, 1, self.d_think_steer_l17);
@@ -4259,13 +4392,13 @@ pub const Engine = struct {
             self.releaseCodaPipeline(false) catch {};
         }
         const is_prefill = m > MAX_DECODE_M;
-        const calibrate_dc = is_prefill and positions[0] == 0 and m >= 256 and !self.dc_mean_calibrated;
+        const calibrate_dc = (self.kv_mode == .wht4) and is_prefill and positions[0] == 0 and m >= 256 and !self.dc_mean_calibrated;
         self.calibrating_dc_mean = calibrate_dc;
         if (calibrate_dc) {
             self.dc_mean_calibrated = true;
             self.step_state.use_dc_mean = 1;
         } else {
-            self.step_state.use_dc_mean = @intFromBool(self.dc_mean_calibrated);
+            self.step_state.use_dc_mean = @intFromBool(self.kv_mode == .wht4 and self.dc_mean_calibrated);
         }
         defer self.calibrating_dc_mean = false;
 
@@ -4273,9 +4406,11 @@ pub const Engine = struct {
             const qpos: usize = @intCast(@max(0, positions[0]));
             const swa_parts = swaParts(@min(qpos + 1, mdl.SWA_WIN));
             const global_parts = decodeParts(qpos + 1);
-            const sparse_active: u32 = if (self.sparse_kv and (qpos + 1) > 9216 and opts.tree_masks == null) 1 else 0;
-            // Encode sparse mode + both layer kinds so graph capture sees any grid/kernel change.
-            self.active_parts = (sparse_active << 16) | (swa_parts << 8) | global_parts;
+            const sparse_active: u32 = if (self.kv_mode == .wht4 and self.sparse_kv and (qpos + 1) > 9216 and opts.tree_masks == null) 1 else 0;
+            const kv_bit: u32 = @as(u32, @intFromEnum(self.kv_mode)) << 20;
+            const audit_bit: u32 = @as(u32, @intFromBool(self.audit_f32act_dense)) << 22;
+            // Encode kv_mode + audit + sparse + both layer kinds so graph capture sees any grid/kernel change.
+            self.active_parts = audit_bit | kv_bit | (sparse_active << 16) | (swa_parts << 8) | global_parts;
             self.split_decode = global_parts > 1;
             self.prepareDecodeKvStage(max_pos + 1);
         }
@@ -4733,6 +4868,7 @@ pub const Engine = struct {
     }
 
     fn launchVerifyAttentionProjections(self: *Engine, cl: ze.ZeCommandListHandle, lw: *const mdl.LayerWeights, xq_k: [*]u8, xq_v: [*]u8, m: usize) !bool {
+        if (self.audit_f32act_dense) return false;
         if (m == 0 or m > MAX_DECODE_M) return false;
         const mats = [_]mdl.DevMat{ lw.wq, lw.wk, lw.wv, lw.wgate };
         var all_q8p = true;
@@ -5624,7 +5760,7 @@ pub const Engine = struct {
         last_top128: ?*Top128Result,
     ) !void {
         if (tokens.len == 0) return;
-        if (tokens.len > KV_TOKENS_PER_PAGE * MAX_KV_PAGES_PER_LAYER -| start_pos)
+        if (tokens.len > self.maxContextTokens() -| start_pos)
             return error.ContextLimitExceeded;
         // Short text prefills use free pages for XMX when possible and fall
         // back to decode-sized batches when the arena would displace weights.
@@ -5715,7 +5851,7 @@ pub const Engine = struct {
         const hold_arena = max_chunk > MAX_DECODE_M and self.prefill_arena_run == null;
         defer if (hold_arena) self.exitPrefillArena(true);
         if (hold_arena) {
-            const early_end = @min(start_pos + tokens.len, self.kvDevicePageLimit() * KV_TOKENS_PER_PAGE);
+            const early_end = @min(start_pos + tokens.len, self.kvDevicePageLimit() * self.kvTokensPerPage());
             if (self.prefill_trace) std.debug.print("[prefill] arena: tokens={d} early_end={d} limit_pages={d}\n", .{ tokens.len, early_end, self.kvDevicePageLimit() });
             if (start_pos < early_end) try self.ensureGlobalKvCapacity(early_end - 1);
             if (self.prefill_trace) std.debug.print("[prefill] kv capacity ready, entering arena m={d}\n", .{max_chunk});

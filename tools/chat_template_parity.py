@@ -23,8 +23,11 @@ import tempfile
 from jinja2 import Environment, Undefined
 from markupsafe import Markup
 
-DEFAULT_MODEL = r"C:\Users\qwrur\llm\Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink"
-DEFAULT_ZEINK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "zig-out", "bin", "zeink.exe")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PARENT_MODELS = os.path.dirname(REPO_ROOT)
+_ORA_CANDIDATE = os.path.join(PARENT_MODELS, "Inkling-2-Mini-Ora-2.6bpw.zeink")
+DEFAULT_MODEL = _ORA_CANDIDATE if os.path.exists(_ORA_CANDIDATE) else os.path.join(PARENT_MODELS, "Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink")
+DEFAULT_ZEINK = os.path.join(REPO_ROOT, "zig-out", "bin", "zeink.exe")
 
 SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 

@@ -248,6 +248,31 @@ SG16 kernel void linear_bf16_sg16(
     }
 }
 
+SG16 kernel void linear_f16_sg16(
+    global const half* W, global const float* X, global float* Y,
+    int N, int K, int M)
+{
+    int sg = (int)get_local_id(0) >> 4, lane = (int)get_local_id(0) & 15;
+    int r = (int)get_group_id(0) * 16 + sg;
+    int m0 = (int)get_group_id(1) * 8;
+    if (r >= N || m0 >= M) return;
+    int mt = min(8, M - m0);
+    int K4 = K >> 2;
+    global const half4* w4 = (global const half4*)(W + (ulong)r * (ulong)K);
+    float acc[8] = {0,0,0,0,0,0,0,0};
+    for (int c = lane; c < K4; c += 16) {
+        float4 wv = convert_float4(w4[c]);
+        for (int t = 0; t < mt; ++t) {
+            float4 xv = ((global const float4*)(X + (ulong)(m0 + t) * (ulong)K))[c];
+            acc[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+        }
+    }
+    for (int t = 0; t < mt; ++t) {
+        float s = sub_group_reduce_add(acc[t]);
+        if (lane == 0) Y[(ulong)(m0 + t) * (ulong)N + r] = s;
+    }
+}
+
 // ============================================================================
 // 2. 100%-COALESCED, ZERO-REDUNDANCY M=1 DP4A LINEAR KERNELS (128-GRF!)
 //    Supports dynamic WG size (local=64 -> 4 rows/WG for N<=4096; local=256 for N=200K!)
@@ -568,6 +593,9 @@ SG16 kernel void dequant_mat_to_f16_sg16(
     } else if (ggml_type == 30) { // BF16
         global const ushort* bs = (global const ushort*)(row + (ulong)sb * 512ul);
         for (int i = lane; i < 256; i += 16) dst[i] = (half)as_float(((uint)bs[i]) << 16);
+    } else if (ggml_type == 1) { // F16
+        global const half* hs = (global const half*)(row + (ulong)sb * 512ul);
+        for (int i = lane; i < 256; i += 16) dst[i] = hs[i];
     } else if (ggml_type == 0) { // F32
         global const float* fs = (global const float*)(row + (ulong)sb * 1024ul);
         for (int i = lane; i < 256; i += 16) dst[i] = (half)fs[i];
@@ -615,6 +643,107 @@ SG16 kernel void dequant_iq3xxs_to_f16_sg16(
     dst[o0 + 10] = (half)((float)w2.z * db); dst[o0 + 11] = (half)((float)w2.w * db);
     dst[o0 + 12] = (half)((float)w3.x * db); dst[o0 + 13] = (half)((float)w3.y * db);
     dst[o0 + 14] = (half)((float)w3.z * db); dst[o0 + 15] = (half)((float)w3.w * db);
+}
+
+// Exact FP32-activation reference dot product (no Q8_0 input quantization!) for
+// auditing Phase 3 XMX INT8 DPAS drift on q8p (mode=0), q8_0 (mode=1), q6_k (mode=2), iq3_xxs (mode=3).
+// Grid: gx = (N + 15) / 16, gy = M, local = 256 (16 rows/WG).
+SG16 kernel void ref_f32act_dense_sg16(
+    global const uchar* W,
+    global const float* X,
+    global const uchar* iq_grids,
+    global float* Y,
+    int mode, int N, int K, int M, ulong row_bytes)
+{
+    local uint sh_gt[256];
+    local uchar sh_ks[128];
+    int tid = (int)get_local_id(0);
+    if (mode == 3) {
+        sh_gt[tid] = ((global const uint*)(iq_grids + OFF_IQ3XXS))[tid];
+        if (tid < 128) sh_ks[tid] = iq_grids[OFF_KSIGNS + tid];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    int sg = tid >> 4, lane = tid & 15;
+    int r = (int)get_group_id(0) * 16 + sg;
+    int m = (int)get_group_id(1);
+    if (r >= N || m >= M) return;
+    global const float* xm = X + (ulong)m * (ulong)K;
+    float acc = 0.0f;
+
+    if (mode == 0) { // packed 32-row-tiled Q8_0 (q8p)
+        int slot = r & 31;
+        int nb = K >> 5;
+        global const uchar* base = W + (ulong)(r & ~31) * row_bytes;
+        for (int b = 0; b < nb; ++b) {
+            global const uchar* blk = base + (ulong)b * 1088ul;
+            float d = ld_f16_al(blk + slot * 2);
+            global const char* qs = (global const char*)(blk + 64 + slot * 32);
+            int k0 = b * 32 + lane * 2;
+            acc += d * ((float)qs[lane * 2] * xm[k0] + (float)qs[lane * 2 + 1] * xm[k0 + 1]);
+        }
+    } else if (mode == 1) { // unpacked Q8_0
+        int nb = K >> 5;
+        global const uchar* row = W + (ulong)r * row_bytes;
+        for (int b = 0; b < nb; ++b) {
+            global const uchar* blk = row + (ulong)b * 34ul;
+            float d = ld_f16_al(blk);
+            global const char* qs = (global const char*)(blk + 2);
+            int k0 = b * 32 + lane * 2;
+            acc += d * ((float)qs[lane * 2] * xm[k0] + (float)qs[lane * 2 + 1] * xm[k0 + 1]);
+        }
+    } else if (mode == 2) { // Q6_K
+        int nb = K >> 8;
+        global const uchar* row = W + (ulong)r * row_bytes;
+        int hi = lane >> 3, l8 = lane & 7, sub = l8 >> 2, l4 = l8 & 3;
+        for (int sb = 0; sb < nb; ++sb) {
+            global const uchar* blk = row + (ulong)sb * 210ul;
+            float d = ld_f16_al(blk + 208);
+            global const char* sc = (global const char*)(blk + 192);
+            float ds0 = d * (float)sc[hi * 8 + sub + 0];
+            float ds1 = d * (float)sc[hi * 8 + sub + 2];
+            float ds2 = d * (float)sc[hi * 8 + sub + 4];
+            float ds3 = d * (float)sc[hi * 8 + sub + 6];
+            global const uchar* ql = blk + hi * 64 + sub * 16 + l4 * 4;
+            global const uchar* qh = blk + 128 + hi * 32 + sub * 16 + l4 * 4;
+            int kbase = sb * 256 + hi * 128 + sub * 16 + l4 * 4;
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                uchar la = ql[u], lb = ql[32 + u], hv = qh[u];
+                int q0 = (int)((la & 15u) | ((hv & 3u) << 4)) - 32;
+                int q1 = (int)((lb & 15u) | (((hv >> 2) & 3u) << 4)) - 32;
+                int q2 = (int)((la >> 4)  | (((hv >> 4) & 3u) << 4)) - 32;
+                int q3 = (int)((lb >> 4)  | (((hv >> 6) & 3u) << 4)) - 32;
+                acc += ds0 * (float)q0 * xm[kbase + 0 + u]
+                     + ds1 * (float)q1 * xm[kbase + 32 + u]
+                     + ds2 * (float)q2 * xm[kbase + 64 + u]
+                     + ds3 * (float)q3 * xm[kbase + 96 + u];
+            }
+        }
+    } else if (mode == 3) { // IQ3_XXS
+        int nb = K >> 8;
+        global const uchar* row = W + (ulong)r * row_bytes;
+        int ib = lane >> 1, hi_h = lane & 1, l0 = hi_h * 2;
+        for (int sb = 0; sb < nb; ++sb) {
+            global const uchar* blk = row + (ulong)sb * 98ul;
+            uint aux = ld_u32_u16(blk + 66 + ib * 4);
+            float db = ld_f16_al(blk) * (0.5f + (float)(aux >> 28)) * 0.5f;
+            uint q4 = ld_u32_u16(blk + 2 + lane * 4);
+            uchar s0 = sh_ks[(aux >> (7 * l0)) & 127u];
+            uchar s1 = sh_ks[(aux >> (7 * (l0 + 1))) & 127u];
+            char4 w0 = as_char4(apply_sign4_swar(sh_gt[q4 & 0xFFu], s0, 0));
+            char4 w1 = as_char4(apply_sign4_swar(sh_gt[(q4 >> 8) & 0xFFu], s0, 4));
+            char4 w2 = as_char4(apply_sign4_swar(sh_gt[(q4 >> 16) & 0xFFu], s1, 0));
+            char4 w3 = as_char4(apply_sign4_swar(sh_gt[q4 >> 24], s1, 4));
+            int o0 = sb * 256 + ib * 32 + l0 * 8;
+            float s = (float)w0.x * xm[o0 + 0] + (float)w0.y * xm[o0 + 1] + (float)w0.z * xm[o0 + 2] + (float)w0.w * xm[o0 + 3]
+                    + (float)w1.x * xm[o0 + 4] + (float)w1.y * xm[o0 + 5] + (float)w1.z * xm[o0 + 6] + (float)w1.w * xm[o0 + 7]
+                    + (float)w2.x * xm[o0 + 8] + (float)w2.y * xm[o0 + 9] + (float)w2.z * xm[o0 + 10] + (float)w2.w * xm[o0 + 11]
+                    + (float)w3.x * xm[o0 + 12] + (float)w3.y * xm[o0 + 13] + (float)w3.z * xm[o0 + 14] + (float)w3.w * xm[o0 + 15];
+            acc += db * s;
+        }
+    }
+    float total = sub_group_reduce_add(acc);
+    if (lane == 0) Y[(ulong)m * (ulong)N + r] = total;
 }
 
 // SLM-cached batched IQ3_XXS dense linear (M = 1..12, single weight read per row!).

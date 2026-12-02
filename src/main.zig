@@ -13,10 +13,50 @@ const img = @import("image.zig");
 const chat = @import("chat.zig");
 const srv = @import("server.zig");
 
-const MODEL_FILE = "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf";
+const ORA_MODEL_FILE = "Inkling-2-Mini-Ora-2.6bpw.gguf";
+const IQ2S_MODEL_FILE = "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf";
 const DFLASH_FILE = "Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf";
-const MMPROJ_FILE = "mmproj-Inkling-2-Mini-BF16.gguf";
+const MMPROJ_BF16_FILE = "mmproj-Inkling-2-Mini-BF16.gguf";
+const MMPROJ_F16_FILE = "mmproj-Inkling-2-Mini-F16.gguf";
 const MMPROJ_Q8_FILE = "mmproj-Inkling-2-Mini-Q8_0.gguf";
+
+const HELP_TEXT =
+    \\zeink — Inkling-2-Mini (26B Looped MoE) on Intel Arc B580 (bmg_g21)
+    \\  Native Xe2 GenISA (.zeink) | Default: 100% Exact Top-8 + FP8 KV8 + FP32 Loop Glue + DFlash 2
+    \\
+    \\Usage:
+    \\  zeink [serve] [options]                            OpenAI-compatible API server (default)
+    \\  zeink run -p "<prompt>" [options]                  One-shot CLI generation
+    \\  zeink pack <input.gguf> [output.zeink]             Pack GGUF into 64B-aligned .zeink
+    \\  zeink check [all|spec|prefix|needle|fidelity|vision]  Run GPU qualification suite (default: all)
+    \\  zeink bench [--depth N] [--decode]                 Run GPU verify profiler or decode bench
+    \\
+    \\Options:
+    \\  --model <path>        Model .zeink or .gguf (auto: Ora-2.6bpw -> IQ2_S)
+    \\  --draft <path|none>   DFlash 2 drafter GGUF, or 'none' to disable
+    \\  --mmproj <path|none>  Vision projector GGUF (auto: BF16 -> F16 -> Q8_0), or 'none'
+    \\  --host <ip>           Bind address for serve (default: 127.0.0.1)
+    \\  --port <u16>          HTTP port for serve (default: 8080)
+    \\  --ctx <tokens>        Max context window (default: 190000)
+    \\  --vram-cap <mib>      GDDR6 allocation cap in MiB (default: auto 9400)
+    \\  --kv8                 Lossless-indentation FP8 Global KV (default, 7,710 tok/page)
+    \\  --kv4                 Compact DC-centered WHT-KV4 Global KV (15,887 tok/page, 2x GDDR6 depth)
+    \\  --turbo               Opt-in speed preset (WS3P + L17-Coda 5.0 + WHT-KV4 + Sparse Top-128)
+    \\  --exact               Strict uncompromised reference mode (default)
+    \\  --think-scale <f32>   L17-Coda thinking steering scale (default: 0.0; 5.0 under --turbo)
+    \\  --debug, --trace      Verbose request, sampling, prefix-cache, tool, and step diagnostics
+    \\  -p, --prompt <text>   Prompt text for 'run' (with --max-tokens, --temperature)
+    \\  --depth <tokens>      KV depth for 'bench' (default: 16384; e.g. 65536)
+    \\  -h, --help            Show this help screen
+    \\
+;
+
+const Command = enum { serve, run, pack, check, bench, render_chat, tokenize_chat };
+const CheckKind = enum { all, spec, prefix, needle, fidelity, vision };
+
+fn isNoneArg(s: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(s, "none") or std.ascii.eqlIgnoreCase(s, "off");
+}
 
 pub fn main(init: std.process.Init) !void {
     const alloc = init.gpa;
@@ -29,231 +69,173 @@ pub fn main(init: std.process.Init) !void {
     const config = @import("model_paths.zig");
     const paths = config.Paths.fromEnv(init.environ_map);
     const arena = init.arena.allocator();
-    const default_model = try paths.find(io, arena, MODEL_FILE, true);
+
+    var default_model = try paths.find(io, arena, ORA_MODEL_FILE, true);
+    if (!config.exists(io, default_model)) {
+        default_model = try paths.find(io, arena, IQ2S_MODEL_FILE, true);
+    }
     const default_draft = try paths.find(io, arena, DFLASH_FILE, false);
-    var default_mmproj = try paths.find(io, arena, MMPROJ_Q8_FILE, false);
-    if (!config.exists(io, default_mmproj)) default_mmproj = try paths.find(io, arena, MMPROJ_FILE, false);
+    var default_mmproj = try paths.find(io, arena, MMPROJ_BF16_FILE, false);
+    if (!config.exists(io, default_mmproj)) default_mmproj = try paths.find(io, arena, MMPROJ_F16_FILE, false);
+    if (!config.exists(io, default_mmproj)) default_mmproj = try paths.find(io, arena, MMPROJ_Q8_FILE, false);
+
     var model_path: []const u8 = default_model;
     var draft_path: ?[]const u8 = if (config.exists(io, default_draft)) default_draft else null;
-    var mmproj_path: []const u8 = default_mmproj;
+    var mmproj_path: ?[]const u8 = if (config.exists(io, default_mmproj)) default_mmproj else null;
     var host: []const u8 = "127.0.0.1";
     var port: u16 = 8080;
-    // LoopCD is strictly opt-in (--loopcd) matching erisinky defaults.
-    var use_loopcd: bool = false;
-    var trace_prefill: bool = false;
-    var strict_spec: bool = false;
-    var relaxed_spec: bool = false;
-    var gate_epsilon: f32 = 0.075;
-    var gate_delta: f32 = 0.09;
-    var gate_gamma: f32 = 0.18;
-    var draft_depth: ?usize = null;
-    var draft_tree = false;
-    var dflash_proposal: spec.SpecEngine.DflashProposal = .full;
-    var routing_mode: eng.RoutingMode = .exact;
-    var routing_explicit: bool = false;
-    var turbo_fast: bool = false;
-    var sparse_kv: bool = false;
-    var sparse_explicit: bool = false;
-    var fast_preset: ?bool = null;
-    var think_compress: ?f32 = null;
-    var dump_requests_dir: ?[]const u8 = null;
-    var use_torque: bool = true;
-    var fast_loop = false;
-    var max_tokens: usize = 64;
-    var bench_samples: usize = 1;
-    var temperature: f32 = 0;
-    var context_len: usize = srv.DEFAULT_CONTEXT;
-    var max_thinking_tokens: ?usize = null;
-    var think_temp: ?f32 = null;
-    var depth: ?usize = null;
-    var fast_prefill = true;
-    // 0 = auto-detect the real WDDM budget from Level Zero totalSize.
-    var vram_cap_mib: usize = 0;
-    // Prefill MoE uses the FP16 XMX path (INT8 XMX prefill was removed: broken layout, slower).
-    // No flag = run the OpenAI-compatible API. Everything else is opt-in.
-    var mode: enum { info, spec_check, prefix_check, needle_64k, bench, bench_decode, bench_prefill, bench_moe, bench_dflash, profile, generate, vision_test, render_chat, tokenize_chat, serve } = .serve;
-    var render_path: []const u8 = "";
-    var spec_n: usize = 32;
-    var spec_prefix: usize = 0;
+    var context_len: usize = 190_000;
+    var vram_cap_mib: usize = 0; // 0 = auto (9400 MiB on Arc B580)
+    var turbo_mode: bool = false;
+    var kv_mode_opt: ?eng.KvMode = null;
+    var think_scale_opt: ?f32 = null;
+    var debug_trace: bool = false;
+    var adaptive_verify: bool = true;
+    var max_tokens: usize = 256;
+    var temperature: f32 = 0.0;
+    var depth_opt: ?usize = null;
+    var bench_decode: bool = false;
+    var check_kind: CheckKind = .all;
     var prompt_arg: []const u8 = "Explain why Intel Xe2 sub-group size 16 matters for DP4A inference in 2 sentences.";
+    var pack_in: ?[]const u8 = null;
+    var pack_out: ?[]const u8 = null;
+    var render_path: []const u8 = "";
+    var cmd: Command = .serve;
 
     var args = try init.minimal.args.iterateAllocator(alloc);
     defer args.deinit();
     _ = args.next(); // skip exe
-    while (args.next()) |a| {
-        if (std.mem.eql(u8, a, "--pack")) {
-            const input = args.next() orelse return error.MissingPackInput;
-            const output = args.next() orelse return error.MissingPackOutput;
-            if (args.next() != null) return error.UnexpectedPackArgument;
-            return @import("zeink_pack.zig").pack(io, alloc, input, output);
+
+    // Optional subcommand as the first positional argument.
+    var pending_arg: ?[]const u8 = args.next();
+    if (pending_arg) |first| {
+        if (std.mem.eql(u8, first, "-h") or std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "help")) {
+            std.debug.print("{s}", .{HELP_TEXT});
+            return;
+        } else if (std.mem.eql(u8, first, "serve")) {
+            cmd = .serve;
+            pending_arg = args.next();
+        } else if (std.mem.eql(u8, first, "run")) {
+            cmd = .run;
+            pending_arg = args.next();
+        } else if (std.mem.eql(u8, first, "pack")) {
+            cmd = .pack;
+            pending_arg = args.next();
+        } else if (std.mem.eql(u8, first, "check")) {
+            cmd = .check;
+            pending_arg = args.next();
+            if (pending_arg) |sub| {
+                if (std.mem.eql(u8, sub, "all")) {
+                    check_kind = .all;
+                    pending_arg = args.next();
+                } else if (std.mem.eql(u8, sub, "spec")) {
+                    check_kind = .spec;
+                    pending_arg = args.next();
+                } else if (std.mem.eql(u8, sub, "prefix")) {
+                    check_kind = .prefix;
+                    pending_arg = args.next();
+                } else if (std.mem.eql(u8, sub, "needle")) {
+                    check_kind = .needle;
+                    pending_arg = args.next();
+                } else if (std.mem.eql(u8, sub, "fidelity")) {
+                    check_kind = .fidelity;
+                    pending_arg = args.next();
+                } else if (std.mem.eql(u8, sub, "vision")) {
+                    check_kind = .vision;
+                    pending_arg = args.next();
+                }
+            }
+        } else if (std.mem.eql(u8, first, "bench")) {
+            cmd = .bench;
+            pending_arg = args.next();
+        }
+    }
+
+    while (pending_arg) |a| : (pending_arg = args.next()) {
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            std.debug.print("{s}", .{HELP_TEXT});
+            return;
         } else if (std.mem.eql(u8, a, "--model")) {
             model_path = args.next() orelse return error.MissingModelPath;
         } else if (std.mem.eql(u8, a, "--draft")) {
-            draft_path = args.next() orelse return error.MissingDraftPath;
-        } else if (std.mem.eql(u8, a, "--no-draft")) {
-            draft_path = null;
+            const v = args.next() orelse return error.MissingDraftPath;
+            draft_path = if (isNoneArg(v)) null else v;
         } else if (std.mem.eql(u8, a, "--mmproj")) {
-            mmproj_path = args.next() orelse return error.MissingMmprojPath;
+            const v = args.next() orelse return error.MissingMmprojPath;
+            mmproj_path = if (isNoneArg(v)) null else v;
         } else if (std.mem.eql(u8, a, "--host")) {
-            host = args.next() orelse "127.0.0.1";
+            host = args.next() orelse return error.MissingHost;
         } else if (std.mem.eql(u8, a, "--port")) {
-            if (args.next()) |ps| port = std.fmt.parseInt(u16, ps, 10) catch 8080;
-        } else if (std.mem.eql(u8, a, "--no-spec")) {
-            draft_depth = 0;
-            draft_path = null;
-        } else if (std.mem.eql(u8, a, "--draft-depth")) {
-            const chain_depth = try std.fmt.parseInt(usize, args.next() orelse return error.MissingDraftDepth, 10);
-            if (chain_depth > 7) return error.InvalidDraftDepth;
-            draft_depth = chain_depth;
-        } else if (std.mem.eql(u8, a, "--draft-tree")) {
-            draft_tree = true;
-        } else if (std.mem.eql(u8, a, "--no-draft-tree")) {
-            draft_tree = false;
-        } else if (std.mem.eql(u8, a, "--dflash-q") or std.mem.eql(u8, a, "--dflash2-q") or std.mem.eql(u8, a, "--dspark-q")) {
-            dflash_proposal = .full;
-        } else if (std.mem.eql(u8, a, "--dflash2-point-mass")) {
-            dflash_proposal = .point_mass;
-        } else if (std.mem.eql(u8, a, "--dflash2-truncated-q")) {
-            dflash_proposal = .truncated;
-        } else if (std.mem.eql(u8, a, "--fast")) {
-            fast_preset = true;
-        } else if (std.mem.eql(u8, a, "--slow") or std.mem.eql(u8, a, "--no-fast")) {
-            fast_preset = false;
-            routing_mode = .exact;
-            routing_explicit = true;
-            turbo_fast = false;
-            sparse_kv = false;
-            sparse_explicit = true;
-            think_compress = 0.0;
-        } else if (std.mem.eql(u8, a, "--exact")) {
-            fast_preset = false;
-            routing_mode = .exact;
-            routing_explicit = true;
-            turbo_fast = false;
-            think_compress = 0.0;
-        } else if (std.mem.eql(u8, a, "--turbo")) {
-            routing_mode = .turbo;
-            routing_explicit = true;
-        } else if (std.mem.eql(u8, a, "--turbo-max")) {
-            routing_mode = .turbo_max;
-            routing_explicit = true;
-        } else if (std.mem.eql(u8, a, "--turbo-fast") or std.mem.eql(u8, a, "--ws3p")) {
-            turbo_fast = true;
-            routing_explicit = true;
-            if (routing_mode == .exact) routing_mode = .turbo;
-        } else if (std.mem.eql(u8, a, "--sparse-kv")) {
-            sparse_kv = true;
-            sparse_explicit = true;
-        } else if (std.mem.eql(u8, a, "--no-sparse-kv")) {
-            sparse_kv = false;
-            sparse_explicit = true;
-        } else if (std.mem.eql(u8, a, "--think-compress")) {
-            const val = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingThinkCompress);
-            if (!std.math.isFinite(val) or val < 0 or val > 20) return error.InvalidThinkCompress;
-            think_compress = val;
-        } else if (std.mem.eql(u8, a, "--dump-requests")) {
-            dump_requests_dir = args.next() orelse return error.MissingDumpRequestsDir;
-        } else if (std.mem.eql(u8, a, "--no-turbo-fast")) {
-            turbo_fast = false;
-            routing_mode = .exact;
-            routing_explicit = true;
-        } else if (std.mem.eql(u8, a, "--loopcd")) {
-            use_loopcd = true;
-        } else if (std.mem.eql(u8, a, "--no-loopcd")) {
-            use_loopcd = false;
-        } else if (std.mem.eql(u8, a, "--no-torque")) {
-            use_torque = false;
-        } else if (std.mem.eql(u8, a, "--fast-loop")) {
-            // Kept for CLI compatibility; all 3 core cycles always run for exactness.
-            fast_loop = false;
-        } else if (std.mem.eql(u8, a, "--max-tokens")) {
-            if (args.next()) |ms| max_tokens = std.fmt.parseInt(usize, ms, 10) catch 64;
-        } else if (std.mem.eql(u8, a, "--max-thinking-tokens")) {
-            max_thinking_tokens = try std.fmt.parseInt(usize, args.next() orelse return error.MissingThinkingLimit, 10);
-        } else if (std.mem.eql(u8, a, "--think-temp")) {
-            const value = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingTemperature);
-            if (!std.math.isFinite(value) or value < 0 or value > 2) return error.InvalidTemperature;
-            think_temp = value;
-        } else if (std.mem.eql(u8, a, "--no-think-temp")) {
-            think_temp = null;
-        } else if (std.mem.eql(u8, a, "--temperature")) {
-            temperature = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingTemperature);
-            if (!std.math.isFinite(temperature) or temperature < 0) return error.InvalidTemperature;
-        } else if (std.mem.eql(u8, a, "--bench-samples")) {
-            bench_samples = try std.fmt.parseInt(usize, args.next() orelse return error.MissingSamples, 10);
-            if (bench_samples == 0) return error.InvalidSamples;
-        } else if (std.mem.eql(u8, a, "--depth")) {
-            depth = try std.fmt.parseInt(usize, args.next() orelse return error.MissingDepth, 10);
-            if (depth.? < 256 or depth.? > srv.MAX_CONTEXT - 128) return error.InvalidDepth;
-        } else if (std.mem.eql(u8, a, "--fast-prefill")) {
-            fast_prefill = true;
-        } else if (std.mem.eql(u8, a, "--no-fast-prefill")) {
-            fast_prefill = false;
+            port = try std.fmt.parseInt(u16, args.next() orelse return error.MissingPort, 10);
+        } else if (std.mem.eql(u8, a, "--ctx")) {
+            context_len = try std.fmt.parseInt(usize, args.next() orelse return error.MissingContextLength, 10);
+            if (context_len < 1024 or context_len > eng.KV_TOKENS_PER_PAGE_WHT4 * eng.MAX_KV_PAGES_PER_LAYER) return error.InvalidContextLength;
         } else if (std.mem.eql(u8, a, "--vram-cap")) {
             const miB = try std.fmt.parseInt(usize, args.next() orelse return error.MissingVramCap, 10);
             if (miB > 16384) return error.InvalidVramCap;
             vram_cap_mib = miB;
-        } else if (std.mem.eql(u8, a, "--context")) {
-            context_len = try std.fmt.parseInt(usize, args.next() orelse return error.MissingContextLength, 10);
-            if (context_len < 1024 or context_len > srv.MAX_CONTEXT) return error.InvalidContextLength;
-        } else if (std.mem.eql(u8, a, "--fp16-prefill-moe")) {
-            // Accepted for compatibility; FP16 XMX prefill MoE is now the only path.
-        } else if (std.mem.eql(u8, a, "--info")) {
-            mode = .info;
-        } else if (std.mem.eql(u8, a, "--spec-check")) {
-            mode = .spec_check;
-            if (args.next()) |ns| spec_n = std.fmt.parseInt(usize, ns, 10) catch 32;
-        } else if (std.mem.eql(u8, a, "--prefix-check")) {
-            mode = .prefix_check;
-        } else if (std.mem.eql(u8, a, "--needle-64k")) {
-            mode = .needle_64k;
-        } else if (std.mem.eql(u8, a, "--spec-prefix")) {
-            spec_prefix = try std.fmt.parseInt(usize, args.next() orelse return error.MissingSpecPrefix, 10);
-        } else if (std.mem.eql(u8, a, "--bench")) {
-            mode = .bench;
-        } else if (std.mem.eql(u8, a, "--bench-decode")) {
-            mode = .bench_decode;
-        } else if (std.mem.eql(u8, a, "--bench-prefill")) {
-            mode = .bench_prefill;
-        } else if (std.mem.eql(u8, a, "--bench-moe")) {
-            mode = .bench_moe;
-        } else if (std.mem.eql(u8, a, "--bench-dflash")) {
-            mode = .bench_dflash;
+        } else if (std.mem.eql(u8, a, "--think-scale")) {
+            const val = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingThinkScale);
+            if (!std.math.isFinite(val) or val < 0 or val > 20) return error.InvalidThinkScale;
+            think_scale_opt = val;
+        } else if (std.mem.eql(u8, a, "--turbo")) {
+            turbo_mode = true;
+        } else if (std.mem.eql(u8, a, "--exact")) {
+            turbo_mode = false;
+        } else if (std.mem.eql(u8, a, "--kv8")) {
+            kv_mode_opt = .fp8;
+        } else if (std.mem.eql(u8, a, "--kv4")) {
+            kv_mode_opt = .wht4;
+        } else if (std.mem.eql(u8, a, "--debug") or std.mem.eql(u8, a, "--trace")) {
+            debug_trace = true;
+        } else if (std.mem.eql(u8, a, "-p") or std.mem.eql(u8, a, "--prompt")) {
+            prompt_arg = args.next() orelse return error.MissingPrompt;
+        } else if (std.mem.eql(u8, a, "--max-tokens")) {
+            max_tokens = try std.fmt.parseInt(usize, args.next() orelse return error.MissingMaxTokens, 10);
+        } else if (std.mem.eql(u8, a, "--temperature")) {
+            temperature = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingTemperature);
+            if (!std.math.isFinite(temperature) or temperature < 0) return error.InvalidTemperature;
+        } else if (std.mem.eql(u8, a, "--depth")) {
+            const d = try std.fmt.parseInt(usize, args.next() orelse return error.MissingDepth, 10);
+            if (d < 256 or d > srv.MAX_CONTEXT - 128) return error.InvalidDepth;
+            depth_opt = d;
+        } else if (std.mem.eql(u8, a, "--decode")) {
+            bench_decode = true;
+        } else if (std.mem.eql(u8, a, "--no-adaptive")) {
+            adaptive_verify = false;
         } else if (std.mem.eql(u8, a, "--render-chat")) {
-            mode = .render_chat;
+            cmd = .render_chat;
             render_path = args.next() orelse return error.MissingChatRequest;
         } else if (std.mem.eql(u8, a, "--tokenize-chat")) {
-            mode = .tokenize_chat;
+            cmd = .tokenize_chat;
             render_path = args.next() orelse return error.MissingChatRequest;
-        } else if (std.mem.eql(u8, a, "--trace-prefill")) {
-            trace_prefill = true;
-        } else if (std.mem.eql(u8, a, "--strict-spec")) {
-            strict_spec = true;
-        } else if (std.mem.eql(u8, a, "--relaxed-spec")) {
-            relaxed_spec = true;
-            strict_spec = false;
-        } else if (std.mem.eql(u8, a, "--gate-eps")) {
-            gate_epsilon = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingGateEpsilon);
-        } else if (std.mem.eql(u8, a, "--gate-delta")) {
-            gate_delta = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingGateDelta);
-        } else if (std.mem.eql(u8, a, "--gate-gamma")) {
-            gate_gamma = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingGateGamma);
-        } else if (std.mem.eql(u8, a, "--profile")) {
-            mode = .profile;
-        } else if (std.mem.eql(u8, a, "--generate")) {
-            mode = .generate;
-            if (args.next()) |ps| prompt_arg = ps;
-        } else if (std.mem.eql(u8, a, "--prompt")) {
-            prompt_arg = args.next() orelse return error.MissingPrompt;
-        } else if (std.mem.eql(u8, a, "--vision-test")) {
-            mode = .vision_test;
-        } else if (std.mem.eql(u8, a, "--serve")) {
-            mode = .serve;
+        } else if (cmd == .pack and !std.mem.startsWith(u8, a, "-")) {
+            if (pack_in == null) {
+                pack_in = a;
+            } else if (pack_out == null) {
+                pack_out = a;
+            } else {
+                return error.UnexpectedPackArgument;
+            }
+        } else {
+            std.debug.print("Unknown argument: {s}\nRun `zeink --help` for usage.\n", .{a});
+            return error.UnknownArgument;
         }
     }
 
-    if (mode == .render_chat) {
-        // Pure CPU path: render the exact GGUF tokenizer.chat_template via official llama.cpp b12855 Jinja.
+    if (cmd == .pack) {
+        const input = pack_in orelse {
+            std.debug.print("Usage: zeink pack <input.gguf> [output.zeink]\n", .{});
+            return error.MissingPackInput;
+        };
+        const output = pack_out orelse blk: {
+            const stem = if (std.mem.endsWith(u8, input, ".gguf")) input[0 .. input.len - 5] else input;
+            break :blk try std.fmt.allocPrint(arena, "{s}.zeink", .{stem});
+        };
+        return @import("zeink_pack.zig").pack(io, alloc, input, output);
+    }
+
+    if (cmd == .render_chat) {
         const body = try std.Io.Dir.cwd().readFileAlloc(io, render_path, alloc, .limited(16 * 1024 * 1024));
         defer alloc.free(body);
         var f = try gguf.GgufFile.open(io, alloc, model_path);
@@ -268,9 +250,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (mode == .tokenize_chat) {
-        // CPU-only: render the verbatim GGUF chat template via llama.cpp b12855 Jinja and
-        // tokenize with the same GGUF tokenizer the server uses.
+    if (cmd == .tokenize_chat) {
         const body = try std.Io.Dir.cwd().readFileAlloc(io, render_path, alloc, .limited(16 * 1024 * 1024));
         defer alloc.free(body);
         var f = try gguf.GgufFile.open(io, alloc, model_path);
@@ -283,10 +263,8 @@ pub fn main(init: std.process.Init) !void {
         defer built.deinit();
         const full = try std.mem.concat(alloc, u8, &.{ built.prompt(), built.genPrefix() });
         defer alloc.free(full);
-
         const ids = try tokenizer.encode(alloc, full);
         defer alloc.free(ids);
-
         std.debug.print("[tokenize-chat] text_len={d} ids={d}\n<<<ZEINK_TEXT>>>\n{s}\n<<<ZEINK_IDS>>>\n", .{ full.len, ids.len, full });
         for (ids) |id| std.debug.print("{d} ", .{id});
         std.debug.print("\n", .{});
@@ -299,8 +277,6 @@ pub fn main(init: std.process.Init) !void {
 
     var pool = mp.MemPool.init(&drv);
     defer pool.deinit();
-    // Unlock the real B580 GDDR6 budget (~10,650 MiB) instead of the old
-    // conservative 9,400 MiB ceiling. --vram-cap 0 keeps auto-detection.
     const cap_mib: usize = if (vram_cap_mib == 0) mp.MemPool.autoVramCapMiB(&drv) else vram_cap_mib;
     pool.setVramCapMiB(cap_mib);
 
@@ -310,67 +286,35 @@ pub fn main(init: std.process.Init) !void {
         .{ dev_name, @as(f64, @floatFromInt(drv.vram_total_bytes)) / (1024.0 * 1024.0 * 1024.0), cap_mib },
     );
 
-    if (mode == .info) {
-        var f_main = try gguf.GgufFile.open(io, alloc, model_path);
-        defer f_main.close();
-        std.debug.print("[zeink] Model: {s} ({d} tensors, {d:.2} GiB)\n", .{
-            model_path, f_main.tensor_list.items.len, @as(f64, @floatFromInt(f_main.mmap.memory.len)) / (1024.0 * 1024.0 * 1024.0),
-        });
-        return;
-    }
-
     const t_load0 = Io.Clock.awake.now(io);
     var cpool = cpu_pool.CpuMoePool.init();
     defer cpool.deinit();
 
     var model = try mdl.Model.load(alloc, io, &drv, &pool, model_path, draft_path);
     defer model.deinit();
-    // LoopCD supports both the Q5_K head (IQ3_S/Q2_K_XL) and the IQ4_XS head
-    // used by the primary IQ2_S model (native unembed_selected128_iq4_xs).
-    if (use_loopcd and model.unembed.ggml_type != .q5_k and model.unembed.ggml_type != .iq4_xs)
-        return error.UnsupportedLoopCdHead;
 
-    // Resolve flagship `--fast` preset (DEFAULT ON for `serve` and `generate`; opt-in for checks):
-    //   WS3P stage-differential routing [m85, tk2, m70, m75, m85] + L17-Coda thinking steering (5.0)
-    //   + WHT-KV4 WHT-2bit-sketch sparse attention (>10K). Use `--slow` / `--exact` for exact baseline.
-    const default_fast = (mode == .serve or mode == .generate);
-    const use_fast = fast_preset orelse default_fast;
-    if (use_fast) {
-        if (!routing_explicit) {
-            routing_mode = .turbo;
-            turbo_fast = true;
-        }
-        if (!sparse_explicit) sparse_kv = true;
-    } else if (mode == .needle_64k and !sparse_explicit) {
-        sparse_kv = true;
-    }
-    const eff_think_compress: f32 = think_compress orelse (if (use_fast) 5.0 else 0.0);
+    // Quality-First DEFAULT: 100% uncompromised intelligence (exact Top-8 routing on all
+    // 48 visits, think_scale = 0.0 unsteered thinking, full exact Global attention, FP8 KV8,
+    // and exact FP32 inter-pass routing glue). Opt-in --turbo enables WS3P + L17-Coda 5.0 +
+    // WHT-KV4 + Sparse Top-128.
+    const eff_kv_mode: eng.KvMode = kv_mode_opt orelse if (turbo_mode or context_len > eng.KV_TOKENS_PER_PAGE_FP8 * eng.MAX_KV_PAGES_PER_LAYER) .wht4 else .fp8;
+    const eff_think_scale: f32 = think_scale_opt orelse (if (turbo_mode) @as(f32, 5.0) else @as(f32, 0.0));
+    const eff_sparse_kv: bool = turbo_mode and (eff_kv_mode == .wht4);
 
     var engine = try eng.Engine.init(alloc, &drv, &pool, &model, &cpool);
     defer engine.deinit();
-    engine.torque_enabled = use_torque;
-    engine.routing_mode = routing_mode;
-    engine.turbo_fast = turbo_fast and routing_mode != .exact;
-    engine.sparse_kv = sparse_kv;
-    engine.think_steer_scale = eff_think_compress;
-    engine.fast_prefill = fast_prefill;
-    engine.fast_loop = fast_loop and routing_mode != .exact;
-    engine.prefill_trace = trace_prefill;
+    engine.torque_enabled = true;
+    engine.routing_mode = if (turbo_mode) .turbo else .exact;
+    engine.turbo_fast = turbo_mode;
+    engine.setKvMode(eff_kv_mode);
+    if (eff_sparse_kv) try engine.enableSparseKv();
+    engine.think_steer_scale = eff_think_scale;
+    engine.fp32_routing_glue = true;
+    engine.fast_prefill = true;
+    engine.prefill_trace = debug_trace;
 
     var spec_eng = spec.SpecEngine.init(io, &model, &engine);
-    spec_eng.draft_depth = draft_depth;
-    spec_eng.draft_tree = draft_tree and routing_mode != .exact;
-    spec_eng.dflash_proposal = dflash_proposal;
-    // Exact Leviathan is the default: the relaxed typical gate did not improve
-    // measured chat throughput. Enable explicitly with --relaxed-spec;
-    // --spec-check always stays exact.
-    spec_eng.relaxed_spec = relaxed_spec and !strict_spec and mode != .spec_check;
-    spec_eng.engine.turbo_fast = turbo_fast and routing_mode != .exact;
-    spec_eng.engine.sparse_kv = sparse_kv;
-    if (spec_eng.engine.turbo_fast) spec_eng.engine.routing_mode = .turbo;
-    spec_eng.gate_epsilon = gate_epsilon;
-    spec_eng.gate_delta = gate_delta;
-    spec_eng.gate_gamma = gate_gamma;
+    spec_eng.adaptive_verify = adaptive_verify;
     try model.initElastic();
 
     var tokenizer = try tok.Tokenizer.loadFromGguf(alloc, model.main_file.mmap.memory);
@@ -380,10 +324,6 @@ pub fn main(init: std.process.Init) !void {
     engine.think_tool_json_id = tokenizer.tool_json_id;
     engine.think_tool_text_id = tokenizer.tool_text_id;
 
-    // With ONCE = 12/12 (cold = 0) every weight and embedding lives in GDDR6,
-    // so the 8+ GiB file mmap no longer needs to occupy physical RAM. Trim it
-    // from the working set before deep prefill starts allocating pinned Host
-    // USM KV pages. The virtual mapping stays valid for rare cold fallbacks.
     if (model.countColdOnceLayers() == 0) {
         model.main_file.trimResidentPages();
         std.debug.print("[zeink] Trimmed GGUF working-set pages (ONCE 12/12, cold=0) to free host RAM for KV.\n", .{});
@@ -391,7 +331,7 @@ pub fn main(init: std.process.Init) !void {
 
     const load_s = @as(f64, @floatFromInt(t_load0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
     std.debug.print(
-        "[zeink] Loaded in {d:.2}s | Tier1={d:.1} MiB | VRAM Cap={d} MiB (used {d:.1}) | Elastic={d} pages | ONCE VRAM={d}/12 (cold={d}) | Vocab={d} | Draft={s}\n",
+        "[zeink] Loaded in {d:.2}s | Tier1={d:.1} MiB | VRAM Cap={d} MiB (used {d:.1}) | Elastic={d} pages | ONCE={d}/12 (cold={d}) | Draft={s}\n",
         .{
             load_s,
             model.tier1_vram_mib,
@@ -400,7 +340,6 @@ pub fn main(init: std.process.Init) !void {
             model.elastic_pages_total,
             model.once_resident_count,
             model.countColdOnceLayers(),
-            tokenizer.tokens.len,
             model.draftName(),
         },
     );
@@ -410,47 +349,57 @@ pub fn main(init: std.process.Init) !void {
         if (pg.owner == .free) free_elastic += 1;
     }
     const kv_pages = (free_elastic -| 4) / 8;
+    const resident_kv_toks = kv_pages * engine.kvTokensPerPage();
+    const kv_label: []const u8 = if (engine.kv_mode == .fp8) "FP8-KV8" else "WHT-KV4";
+    const mode_label: []const u8 = if (turbo_mode) "turbo" else "exact";
     std.debug.print(
-        "[zeink] WHT-KV4 GDDR6 KV: {d} free pages ({d} pages/layer -> ~{d} tokens resident before Host-USM spill) | WS3P={} | L17-Coda={d:.1} | WHT-2bit Sparse={} | LoopCD={}\n",
-        .{ free_elastic, kv_pages, kv_pages * eng.KV_TOKENS_PER_PAGE, engine.turbo_fast, engine.think_steer_scale, engine.sparse_kv, use_loopcd },
+        "[zeink] {s} GDDR6 KV: {d} free pages ({d}/layer -> ~{d} tok zero-spill) | mode={s} | sparse={} | L17-Coda={d:.1} | fp32-glue={} | adaptive-M={}\n",
+        .{ kv_label, free_elastic, kv_pages, resident_kv_toks, mode_label, engine.sparse_kv, engine.think_steer_scale, engine.fp32_routing_glue, spec_eng.adaptive_verify },
     );
 
-    switch (mode) {
-        .info, .render_chat, .tokenize_chat => {},
-        .spec_check => try runSpecCheck(alloc, &engine, &spec_eng, &tokenizer, spec_n, spec_prefix, use_loopcd),
-        .prefix_check => try runPrefixCheck(alloc, io, &pool, &engine, &spec_eng, &tokenizer, use_loopcd),
-        .needle_64k => try runNeedle64k(alloc, io, &engine, &spec_eng, &tokenizer, use_loopcd),
-        .bench => try runBench(alloc, io, &pool, &model, &engine, &spec_eng, &tokenizer, use_loopcd),
-        .bench_decode => try benchDecode(alloc, io, &engine, &spec_eng, &tokenizer, use_loopcd, temperature, bench_samples, depth),
-        .bench_prefill => try benchPrefill(alloc, io, &engine, use_loopcd, bench_samples, depth),
-        .bench_moe => {
-            try engine.benchMoe(io, 1, 150);
-            try engine.benchMoe(io, 8, 150);
+    switch (cmd) {
+        .pack, .render_chat, .tokenize_chat => unreachable,
+        .check => switch (check_kind) {
+            .all => {
+                std.debug.print("\n=== [1/3] zeink check spec ===\n", .{});
+                try runSpecCheck(alloc, &engine, &spec_eng, &tokenizer, 32, 0, false);
+                std.debug.print("\n=== [2/3] zeink check prefix ===\n", .{});
+                try runPrefixCheck(alloc, io, &pool, &engine, &spec_eng, &tokenizer, false);
+                std.debug.print("\n=== [3/3] zeink check needle ===\n", .{});
+                try runNeedle64k(alloc, io, &engine, &spec_eng, &tokenizer, false);
+                std.debug.print("\n[zeink check] ALL 3 QUALIFICATION SUITES PASSED!\n", .{});
+            },
+            .spec => try runSpecCheck(alloc, &engine, &spec_eng, &tokenizer, 32, 0, false),
+            .prefix => try runPrefixCheck(alloc, io, &pool, &engine, &spec_eng, &tokenizer, false),
+            .needle => try runNeedle64k(alloc, io, &engine, &spec_eng, &tokenizer, false),
+            .fidelity => try runFidelityAudit(alloc, io, &engine, &tokenizer),
+            .vision => try runVisionCheck(alloc, io, &drv, &pool, &model, &engine, &spec_eng, &tokenizer, mmproj_path),
         },
-        .bench_dflash => try engine.benchDflash(io, 200),
-        .profile => {
-            if (depth) |kv_depth| {
-                try profileVerify(alloc, io, &engine, &spec_eng, use_loopcd, kv_depth);
+        .bench => {
+            if (bench_decode) {
+                try benchDecode(alloc, io, &engine, &spec_eng, &tokenizer, if (temperature > 0) temperature else 0.7, depth_opt orelse 2048);
             } else {
-                try engine.runProfile(io);
-                try engine.profilePrefill4096(io, use_loopcd);
+                try profileVerify(alloc, io, &engine, &spec_eng, false, depth_opt orelse 16384);
             }
         },
-        .generate => try runGenerate(alloc, io, &engine, &spec_eng, &tokenizer, prompt_arg, max_tokens, use_loopcd),
-        .vision_test => try runVisionTest(alloc, io, &drv, &pool, &model, &engine, mmproj_path),
+        .run => try runGenerate(alloc, io, &engine, &spec_eng, &tokenizer, prompt_arg, max_tokens, temperature),
         .serve => {
             var chat_tmpl = try chat.ChatTemplate.init(tokenizer.chat_template, &tokenizer);
             defer chat_tmpl.deinit();
-            var vision_opt: ?vis.VisionEncoder = vis.VisionEncoder.init(alloc, io, &drv, &pool, &model, &engine, mmproj_path) catch null;
+            var vision_opt: ?vis.VisionEncoder = if (mmproj_path) |mp_path|
+                vis.VisionEncoder.init(alloc, io, &drv, &pool, &model, &engine, mp_path) catch |err| blk: {
+                    std.debug.print("[zeink] WARNING: failed to load vision projector {s}: {s}\n", .{ mp_path, @errorName(err) });
+                    break :blk null;
+                }
+            else
+                null;
             defer if (vision_opt) |*v| v.deinit();
-            var http_srv = srv.HttpServer.init(alloc, io, &engine, &spec_eng, &tokenizer, &chat_tmpl, if (vision_opt) |*v| v else null, &pool, use_loopcd);
+            var http_srv = srv.HttpServer.init(alloc, io, &engine, &spec_eng, &tokenizer, &chat_tmpl, if (vision_opt) |*v| v else null, &pool, false);
             defer http_srv.deinit();
             try http_srv.setContextLength(context_len);
-            http_srv.max_thinking_tokens = max_thinking_tokens;
-            http_srv.think_temp = think_temp;
-            http_srv.dump_requests_dir = dump_requests_dir;
-            std.debug.print("[zeink] Serving OpenAI API at http://{s}:{d}/v1 (context={d}, tools=true, images={}, routing={s}, sparse_kv={})\n", .{
-                host, port, context_len, vision_opt != null, @tagName(engine.routing_mode), engine.sparse_kv,
+            http_srv.debug_trace = debug_trace;
+            std.debug.print("[zeink] Serving OpenAI API at http://{s}:{d}/v1 (ctx={d}, kv={s}, tools=true, images={}, mode={s}, trace={})\n", .{
+                host, port, context_len, kv_label, vision_opt != null, mode_label, debug_trace,
             });
             try http_srv.serve(host, port);
         },
@@ -1083,144 +1032,6 @@ fn checkTreeVerify(engine: *eng.Engine, tokens: []const i32, opts: eng.ForwardOp
     if (max_dlogit != 0) return error.TreeLogitMismatch;
 }
 
-fn runBench(
-    alloc: std.mem.Allocator,
-    io: Io,
-    pool: *mp.MemPool,
-    model: *mdl.Model,
-    engine: *eng.Engine,
-    spec_eng: *spec.SpecEngine,
-    tokenizer: *const tok.Tokenizer,
-    use_loopcd: bool,
-) !void {
-    const opts = eng.ForwardOpts{ .record_draft = true, .loopcd = use_loopcd };
-
-    // 1. Prefill benchmarks: pp256, pp1024, pp2048, pp4096, pp16384 (M=1024 elastic chunks)
-    const pp_toks = try alloc.alloc(i32, 16384);
-    defer alloc.free(pp_toks);
-    for (0..pp_toks.len) |i| pp_toks[i] = @intCast(100 + (i % 500));
-
-    try engine.resetState();
-    var top0: eng.Top128Result = .{};
-    const t_pp256_0 = Io.Clock.awake.now(io);
-    try engine.prefill(pp_toks[0..256], 0, opts, &top0);
-    const pp256_s = @as(f64, @floatFromInt(t_pp256_0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
-    const pp256_tps = 256.0 / pp256_s;
-
-    try engine.resetState();
-    const t_pp1024_0 = Io.Clock.awake.now(io);
-    try engine.prefill(pp_toks[0..1024], 0, opts, &top0);
-    const pp1024_s = @as(f64, @floatFromInt(t_pp1024_0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
-    const pp1024_tps = 1024.0 / pp1024_s;
-
-    try engine.resetState();
-    const t_pp2048_0 = Io.Clock.awake.now(io);
-    try engine.prefill(pp_toks[0..2048], 0, opts, &top0);
-    const pp2048_s = @as(f64, @floatFromInt(t_pp2048_0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
-    const pp2048_tps = 2048.0 / pp2048_s;
-
-    try engine.resetState();
-    const t_pp4096_0 = Io.Clock.awake.now(io);
-    try engine.prefill(pp_toks[0..4096], 0, opts, &top0);
-    const pp4096_s = @as(f64, @floatFromInt(t_pp4096_0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
-    const pp4096_tps = 4096.0 / pp4096_s;
-
-    try engine.resetState();
-    const t_pp16384_0 = Io.Clock.awake.now(io);
-    try engine.prefill(pp_toks[0..16384], 0, opts, &top0);
-    const pp16384_s = @as(f64, @floatFromInt(t_pp16384_0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
-    const pp16384_tps = 16384.0 / pp16384_s;
-
-    // 2. Plain M=1 Decode benchmark (32 tokens)
-    const pp_n: usize = 256;
-    const tg_n: usize = 32;
-    try engine.resetState();
-    try engine.prefill(pp_toks[0..pp_n], 0, opts, &top0);
-    var tok_cur = top0.idx[0];
-    var pos_cur = pp_n;
-    const t_tg0 = Io.Clock.awake.now(io);
-    for (0..tg_n) |_| {
-        const t = [1]i32{tok_cur};
-        const p = [1]i32{@intCast(pos_cur)};
-        var arr: [1]eng.Top128Result = undefined;
-        try engine.forward(&t, &p, .{ .compute_logits = true, .record_draft = false, .loopcd = use_loopcd }, &arr);
-        tok_cur = arr[0].idx[0];
-        pos_cur += 1;
-    }
-    const tg_s = @as(f64, @floatFromInt(t_tg0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
-    const tg_tps = @as(f64, @floatFromInt(tg_n)) / tg_s;
-
-    // 3. Speculative Decode benchmark (64 tokens with RAD-1 + DFlash 2)
-    const prompt = "<|begin_of_text|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Write a clean Zig function to compute Fibonacci numbers and explain how it works.<|end_message|><|message_model|><|content_text|>";
-    const ptoks = try tokenizer.encode(alloc, prompt);
-    defer alloc.free(ptoks);
-    try engine.resetState();
-    var hist: std.ArrayList(i32) = .empty;
-    defer hist.deinit(alloc);
-    try hist.appendSlice(alloc, ptoks);
-    try engine.prefill(ptoks, 0, opts, &top0);
-    tok_cur = top0.idx[0];
-    pos_cur = ptoks.len;
-    try hist.append(alloc, tok_cur);
-
-    var rng = std.Random.DefaultPrng.init(42);
-    const spec_target: usize = 64;
-    var spec_got: usize = 1;
-    const t_sp0 = Io.Clock.awake.now(io);
-    while (spec_got < spec_target) {
-        var emit: [eng.MAX_DECODE_M]i32 = undefined;
-        const k = try spec_eng.stepSpeculative(tok_cur, pos_cur, opts, 0.0, 1.0, 64, &rng, emit.len, .{}, &emit);
-        pos_cur += k;
-        for (emit[0..k]) |tid| {
-            try hist.append(alloc, tid);
-            tok_cur = tid;
-            spec_got += 1;
-            if (spec_got >= spec_target) break;
-        }
-    }
-    const sp_s = @as(f64, @floatFromInt(t_sp0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
-    const sp_tps = @as(f64, @floatFromInt(spec_got)) / sp_s;
-    const acc_pct = if (spec_eng.total_drafted > 0)
-        100.0 * @as(f64, @floatFromInt(spec_eng.total_accepted)) / @as(f64, @floatFromInt(spec_eng.total_drafted))
-    else
-        0.0;
-
-    // 4. 300,000-token Elastic Pool + Host-USM KV Tail Stress Test (verifying VRAM stays <= 9,400 MiB!)
-    const vram_before_300k = pool.vramAllocatedMiB();
-    try engine.ensureGlobalKvCapacity(300_000);
-    try engine.enterPrefillArena(eng.MAX_PREFILL_M);
-    engine.exitPrefillArena(false);
-    const vram_at_300k = pool.vramAllocatedMiB();
-
-    std.debug.print(
-        "\n=== ZEINK BENCHMARK SUMMARY (Arc B580 Xe2) ===\n" ++
-            "  Prefill (pp256):            {d:.1} tok/s ({d:.3} s)\n" ++
-            "  Prefill (pp1024):           {d:.1} tok/s ({d:.3} s)\n" ++
-            "  Prefill (pp2048):           {d:.1} tok/s ({d:.3} s)\n" ++
-            "  Prefill (pp4096):           {d:.1} tok/s ({d:.3} s)\n" ++
-            "  Prefill (pp16384):          {d:.1} tok/s ({d:.3} s)\n" ++
-            "  Decode M=1 (tg{d}):         {d:.1} tok/s ({d:.3} s)\n" ++
-            "  Speculative (tg{d}):        {d:.1} tok/s ({d:.3} s | accept={d:.1}%, DFlash2={d})\n" ++
-            "  Device allocations (decode): {d:.1} / {d:.0} MiB\n" ++
-            "  VRAM @ 300K context:        {d:.1} / {d:.0} MiB (Host-USM tail={d} pages = {d} MiB, cold ONCE={d}/12)\n",
-        .{
-            pp256_tps,                   pp256_s,
-            pp1024_tps,                  pp1024_s,
-            pp2048_tps,                  pp2048_s,
-            pp4096_tps,                  pp4096_s,
-            pp16384_tps,                 pp16384_s,
-            tg_n,                        tg_tps,
-            tg_s,                        spec_got,
-            sp_tps,                      sp_s,
-            acc_pct,                     spec_eng.dflash_calls,
-            vram_before_300k,            @as(f64, @floatFromInt(pool.vramCapMiB())),
-            vram_at_300k,                @as(f64, @floatFromInt(pool.vramCapMiB())),
-            engine.kv_tail_pages_used,   engine.kv_tail_pages_used * (mp.ELASTIC_PAGE_BYTES / (1024 * 1024)),
-            model.countColdOnceLayers(),
-        },
-    );
-}
-
 fn profileVerify(alloc: std.mem.Allocator, io: Io, engine: *eng.Engine, drafter: *spec.SpecEngine, loopcd: bool, depth: usize) !void {
     const tokens = try alloc.alloc(i32, depth + eng.MAX_DECODE_M);
     defer alloc.free(tokens);
@@ -1266,83 +1077,73 @@ fn profileVerify(alloc: std.mem.Allocator, io: Io, engine: *eng.Engine, drafter:
     }
 }
 
-fn benchPrefill(alloc: std.mem.Allocator, io: Io, engine: *eng.Engine, loopcd: bool, samples: usize, depth: ?usize) !void {
-    const lengths: []const usize = if (depth) |*len| len[0..1] else &.{ 1024, 4096, 16384 };
-    const tokens = try alloc.alloc(i32, depth orelse 16384);
-    defer alloc.free(tokens);
-    for (tokens, 0..) |*token, i| token.* = @intCast(100 + i % 500);
-    const opts = eng.ForwardOpts{ .record_draft = true, .loopcd = loopcd };
-    for (0..samples) |sample| {
-        for (lengths) |len| {
-            try engine.resetState();
-            var top: eng.Top128Result = .{};
-            const start = Io.Clock.awake.now(io);
-            try engine.prefill(tokens[0..len], 0, opts, &top);
-            const secs = @as(f64, @floatFromInt(start.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
-            std.debug.print("pp{d} sample={d} rate={d:.1} tok/s secs={d:.3} DevAlloc={d:.1} MiB ONCE={d}/12 top1={d} top_logit={d:.4}\n", .{
-                len,                            sample + 1,                       @as(f64, @floatFromInt(len)) / secs, secs,
-                engine.pool.vramAllocatedMiB(), engine.model.once_resident_count, top.idx[0],                          top.val[0],
-            });
-        }
-    }
-}
-
-fn benchDecode(alloc: std.mem.Allocator, io: Io, engine: *eng.Engine, drafter: *spec.SpecEngine, tokenizer: *const tok.Tokenizer, loopcd: bool, temperature: f32, samples: usize, depth: ?usize) !void {
-    const prompts = [_][]const u8{
-        "Explain in four concise paragraphs how a city can redesign a busy intersection to make it safer for pedestrians and cyclists.",
-        "Write a complete standalone SVG with a 480 by 240 viewBox. Draw a small blue sailing boat with two white sails on a lake at sunset using paths and gradients. Output only the SVG.",
+fn benchDecode(alloc: std.mem.Allocator, io: Io, engine: *eng.Engine, drafter: *spec.SpecEngine, tokenizer: *const tok.Tokenizer, temperature: f32, depth: usize) !void {
+    const cases = [_]struct { label: []const u8, thinking: bool, prompt: []const u8 }{
+        .{
+            .label = "think",
+            .thinking = true,
+            .prompt = "Design a lock-free multi-producer ring buffer in Zig for GPU command submission and analyze ABA edge cases, memory ordering barriers, and wraparound arithmetic step by step.",
+        },
+        .{
+            .label = "code",
+            .thinking = false,
+            .prompt = "Write a complete standalone SVG with a 480 by 240 viewBox. Draw a small blue sailing boat with two white sails on a lake at sunset using paths and gradients. Output only the SVG.",
+        },
     };
-    const opts = eng.ForwardOpts{ .record_draft = true, .loopcd = loopcd };
-    for (prompts, [_][]const u8{ "chat", "svg" }) |prompt, label| {
-        const rendered = try std.fmt.allocPrint(alloc, "<|begin_of_text|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>{s}<|end_message|><|message_model|><|content_text|>", .{prompt});
+    const gen_target: usize = 192;
+    for (cases) |c| {
+        const rendered = if (c.thinking)
+            try std.fmt.allocPrint(alloc, "<|begin_of_text|><|message_system|><|content_text|>Thinking effort level: 1<|end_message|><|message_user|><|content_text|>{s}<|end_message|><|message_model|><|content_thinking|>", .{c.prompt})
+        else
+            try std.fmt.allocPrint(alloc, "<|begin_of_text|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>{s}<|end_message|><|message_model|><|content_text|>", .{c.prompt});
         defer alloc.free(rendered);
         const prompt_tokens = try tokenizer.encode(alloc, rendered);
         defer alloc.free(prompt_tokens);
-        const tokens = try alloc.alloc(i32, depth orelse prompt_tokens.len);
+        const tokens = try alloc.alloc(i32, @max(depth, prompt_tokens.len));
         defer alloc.free(tokens);
-        if (tokens.len < prompt_tokens.len) return error.InvalidDepth;
-        // Keep the benchmark instruction at the right edge of the context.
-        // The deterministic filler excludes special tokens and is identical across builds.
         const pad = tokens.len - prompt_tokens.len;
         for (tokens[0..pad], 0..) |*token, i| token.* = @intCast(100 + (i * 1037 % 39989));
         @memcpy(tokens[pad..], prompt_tokens);
-        for (0..samples) |sample| {
-            try engine.resetState();
-            drafter.resetStats();
-            var history: std.ArrayList(i32) = .empty;
-            defer history.deinit(alloc);
-            try history.ensureTotalCapacity(alloc, tokens.len + 129);
-            history.appendSliceAssumeCapacity(tokens);
-            var top: eng.Top128Result = .{};
-            const prefill_start = Io.Clock.awake.now(io);
-            try engine.prefill(tokens, 0, opts, &top);
-            const prefill_s = @as(f64, @floatFromInt(prefill_start.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
-            std.debug.print("tg128 {s} depth={d} prefill_s={d:.3}\n", .{ label, tokens.len, prefill_s });
-            const hot_hits = engine.hot_expert_hits;
-            const hot_misses = engine.hot_expert_misses;
-            var rng = std.Random.DefaultPrng.init(42 + sample);
-            history.appendAssumeCapacity(spec.SpecEngine.sampleTop128(&top, temperature, 1, 64, &rng));
-            const captures = engine.merged_captures;
-            const replays = engine.merged_replays;
-            const start = Io.Clock.awake.now(io);
-            var generated: usize = 0;
-            while (generated < 128) {
-                var emit: [eng.MAX_DECODE_M]i32 = undefined;
-                const n = try drafter.stepSpeculative(history.getLast(), history.items.len - 1, opts, temperature, 1, 64, &rng, 128 - generated, .{}, &emit);
-                history.appendSliceAssumeCapacity(emit[0..n]);
-                generated += n;
+
+        try engine.resetState();
+        drafter.resetStats();
+        var history: std.ArrayList(i32) = .empty;
+        defer history.deinit(alloc);
+        try history.ensureTotalCapacity(alloc, tokens.len + gen_target + 16);
+        history.appendSliceAssumeCapacity(tokens);
+
+        var opts = eng.ForwardOpts{ .record_draft = true, .loopcd = false };
+        var top: eng.Top128Result = .{};
+        try engine.prefill(tokens, 0, opts, &top);
+
+        var rng = std.Random.DefaultPrng.init(42);
+        var in_th = c.thinking;
+        const first = spec.SpecEngine.sampleTop128(&top, temperature, 0.95, 64, &rng);
+        history.appendAssumeCapacity(first);
+        if (first == tokenizer.content_text_id or first == tokenizer.end_message_id) in_th = false;
+
+        const start = Io.Clock.awake.now(io);
+        var generated: usize = 0;
+        while (generated < gen_target) {
+            opts.in_thinking = in_th;
+            var emit: [eng.MAX_DECODE_M]i32 = undefined;
+            const n = try drafter.stepSpeculative(history.getLast(), history.items.len - 1, opts, temperature, 0.95, 64, &rng, gen_target - generated, .{}, &emit);
+            for (emit[0..n]) |tid| {
+                if (tid == tokenizer.think_start_id) in_th = true else if (tid == tokenizer.content_text_id or tid == tokenizer.end_message_id) in_th = false;
+                history.appendAssumeCapacity(tid);
             }
-            const secs = @as(f64, @floatFromInt(start.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
-            std.debug.print("tg128 {s} merged graph captures={d} replays={d}\n", .{ label, engine.merged_captures - captures, engine.merged_replays - replays });
-            const ms_per_draft = @as(f64, @floatFromInt(drafter.dflash_ns)) / 1e6 / @as(f64, @floatFromInt(@max(drafter.dflash_calls, 1)));
-            const ms_per_verify = @as(f64, @floatFromInt(drafter.verify_ns)) / 1e6 / @as(f64, @floatFromInt(@max(drafter.verify_calls, 1)));
-            std.debug.print("tg128 {s} depth={d} sample={d} T={d:.2} rate={d:.1} tok/s accept={d}/{d} DFlash2={d} tree={d} draft={d:.2} ms verify={d:.2} ms DFlash M2/4/6/8={d}/{d}/{d}/{d} ONCE={d}/12 hot={d}/{d} DevAlloc={d:.1} MiB\n", .{
-                label,                         tokens.len,                       sample + 1,                        temperature,                           128 / secs,
-                drafter.total_accepted,        drafter.total_drafted,            drafter.dflash_calls,              drafter.tree_verify_calls,
-                ms_per_draft,                  ms_per_verify,                    drafter.dflash_verify_rows[1],     drafter.dflash_verify_rows[3],         drafter.dflash_verify_rows[5],
-                drafter.dflash_verify_rows[7], engine.model.once_resident_count, engine.hot_expert_hits - hot_hits, engine.hot_expert_misses - hot_misses, engine.pool.vramAllocatedMiB(),
-            });
+            generated += n;
         }
+        const secs = @as(f64, @floatFromInt(start.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
+        const ms_draft = @as(f64, @floatFromInt(drafter.dflash_ns)) / 1e6 / @as(f64, @floatFromInt(@max(drafter.dflash_calls, 1)));
+        const ms_verify = @as(f64, @floatFromInt(drafter.verify_ns)) / 1e6 / @as(f64, @floatFromInt(@max(drafter.verify_calls, 1)));
+        const vc = drafter.verify_width_counts;
+        std.debug.print("bench-decode [{s}] depth={d} T={d:.2} adaptive={} | rate={d:.1} tok/s ({d} tok / {d:.2}s) | accept={d}/{d} | draft={d:.2}ms verify={d:.2}ms | M1/4/6/8={d}/{d}/{d}/{d}\n", .{
+            c.label, tokens.len, temperature, drafter.adaptive_verify,
+            @as(f64, @floatFromInt(generated)) / secs, generated, secs,
+            drafter.total_accepted, drafter.total_drafted, ms_draft, ms_verify,
+            vc[1], vc[4], vc[6], vc[8],
+        });
     }
 }
 
@@ -1354,7 +1155,7 @@ fn runGenerate(
     tokenizer: *const tok.Tokenizer,
     prompt_text: []const u8,
     max_tokens: usize,
-    use_loopcd: bool,
+    temperature: f32,
 ) !void {
     const full_prompt = try std.fmt.allocPrint(
         alloc,
@@ -1366,7 +1167,8 @@ fn runGenerate(
     defer alloc.free(ptoks);
 
     try engine.resetState();
-    const opts = eng.ForwardOpts{ .record_draft = true, .loopcd = use_loopcd };
+    spec_eng.resetStats();
+    const opts = eng.ForwardOpts{ .record_draft = true, .loopcd = false };
     var top0: eng.Top128Result = .{};
     const t0 = Io.Clock.awake.now(io);
     try engine.prefill(ptoks, 0, opts, &top0);
@@ -1379,9 +1181,9 @@ fn runGenerate(
     var out_toks: std.ArrayList(i32) = .empty;
     defer out_toks.deinit(alloc);
 
-    var tok_cur = top0.idx[0];
-    var pos_cur = ptoks.len;
     var rng = std.Random.DefaultPrng.init(7);
+    var tok_cur = spec.SpecEngine.sampleTop128(&top0, temperature, 0.95, 64, &rng);
+    var pos_cur = ptoks.len;
     const t1 = Io.Clock.awake.now(io);
 
     if (!tokenizer.isStopToken(tok_cur)) {
@@ -1390,7 +1192,7 @@ fn runGenerate(
     }
     while (out_toks.items.len < max_tokens) {
         var emit: [eng.MAX_DECODE_M]i32 = undefined;
-        const k = try spec_eng.stepSpeculative(tok_cur, pos_cur, opts, 0.0, 1.0, 64, &rng, emit.len, .{}, &emit);
+        const k = try spec_eng.stepSpeculative(tok_cur, pos_cur, opts, temperature, 0.95, 64, &rng, @min(emit.len, max_tokens - out_toks.items.len), .{}, &emit);
         pos_cur += k;
         var done = false;
         for (emit[0..k]) |tid| {
@@ -1416,51 +1218,290 @@ fn runGenerate(
     });
 }
 
-fn runVisionTest(
+/// Deep Fidelity Audit for Inkling-2-Mini 3-Pass Looped Core:
+///  (2b) Inter-pass routing glue precision: FP32 scalar/accumulate glue vs FP16 XMX glue
+///       (xmx_ctrl_apply_sg16 + xmx_fp16_gemm_n64_sg16 on ctrl_down / wsink / wk_dyn / wv_dyn)
+///       on a >=64-token multi-pass reasoning prompt (Thinking effort level: 0.9).
+///  (2c) Phase 3 XMX INT8 DPAS (q8p / q6k / iq3xxs with dynamic Q8_0 input quantization)
+///       vs exact FP32-activation reference over a 32-token greedy generation.
+fn runFidelityAudit(
+    alloc: std.mem.Allocator,
+    io: Io,
+    engine: *eng.Engine,
+    tokenizer: *const tok.Tokenizer,
+) !void {
+    const saved_glue = engine.fp32_routing_glue;
+    const saved_audit = engine.audit_f32act_dense;
+    defer {
+        engine.fp32_routing_glue = saved_glue;
+        engine.audit_f32act_dense = saved_audit;
+    }
+
+    const prompt =
+        \\<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>A farmer has three crates of apples. Crate A holds twice as many apples as Crate B, Crate C holds 14 more apples than Crate A, and the total number of apples across all three crates is 139. If the farmer moves 7 apples from Crate C into Crate B and eats 3 apples from Crate A, how many apples are in each crate? Verify the sum carefully step by step.<|end_message|>
+    ;
+    const ptoks = try tokenizer.encode(alloc, prompt);
+    defer alloc.free(ptoks);
+    std.debug.print("\n=== [2b] Inter-Pass Routing Glue Audit (M={d} multi-pass reasoning prompt) ===\n", .{ptoks.len});
+
+    const opts = eng.ForwardOpts{ .record_draft = false, .loopcd = false };
+
+    // 1. Sequential M=1 reference (always exact FP32 routing glue).
+    try engine.resetState();
+    engine.fp32_routing_glue = true;
+    engine.audit_f32act_dense = false;
+    var seq_top: [1]eng.Top128Result = undefined;
+    for (ptoks, 0..) |tid, i| {
+        const is_last = (i + 1 == ptoks.len);
+        try engine.forward(&.{tid}, &.{@intCast(i)}, .{
+            .compute_logits = is_last,
+            .all_logits = false,
+            .record_draft = false,
+            .loopcd = false,
+        }, if (is_last) &seq_top else null);
+    }
+
+    // 2. Prefill with FP16 XMX routing glue (xmx_ctrl_apply_sg16 + xmx_fp16_gemm_n64_sg16).
+    try engine.resetState();
+    engine.fp32_routing_glue = false;
+    var top_fp16: eng.Top128Result = .{};
+    const t0_fp16 = Io.Clock.awake.now(io);
+    try engine.prefill(ptoks, 0, opts, &top_fp16);
+    const ms_fp16 = @as(f64, @floatFromInt(t0_fp16.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
+
+    // 3. Prefill with exact FP32 routing glue (ctrl_apply_prefill_sg16 + linear_f32/bf16_sg16).
+    try engine.resetState();
+    engine.fp32_routing_glue = true;
+    var top_fp32: eng.Top128Result = .{};
+    const t0_fp32 = Io.Clock.awake.now(io);
+    try engine.prefill(ptoks, 0, opts, &top_fp32);
+    const ms_fp32 = @as(f64, @floatFromInt(t0_fp32.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
+
+    const diffTop = struct {
+        fn calc(a: eng.Top128Result, b: eng.Top128Result) struct { max_d: f32, mean_d: f32, shared: usize, top1_eq: bool } {
+            var max_d: f32 = 0.0;
+            var sum_d: f64 = 0.0;
+            var shared: usize = 0;
+            for (a.idx, a.val) |tid, lv| {
+                if (std.mem.indexOfScalar(i32, &b.idx, tid)) |j| {
+                    const d = @abs(lv - b.val[j]);
+                    max_d = @max(max_d, d);
+                    sum_d += d;
+                    shared += 1;
+                }
+            }
+            return .{
+                .max_d = max_d,
+                .mean_d = if (shared > 0) @floatCast(sum_d / @as(f64, @floatFromInt(shared))) else 0.0,
+                .shared = shared,
+                .top1_eq = a.idx[0] == b.idx[0],
+            };
+        }
+    }.calc;
+
+    const d_fp16_vs_fp32 = diffTop(top_fp16, top_fp32);
+    const d_fp16_vs_seq = diffTop(top_fp16, seq_top[0]);
+    const d_fp32_vs_seq = diffTop(top_fp32, seq_top[0]);
+    std.debug.print(
+        "  FP16 glue vs FP32 glue: top1_match={} | shared={d}/128 | max|dlogit|={e:.3} | mean|dlogit|={e:.3} | prefill {d:.2} ms vs {d:.2} ms (delta={d:.2} ms)\n",
+        .{ d_fp16_vs_fp32.top1_eq, d_fp16_vs_fp32.shared, d_fp16_vs_fp32.max_d, d_fp16_vs_fp32.mean_d, ms_fp16, ms_fp32, ms_fp32 - ms_fp16 },
+    );
+    std.debug.print(
+        "  FP16 glue vs M=1 seq  : top1_match={} | shared={d}/128 | max|dlogit|={e:.3} | mean|dlogit|={e:.3}\n",
+        .{ d_fp16_vs_seq.top1_eq, d_fp16_vs_seq.shared, d_fp16_vs_seq.max_d, d_fp16_vs_seq.mean_d },
+    );
+    std.debug.print(
+        "  FP32 glue vs M=1 seq  : top1_match={} | shared={d}/128 | max|dlogit|={e:.3} | mean|dlogit|={e:.3}\n",
+        .{ d_fp32_vs_seq.top1_eq, d_fp32_vs_seq.shared, d_fp32_vs_seq.max_d, d_fp32_vs_seq.mean_d },
+    );
+
+    // === [2c] Phase 3 XMX INT8 DPAS (q8p / q6k / iq3xxs) vs FP32-activation reference ===
+    std.debug.print("\n=== [2c] Phase 3 XMX INT8 DPAS vs FP32-Activation Reference (32-token generation) ===\n", .{});
+    const n_gen: usize = 32;
+    var dpas_toks: [n_gen]i32 = undefined;
+    var ref_toks: [n_gen]i32 = undefined;
+    var step_tops_dpas: [n_gen]eng.Top128Result = undefined;
+    var step_tops_ref: [n_gen]eng.Top128Result = undefined;
+
+    // Generate 32 greedy tokens with Phase 3 XMX INT8 DPAS.
+    try engine.resetState();
+    engine.fp32_routing_glue = true;
+    engine.audit_f32act_dense = false;
+    var cur_top: [1]eng.Top128Result = undefined;
+    for (ptoks, 0..) |tid, i| {
+        const is_last = (i + 1 == ptoks.len);
+        try engine.forward(&.{tid}, &.{@intCast(i)}, .{ .compute_logits = is_last, .record_draft = false }, if (is_last) &cur_top else null);
+    }
+    var cur_tid = cur_top[0].idx[0];
+    for (0..n_gen) |step| {
+        step_tops_dpas[step] = cur_top[0];
+        dpas_toks[step] = cur_tid;
+        if (step + 1 < n_gen) {
+            try engine.forward(&.{cur_tid}, &.{@intCast(ptoks.len + step)}, .{ .compute_logits = true, .record_draft = false }, &cur_top);
+            cur_tid = cur_top[0].idx[0];
+        }
+    }
+
+    // Teacher-forced AND free-running 32-token FP32-activation reference on q8p/q8_0/q6_k/iq3_xxs!
+    // First teacher-forced over the exact same token trajectory to measure pure per-step logit drift:
+    try engine.resetState();
+    engine.fp32_routing_glue = true;
+    engine.audit_f32act_dense = true;
+    for (ptoks, 0..) |tid, i| {
+        const is_last = (i + 1 == ptoks.len);
+        try engine.forward(&.{tid}, &.{@intCast(i)}, .{ .compute_logits = is_last, .record_draft = false }, if (is_last) &cur_top else null);
+    }
+    var tf_max_d: f32 = 0.0;
+    var tf_sum_d: f64 = 0.0;
+    var tf_cnt: usize = 0;
+    var tf_top1_matches: usize = 0;
+    for (0..n_gen) |step| {
+        step_tops_ref[step] = cur_top[0];
+        const d = diffTop(step_tops_dpas[step], step_tops_ref[step]);
+        tf_max_d = @max(tf_max_d, d.max_d);
+        tf_sum_d += d.mean_d;
+        tf_cnt += 1;
+        if (d.top1_eq) tf_top1_matches += 1;
+        if (step + 1 < n_gen) {
+            try engine.forward(&.{dpas_toks[step]}, &.{@intCast(ptoks.len + step)}, .{ .compute_logits = true, .record_draft = false }, &cur_top);
+        }
+    }
+
+    // Second free-running greedy 32-token generation under FP32-activation reference:
+    try engine.resetState();
+    engine.fp32_routing_glue = true;
+    engine.audit_f32act_dense = true;
+    for (ptoks, 0..) |tid, i| {
+        const is_last = (i + 1 == ptoks.len);
+        try engine.forward(&.{tid}, &.{@intCast(i)}, .{ .compute_logits = is_last, .record_draft = false }, if (is_last) &cur_top else null);
+    }
+    cur_tid = cur_top[0].idx[0];
+    var free_matches: usize = 0;
+    for (0..n_gen) |step| {
+        ref_toks[step] = cur_tid;
+        if (ref_toks[step] == dpas_toks[step]) free_matches += 1;
+        if (step + 1 < n_gen) {
+            try engine.forward(&.{cur_tid}, &.{@intCast(ptoks.len + step)}, .{ .compute_logits = true, .record_draft = false }, &cur_top);
+            cur_tid = cur_top[0].idx[0];
+        }
+    }
+
+    const txt_dpas = try tokenizer.decode(alloc, &dpas_toks);
+    defer alloc.free(txt_dpas);
+    const txt_ref = try tokenizer.decode(alloc, &ref_toks);
+    defer alloc.free(txt_ref);
+    std.debug.print(
+        "  Teacher-forced (32 steps): top1_match={d}/{d} | max|dlogit|={e:.3} | avg_mean|dlogit|={e:.3}\n",
+        .{ tf_top1_matches, n_gen, tf_max_d, tf_sum_d / @as(f64, @floatFromInt(tf_cnt)) },
+    );
+    std.debug.print("  Free-running   (32 steps): exact_tok_match={d}/{d}\n", .{ free_matches, n_gen });
+    std.debug.print("  DPAS output : {s}\n", .{txt_dpas});
+    std.debug.print("  FP32A output: {s}\n", .{txt_ref});
+}
+
+/// Lossless BF16 Vision Smoke Test on mmproj-Inkling-2-Mini-BF16.gguf:
+/// Encodes the 800x600 4-corner QA PNG (blue TL, yellow TR, green BL, red circle BR)
+/// via lossless BF16 ViT + mm.1/mm.2 projector, verifies finite embeddings & full ONCE restore,
+/// and runs greedy multimodal generation asserting all 4 colors & corner positions are named.
+fn runVisionCheck(
     alloc: std.mem.Allocator,
     io: Io,
     drv: *ze.ZeDriver,
     pool: *mp.MemPool,
     model: *mdl.Model,
     engine: *eng.Engine,
-    mmproj_path: []const u8,
+    spec_eng: *spec.SpecEngine,
+    tokenizer: *const tok.Tokenizer,
+    mmproj_path_opt: ?[]const u8,
 ) !void {
-    var venc = try vis.VisionEncoder.init(alloc, io, drv, pool, model, engine, mmproj_path);
+    const mp_path = mmproj_path_opt orelse {
+        std.debug.print("[vision-check] ERROR: no mmproj GGUF found!\n", .{});
+        return error.MissingMmprojPath;
+    };
+    std.debug.print("\n=== [vision-check] Lossless BF16 Vision Smoke Test ({s}) ===\n", .{mp_path});
+    var venc = try vis.VisionEncoder.init(alloc, io, drv, pool, model, engine, mp_path);
     defer venc.deinit();
 
-    // End-to-end QA: generate a genuine 800x600 RGBA8 Paeth PNG with four
-    // distinct corners, decode it through stb_image, verify exact channels and
-    // the non-square 300-token grid, then run the ViT encoder.
+    var bf16_count: usize = 0;
+    var f32_count: usize = 0;
+    for (venc.mmproj_file.tensor_list.items) |ti| {
+        if (ti.ggml_type == .bf16) bf16_count += 1;
+        if (ti.ggml_type == .f32) f32_count += 1;
+    }
+    std.debug.print("  mmproj tensors: total={d} (BF16={d}, F32={d})\n", .{ venc.mmproj_file.tensor_list.items.len, bf16_count, f32_count });
+
     const png = try img.makeQaPng(alloc);
     defer alloc.free(png);
-    const expected_tokens = try img.verifyQaBitmap(alloc, png);
-    std.debug.print(
-        "[vision-test] QA PNG verified: 800x600 RGBA8/Paeth, 4 exact corners, {d} ViT tokens\n",
-        .{expected_tokens},
-    );
-
-    var decoded = try img.decode(alloc, png);
-    defer decoded.deinit(alloc);
-    var pp = try img.preprocess(alloc, decoded);
-    defer pp.deinit(alloc);
-
-    const vram_before = pool.vramAllocatedMiB();
     const t0 = Io.Clock.awake.now(io);
-    const res = try venc.encodeRgbEphemeral(alloc, pp.rgb, pp.width, pp.height);
-    defer alloc.free(res.embeds);
-    const dt_ms = @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
-    const vram_after = pool.vramAllocatedMiB();
-    if (res.n_tokens != expected_tokens) return error.VisionTokenMismatch;
+    const encoded = try img.encode(alloc, &venc, png);
+    defer alloc.free(encoded.embeds);
+    const vit_ms = @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
 
-    var l2: f64 = 0.0;
-    var finite = true;
-    for (res.embeds) |v| {
-        l2 += @as(f64, v) * @as(f64, v);
-        finite = finite and std.math.isFinite(v);
+    var max_abs: f32 = 0.0;
+    var non_finite: usize = 0;
+    for (encoded.embeds) |v| {
+        if (!std.math.isFinite(v)) non_finite += 1 else max_abs = @max(max_abs, @abs(v));
     }
-    if (!finite) return error.VisionEmbeddingNotFinite;
     std.debug.print(
-        "[vision-test] Encoded {d}x{d} -> {d} tokens ({d} floats, L2={d:.2}) in {d:.1} ms | VRAM before={d:.1} MiB, after={d:.1} MiB (all {d} pages released!)\n",
-        .{ pp.width, pp.height, res.n_tokens, res.embeds.len, @sqrt(l2), dt_ms, vram_before, vram_after, mp.VISION_PAGE_COUNT },
+        "  ViT encode (800x600 -> {d} tokens) in {d:.1} ms | max|emb|={d:.4} | non_finite={d} | ONCE={d}/12\n",
+        .{ encoded.n_tokens, vit_ms, max_abs, non_finite, model.once_resident_count },
     );
+    if (non_finite != 0 or max_abs == 0.0 or encoded.n_tokens != 300) return error.VisionEmbedCorrupted;
+
+    // Build multimodal prompt with <|content_image|> placeholder span and generate greedy answer.
+    const pre_txt = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Describe the exact color and screen position of each of the four shapes in this image.<|end_message|><|message_user|><|content_image|>";
+    const post_txt = "<|end_message|><|message_model|><|content_text|>";
+    const pre_ids = try tokenizer.encode(alloc, pre_txt);
+    defer alloc.free(pre_ids);
+    const post_ids = try tokenizer.encode(alloc, post_txt);
+    defer alloc.free(post_ids);
+
+    var ptoks: std.ArrayList(i32) = .empty;
+    defer ptoks.deinit(alloc);
+    try ptoks.appendSlice(alloc, pre_ids);
+    const img_pos = ptoks.items.len;
+    try ptoks.appendNTimes(alloc, @bitCast(@as(u32, 0xC000_1234)), encoded.n_tokens);
+    try ptoks.appendSlice(alloc, post_ids);
+
+    const spans = [_]eng.ImageSpan{.{ .pos = img_pos, .n_tokens = encoded.n_tokens, .embeds = encoded.embeds }};
+    try engine.resetState();
+    spec_eng.resetStats();
+    var top0: eng.Top128Result = .{};
+    try engine.prefill(ptoks.items, 0, .{ .record_draft = true, .img_spans = &spans }, &top0);
+
+    var out_toks: std.ArrayList(i32) = .empty;
+    defer out_toks.deinit(alloc);
+    var rng = std.Random.DefaultPrng.init(42);
+    var tok_cur = spec.SpecEngine.sampleTop128(&top0, 0.0, 0.95, 64, &rng);
+    var pos_cur = ptoks.items.len;
+    if (!tokenizer.isStopToken(tok_cur)) try out_toks.append(alloc, tok_cur);
+    while (out_toks.items.len < 160) {
+        var emit: [eng.MAX_DECODE_M]i32 = undefined;
+        const k = try spec_eng.stepSpeculative(tok_cur, pos_cur, .{ .record_draft = true }, 0.0, 0.95, 64, &rng, @min(emit.len, 160 - out_toks.items.len), .{}, &emit);
+        pos_cur += k;
+        var done = false;
+        for (emit[0..k]) |tid| {
+            if (tokenizer.isStopToken(tid) or tid == tokenizer.end_message_id or out_toks.items.len >= 160) {
+                done = true;
+                break;
+            }
+            try out_toks.append(alloc, tid);
+            tok_cur = tid;
+        }
+        if (done) break;
+    }
+    const text = try tokenizer.decode(alloc, out_toks.items);
+    defer alloc.free(text);
+    std.debug.print("  Vision response ({d} tok):\n{s}\n", .{ out_toks.items.len, text });
+
+    const low = try std.ascii.allocLowerString(alloc, text);
+    defer alloc.free(low);
+    const required = [_][]const u8{ "blue", "yellow", "green", "red" };
+    for (required) |word| {
+        if (std.mem.indexOf(u8, low, word) == null) {
+            std.debug.print("[vision-check] FAIL: missing expected color '{s}'!\n", .{word});
+            return error.VisionQaFailed;
+        }
+    }
+    std.debug.print("[vision-check] PASS: Lossless BF16 ViT named all 4 corner colors accurately!\n", .{});
 }

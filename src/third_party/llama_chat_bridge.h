@@ -53,6 +53,7 @@ const char * llama_chat_render_gen_prefix(const llama_chat_render_result * res, 
 int          llama_chat_render_is_raw(const llama_chat_render_result * res);
 int          llama_chat_render_tools_declared(const llama_chat_render_result * res);
 int          llama_chat_render_thinking_enabled(const llama_chat_render_result * res);
+const char * llama_chat_render_reasoning_effort(const llama_chat_render_result * res, size_t * out_len);
 const char * llama_chat_render_forced_tool(const llama_chat_render_result * res, size_t * out_len);
 size_t       llama_chat_render_image_count(const llama_chat_render_result * res);
 const char * llama_chat_render_image_url(const llama_chat_render_result * res, size_t idx, size_t * out_len);

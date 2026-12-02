@@ -268,6 +268,7 @@ pub const HttpServer = struct {
     context_length: usize = DEFAULT_CONTEXT,
     max_thinking_tokens: ?usize = null,
     think_temp: ?f32 = null,
+    debug_trace: bool = false,
     dump_requests_dir: ?[]const u8 = null,
     dump_request_seq: u64 = 0,
     rng: std.Random.DefaultPrng,
@@ -307,7 +308,7 @@ pub const HttpServer = struct {
     }
 
     pub fn setContextLength(self: *HttpServer, tokens: usize) !void {
-        if (tokens < 1024 or tokens > MAX_CONTEXT) return error.InvalidContextLength;
+        if (tokens < 1024 or tokens > self.engine.maxContextTokens()) return error.InvalidContextLength;
         self.context_length = tokens;
     }
 
@@ -345,8 +346,35 @@ pub const HttpServer = struct {
         }
     }
 
+    fn setTcpNoDelay(stream: Io.net.Stream) void {
+        const one: i32 = 1;
+        if (@import("builtin").os.tag == .windows) {
+            const ws2 = std.os.windows.ws2_32;
+            const winSockOpt = struct {
+                extern "ws2_32" fn setsockopt(
+                    s: Io.net.Socket.Handle,
+                    level: i32,
+                    optname: i32,
+                    optval: [*]const u8,
+                    optlen: i32,
+                ) callconv(.winapi) i32;
+            };
+            _ = winSockOpt.setsockopt(
+                stream.socket.handle,
+                ws2.IPPROTO.TCP,
+                ws2.TCP.NODELAY,
+                @ptrCast(&one),
+                @sizeOf(i32),
+            );
+        } else {
+            std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+        }
+    }
+
     fn handleConnection(self: *HttpServer, stream: Io.net.Stream) !void {
         defer stream.close(self.io);
+        // Disable Nagle's algorithm so small SSE token/tool-call chunks never stall 15-40 ms on Windows 11.
+        setTcpNoDelay(stream);
         var rbuf: [65536]u8 = undefined;
         var wbuf: [65536]u8 = undefined;
         var sr = stream.reader(self.io, &rbuf);
@@ -670,6 +698,7 @@ pub const HttpServer = struct {
                 top.* = self.cache.last_top.?;
             }
             self.snapshots.invalidateAfter(matched);
+            if (self.debug_trace) std.debug.print("[trace] cache=live-append matched={d}/{d} delta={d}\n", .{ matched, tokens.len, tokens.len - matched });
         } else if (self.snapshots.findBestMatch(tokens, loopcd)) |slot_idx| {
             // Case B: Exact Snapshot Restore (e.g. harness stripped <think> or client aborted).
             const snap = &self.snapshots.slots[slot_idx];
@@ -690,6 +719,7 @@ pub const HttpServer = struct {
             // Any subsequent prefill or decode writes Global KV at positions >= matched,
             // invalidating snapshots deeper than `matched` while keeping snapshots <= matched clean.
             self.snapshots.invalidateAfter(matched);
+            if (self.debug_trace) std.debug.print("[trace] cache=snapshot-restore slot={d} matched={d}/{d} delta={d}\n", .{ slot_idx, matched, tokens.len, tokens.len - matched });
         } else {
             // Case C: Cold Reset.
             self.live_valid = false;
@@ -698,6 +728,7 @@ pub const HttpServer = struct {
             self.snapshots.invalidateAll();
             try self.engine.resetState();
             matched = 0;
+            if (self.debug_trace) std.debug.print("[trace] cache=cold-reset prompt={d} tok\n", .{tokens.len});
         }
 
         self.cache_loopcd = loopcd;
@@ -952,12 +983,32 @@ pub const HttpServer = struct {
             self.cache.invalidate();
         };
 
-        var content_buf: std.ArrayList(u8) = .empty;
+        var content_buf = try std.ArrayList(u8).initCapacity(alloc, 4096);
         var content_sent: usize = 0;
-        var utf8_pending: std.ArrayList(u8) = .empty;
-        var piece: std.ArrayList(u8) = .empty;
+        var utf8_pending = try std.ArrayList(u8).initCapacity(alloc, 64);
+        var piece = try std.ArrayList(u8).initCapacity(alloc, 64);
         var hit_stop = false;
         var exhausted = false;
+        if (self.debug_trace) {
+            std.debug.print(
+                "[trace] req#{d} bytes={d} stream={} tools={} prompt={d} matched={d} max_tok={d} | sampling: T={d:.2} top_p={d:.2} top_k={d} effort={s} penalties(ignored)=freq:{d:.2},pres:{d:.2}\n",
+                .{
+                    self.completion_count,
+                    body.len,
+                    options.stream,
+                    prep.tools_declared,
+                    prompt_toks.len,
+                    matched,
+                    max_tokens,
+                    options.temperature,
+                    options.top_p,
+                    options.top_k,
+                    built.reasoningEffort(),
+                    options.frequency_penalty,
+                    options.presence_penalty,
+                },
+            );
+        }
 
         // If a forced tool prefix was prefilled, prime the streaming parser so the
         // initial tool_call header delta is emitted immediately.
@@ -1194,15 +1245,22 @@ pub const HttpServer = struct {
             const acc_pct = if (drafted > 0) 100.0 * @as(f64, @floatFromInt(accepted)) / @as(f64, @floatFromInt(drafted)) else 0.0;
             const delta_toks = prompt_toks.len - matched;
             const delta_tps = if (delta_toks > 0) @as(f64, @floatFromInt(delta_toks)) / prefill_s else 0.0;
-            std.debug.print("[zeink] prompt={d} delta={d} cached={d} in {d:.2}s ({d:.1} tok/s) | decode={d} tok in {d:.2}s ({d:.1} tok/s) | resident_once={d}/12 | spec drafted={d} accepted={d} ({d:.1}%) | DFlash2={d} | hot_experts={d}/{d} | LoopCD={} | T={d:.2} think_T={d:.2} thinking={d} tok accepted={d}/{d}\n", .{
-                prompt_toks.len,            delta_toks,                                   matched,                                          prefill_s,
-                delta_tps,                  gen_count.*,                                  dt,                                               @as(f64, @floatFromInt(gen_count.*)) / dt,
+            const vc = self.spec_eng.verify_width_counts;
+            std.debug.print("[zeink] prompt={d} delta={d} cached={d} in {d:.2}s ({d:.1} tok/s) | decode={d} tok in {d:.2}s ({d:.1} tok/s) | spec={d}/{d} ({d:.1}%) M1/4/6/8={d}/{d}/{d}/{d} | thinking={d} ({d}/{d}) | ONCE={d}/12\n", .{
+                prompt_toks.len, delta_toks, matched, prefill_s, delta_tps,
+                gen_count.*, dt, @as(f64, @floatFromInt(gen_count.*)) / dt,
+                accepted, drafted, acc_pct,
+                vc[1], vc[4], vc[6], vc[8],
+                thinking_tokens, thinking_accepted, thinking_drafted,
                 self.engine.model.once_resident_count,
-                drafted,                    accepted,                                     acc_pct,                                          self.spec_eng.dflash_calls,
-                self.engine.hot_expert_hits - hot_hits_start, self.engine.hot_expert_misses - hot_misses_start, decode_opts.loopcd,
-                options.temperature,        think_temp,                                   thinking_tokens,                                  thinking_accepted,
-                thinking_drafted,
             });
+            if (self.debug_trace) {
+                std.debug.print("[trace] req#{d} DFlash2={d} ema_acc={d:.2} hot={d}/{d} host_kv_pages={d} snap_max={d} vram={d:.1} MiB\n", .{
+                    self.completion_count, self.spec_eng.dflash_calls, self.spec_eng.ema_accepted,
+                    self.engine.hot_expert_hits - hot_hits_start, self.engine.hot_expert_misses - hot_misses_start,
+                    self.engine.kv_tail_pages_used, self.snapshots.maxSnapshotTokens(), self.pool.vramAllocatedMiB(),
+                });
+            }
         }
 
         const finish: []const u8 = if (valid_tool_count > 0 and !has_incomplete_tool)
