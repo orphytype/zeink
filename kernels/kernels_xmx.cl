@@ -1839,3 +1839,171 @@ XMX_MOE_DN_GRP_BODY(xmx_moe_dn_grp_iq4nl_sg16, false, XMX_UNPACK_IQ4NL)
     }
 
 XMX_MOE_DN_GRP_BODY(xmx_moe_dn_grp_q2_0_sg16, false, XMX_UNPACK_Q2_0)
+
+// ---- Tableless NVFP4 (GGML_TYPE_NVFP4 = 40, 36 B/64 elems + per-expert F32 scale) ----
+// Exact register-only UE4M3*0.5 micro-scale + 2x-scaled FP4 E2M1 decode (zero LUT!).
+inline float xmx_ue4m3_half(uchar x) {
+    if (x == 0 || x == 0x7Fu) return 0.0f;
+    uint e = ((uint)x >> 3) & 0xFu;
+    uint m = (uint)x & 0x7u;
+    if (e == 0u) return (float)m * (1.0f / 1024.0f);
+    return as_float(((e + 119u) << 23) | (m << 20));
+}
+
+inline int xmx_nvfp4_val(uint q) {
+    uint m = q & 7u;
+    int mag = (m < 2u) ? (int)m : (int)((2u + (m & 1u)) << ((m >> 1) - 1u));
+    return (q & 8u) ? -mag : mag;
+}
+
+SG16 kernel void xmx_moe_dn_grp_nvfp4_sg16(
+    global const uchar* exps_base,
+    global const int* u_exp, global const int* u_off, global const int* u_cnt,
+    global const int* sorted_pids, global const float* topk_w,
+    global const uchar* X, global float* y_pairs, global const int* n_uniq_buf,
+    ulong exp_bytes, ulong row_bytes, global const float* dn_scale)
+{
+    global const float* h_act = (global const float*)X;
+    local int sh_pids[64];
+    local float sh_tw[64];
+    local short A_slm_bank[2][64][34];
+    local int B_slm_bank[2][16][130];
+    int ug = (int)get_group_id(0);
+    if (ug >= n_uniq_buf[0]) return;
+    int cnt = u_cnt[ug];
+    int gz_id = (int)get_group_id(2);
+    int gz_n = (int)get_num_groups(2);
+    if (gz_id * 64 >= cnt) return;
+    int r0 = (int)get_group_id(1) * 128;
+    int tid = (int)get_local_id(0);
+    int sg = tid >> 4, lane = tid & 15;
+    int sg_m = sg >> 2, sg_n = sg & 3;
+    int m_lo = sg_m * 8, m_hi = 32 + sg_m * 8;
+    int n_l0 = sg_n * 32 + lane;
+    int n_l1 = sg_n * 32 + 16 + lane;
+    int r_out0 = r0 + n_l0;
+    int r_out1 = r0 + n_l1;
+    int row_l0 = tid >> 2, qp = tid & 3;
+    int a_r0 = tid >> 3, a_c = (tid & 7) * 4;
+    int e = u_exp[ug], off = u_off[ug];
+    float exp_scale = (dn_scale != 0) ? dn_scale[e] : 1.0f;
+    bool packed = (row_bytes >> 63) != 0;
+    row_bytes &= 0x7ffffffffffffffful;
+    ulong start_mask = packed ? ~15ul : ~0ul;
+    global const uchar* row_a = exps_base + (ulong)e * exp_bytes + ((ulong)(r0 + row_l0) & start_mask) * row_bytes;
+    global const uchar* row_b = exps_base + (ulong)e * exp_bytes + ((ulong)(r0 + 64 + row_l0) & start_mask) * row_bytes;
+    for (int c0 = gz_id * 64; c0 < cnt; c0 += gz_n * 64) {
+        int mt = min(64, cnt - c0);
+        bool has_hi = (mt > 32);
+        if (tid < 64) {
+            int p = (tid < mt) ? sorted_pids[off + c0 + tid] : -1;
+            sh_pids[tid] = p;
+            sh_tw[tid] = (p >= 0) ? (topk_w[p] * exp_scale) : 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float8 c00 = (float8)(0.0f), c01 = (float8)(0.0f);
+        float8 c10 = (float8)(0.0f), c11 = (float8)(0.0f);
+        int p_a0 = sh_pids[a_r0];
+        int p_a1 = has_hi ? sh_pids[32 + a_r0] : -1;
+        for (int sub32 = 0; sub32 < 36; ++sub32) {
+            int k_base = sub32 * 32;
+            int bank = sub32 & 1;
+            local short (*A_slm)[34] = A_slm_bank[bank];
+            local int (*B_slm)[130] = B_slm_bank[bank];
+            if (p_a0 >= 0) {
+                short4 hvs = as_short4(convert_half4(*((global const float4*)(h_act + (ulong)p_a0 * 1152ul + k_base + a_c))));
+                A_slm[a_r0][a_c + 0] = hvs.s0; A_slm[a_r0][a_c + 1] = hvs.s1;
+                A_slm[a_r0][a_c + 2] = hvs.s2; A_slm[a_r0][a_c + 3] = hvs.s3;
+            } else {
+                A_slm[a_r0][a_c + 0] = 0; A_slm[a_r0][a_c + 1] = 0;
+                A_slm[a_r0][a_c + 2] = 0; A_slm[a_r0][a_c + 3] = 0;
+            }
+            if (has_hi) {
+                if (p_a1 >= 0) {
+                    short4 hvs1 = as_short4(convert_half4(*((global const float4*)(h_act + (ulong)p_a1 * 1152ul + k_base + a_c))));
+                    A_slm[32 + a_r0][a_c + 0] = hvs1.s0; A_slm[32 + a_r0][a_c + 1] = hvs1.s1;
+                    A_slm[32 + a_r0][a_c + 2] = hvs1.s2; A_slm[32 + a_r0][a_c + 3] = hvs1.s3;
+                } else {
+                    A_slm[32 + a_r0][a_c + 0] = 0; A_slm[32 + a_r0][a_c + 1] = 0;
+                    A_slm[32 + a_r0][a_c + 2] = 0; A_slm[32 + a_r0][a_c + 3] = 0;
+                }
+            }
+            int s = (sub32 & 1) * 2 + (qp >> 1);
+            int sh = (qp & 1) * 4;
+            int k0 = qp * 4;
+            #pragma unroll
+            for (int half_r = 0; half_r < 2; ++half_r) {
+                global const uchar* row = half_r ? row_b : row_a;
+                int row_l = half_r ? (64 + row_l0) : row_l0;
+                int slot = row_l & 15;
+                global const uchar* blk = row + (ulong)(sub32 >> 1) * (packed ? 576ul : 36ul);
+                float wd = xmx_ue4m3_half(blk[(packed ? slot * 4 : 0) + s]);
+                int qb = (packed ? (64 + slot * 32) : 4) + s * 8;
+                uint q0 = xmx_ld_u32(blk + qb);
+                uint q1 = xmx_ld_u32(blk + qb + 4);
+                B_slm[k0 + 0][row_l] = xmx_pack2_f16((float)xmx_nvfp4_val((q0 >> (sh + 0))  & 15u) * wd, (float)xmx_nvfp4_val((q0 >> (sh + 8))  & 15u) * wd);
+                B_slm[k0 + 1][row_l] = xmx_pack2_f16((float)xmx_nvfp4_val((q0 >> (sh + 16)) & 15u) * wd, (float)xmx_nvfp4_val((q0 >> (sh + 24)) & 15u) * wd);
+                B_slm[k0 + 2][row_l] = xmx_pack2_f16((float)xmx_nvfp4_val((q1 >> (sh + 0))  & 15u) * wd, (float)xmx_nvfp4_val((q1 >> (sh + 8))  & 15u) * wd);
+                B_slm[k0 + 3][row_l] = xmx_pack2_f16((float)xmx_nvfp4_val((q1 >> (sh + 16)) & 15u) * wd, (float)xmx_nvfp4_val((q1 >> (sh + 24)) & 15u) * wd);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (m_lo < mt) {
+                bool work_hi = m_hi < mt;
+                short8 a0 = (short8)(A_slm[m_lo+0][lane], A_slm[m_lo+1][lane], A_slm[m_lo+2][lane], A_slm[m_lo+3][lane],
+                                     A_slm[m_lo+4][lane], A_slm[m_lo+5][lane], A_slm[m_lo+6][lane], A_slm[m_lo+7][lane]);
+                short8 a1 = work_hi ? (short8)(A_slm[m_hi+0][lane], A_slm[m_hi+1][lane], A_slm[m_hi+2][lane], A_slm[m_hi+3][lane],
+                                               A_slm[m_hi+4][lane], A_slm[m_hi+5][lane], A_slm[m_hi+6][lane], A_slm[m_hi+7][lane]) : (short8)(0);
+                int8 b0 = (int8)(B_slm[0][n_l0], B_slm[1][n_l0], B_slm[2][n_l0], B_slm[3][n_l0],
+                                 B_slm[4][n_l0], B_slm[5][n_l0], B_slm[6][n_l0], B_slm[7][n_l0]);
+                int8 b1 = (int8)(B_slm[0][n_l1], B_slm[1][n_l1], B_slm[2][n_l1], B_slm[3][n_l1],
+                                 B_slm[4][n_l1], B_slm[5][n_l1], B_slm[6][n_l1], B_slm[7][n_l1]);
+                c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0, b0, c00);
+                c01 = intel_sub_group_f16_f16_matrix_mad_k16(a0, b1, c01);
+                if (work_hi) {
+                    c10 = intel_sub_group_f16_f16_matrix_mad_k16(a1, b0, c10);
+                    c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1, b1, c11);
+                }
+                int l16 = 16 + lane;
+                a0 = (short8)(A_slm[m_lo+0][l16], A_slm[m_lo+1][l16], A_slm[m_lo+2][l16], A_slm[m_lo+3][l16],
+                              A_slm[m_lo+4][l16], A_slm[m_lo+5][l16], A_slm[m_lo+6][l16], A_slm[m_lo+7][l16]);
+                if (work_hi) a1 = (short8)(A_slm[m_hi+0][l16], A_slm[m_hi+1][l16], A_slm[m_hi+2][l16], A_slm[m_hi+3][l16],
+                                           A_slm[m_hi+4][l16], A_slm[m_hi+5][l16], A_slm[m_hi+6][l16], A_slm[m_hi+7][l16]);
+                b0 = (int8)(B_slm[8][n_l0],  B_slm[9][n_l0],  B_slm[10][n_l0], B_slm[11][n_l0],
+                            B_slm[12][n_l0], B_slm[13][n_l0], B_slm[14][n_l0], B_slm[15][n_l0]);
+                b1 = (int8)(B_slm[8][n_l1],  B_slm[9][n_l1],  B_slm[10][n_l1], B_slm[11][n_l1],
+                            B_slm[12][n_l1], B_slm[13][n_l1], B_slm[14][n_l1], B_slm[15][n_l1]);
+                c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0, b0, c00);
+                c01 = intel_sub_group_f16_f16_matrix_mad_k16(a0, b1, c01);
+                if (work_hi) {
+                    c10 = intel_sub_group_f16_f16_matrix_mad_k16(a1, b0, c10);
+                    c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1, b1, c11);
+                }
+            }
+        }
+        float r00a[8] = { c00.s0, c00.s1, c00.s2, c00.s3, c00.s4, c00.s5, c00.s6, c00.s7 };
+        float r01a[8] = { c01.s0, c01.s1, c01.s2, c01.s3, c01.s4, c01.s5, c01.s6, c01.s7 };
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int pid = sh_pids[m_lo + r];
+            if (pid >= 0) {
+                float tw = sh_tw[m_lo + r];
+                y_pairs[(ulong)pid * 2304ul + r_out0] = r00a[r] * tw;
+                y_pairs[(ulong)pid * 2304ul + r_out1] = r01a[r] * tw;
+            }
+        }
+        if (has_hi) {
+            float r10a[8] = { c10.s0, c10.s1, c10.s2, c10.s3, c10.s4, c10.s5, c10.s6, c10.s7 };
+            float r11a[8] = { c11.s0, c11.s1, c11.s2, c11.s3, c11.s4, c11.s5, c11.s6, c11.s7 };
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                int pid = sh_pids[m_hi + r];
+                if (pid >= 0) {
+                    float tw = sh_tw[m_hi + r];
+                    y_pairs[(ulong)pid * 2304ul + r_out0] = r10a[r] * tw;
+                    y_pairs[(ulong)pid * 2304ul + r_out1] = r11a[r] * tw;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}

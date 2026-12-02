@@ -1,6 +1,7 @@
 const VISION_GGUF = "mmproj-Inkling-2-Mini-BF16.gguf";
 const DFLASH_GGUF = "Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf";
 const Q2KXL_GGUF = "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf";
+const ORA_GGUF = "Inkling-2-Mini-Ora-2.6bpw.gguf";
 const IQ2S_GGUF = "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf";
 const MAIN_GGUF = "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf";
 const std = @import("std");
@@ -1559,11 +1560,13 @@ test "IQ4_XS fused head: M=1/M=4/M=12 bit-exact to generic DP4A with softcap(30)
     defer pool.freeDevice(dw, raw.len);
     try drv.copySync(dw, raw.ptr, raw.len);
 
-    var hx: [K]f32 = undefined;
-    for (0..K) |i| hx[i] = @sin(@as(f32, @floatFromInt(i)) * 0.071 + 0.3) * 0.5;
-    const dx = try pool.allocDevice(K * 4, 64);
-    defer pool.freeDevice(dx, K * 4);
-    try drv.copySync(dx, &hx, K * 4);
+    var hx: [16 * K]f32 = undefined;
+    for (0..16) |row_i| {
+        for (0..K) |i| hx[row_i * K + i] = @sin(@as(f32, @floatFromInt(i + row_i * 13)) * 0.071 + 0.3) * 0.5;
+    }
+    const dx = try pool.allocDevice(16 * K * 4, 64);
+    defer pool.freeDevice(dx, 16 * K * 4);
+    try drv.copySync(dx, &hx, 16 * K * 4);
     const dxq = try pool.allocDevice(16 * 72 * 40, 64);
     defer pool.freeDevice(dxq, 16 * 72 * 40);
     const k_quant = try drv.createKernel(drv.mod_dp4a.?, "quant_x_q8_32_sg16");
@@ -1745,7 +1748,7 @@ test "Zeink expert tiles roundtrip at native byte density" {
     var row_bytes: [738]u8 = undefined;
     var rng = std.Random.DefaultPrng.init(0x5e1a);
     rng.random().bytes(&source);
-    for ([_]codec.GgmlType{ .z_gu_iq2_s, .z_gu_iq2_xxs, .z_gu_iq2_xs, .z_gu_iq1_s, .z_gu_iq1_m, .z_dn_q2_0, .z_dn_iq4_nl }) |t| {
+    for ([_]codec.GgmlType{ .z_gu_iq2_s, .z_gu_iq2_xxs, .z_gu_iq2_xs, .z_gu_iq1_s, .z_gu_iq1_m, .z_dn_q2_0, .z_dn_iq4_nl, .z_dn_nvfp4 }) |t| {
         const cols: u64 = if (t.packedGateUp()) 2304 else 1152;
         const rb: usize = @intCast(t.rowBytes(cols));
         try std.testing.expectEqual(t.native().rowBytes(cols), rb);
@@ -1757,4 +1760,354 @@ test "Zeink expert tiles roundtrip at native byte density" {
             try std.testing.expectEqualSlices(u8, source[r * rb ..][0..rb], row_bytes[0..rb]);
         }
     }
+}
+
+test "Ora-2.6bpw NVFP4 MoE Down (CPU + GPU M1/Grp/Zeink/XMX) matches scalar reference" {
+    var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer _ = safe.deinit();
+    const alloc = safe.allocator();
+    var threaded: std.Io.Threaded = .init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var f = try openFixture(io, alloc, ORA_GGUF);
+    defer f.close();
+    var drv = try openTestGpu();
+    defer drv.deinit();
+    try drv.loadEmbeddedModules();
+    var pool = mp.MemPool.init(&drv);
+    defer pool.deinit();
+
+    const packer = @import("zeink_pack.zig");
+    const ti = f.getTensor("blk.8.ffn_down_exps.weight").?;
+    const si = f.getTensor("blk.8.ffn_down_exps.scale").?;
+    try std.testing.expectEqual(gguf.GgmlType.nvfp4, ti.ggml_type);
+    const H: usize = 2304;
+    const I: usize = 1152;
+    const rb: usize = @intCast(gguf.GgmlType.nvfp4.rowBytes(I)); // 18 * 36 = 648 B
+    const eb: usize = H * rb;
+    const raw_all = f.tensorSlice(ti);
+    const sc_all = std.mem.bytesAsSlice(f32, f.tensorSlice(si));
+
+    const test_e: usize = 3;
+    const exp_raw = raw_all[test_e * eb ..][0..eb];
+    const exp_sc: f32 = sc_all[test_e];
+
+    // Pack expert into z_dn_nvfp4 (16-row tiles)
+    const packed_exp = try alloc.alloc(u8, eb);
+    defer alloc.free(packed_exp);
+    var r0: usize = 0;
+    while (r0 < H) : (r0 += 16) {
+        packer.packTile(.z_dn_nvfp4, rb, exp_raw[r0 * rb ..][0 .. 16 * rb], packed_exp[r0 * rb ..][0 .. 16 * rb]);
+    }
+
+    // 4 pairs (pids 0..3) routed to expert 0 of our 1-expert buffer, with non-trivial topk weights
+    const P: usize = 4;
+    var h_act: [P * I]f32 = undefined;
+    var h_tw = [P]f32{ 0.35, 0.25, 0.20, 0.15 };
+    for (0..P) |p| {
+        for (0..I) |j| h_act[p * I + j] = @sin(@as(f32, @floatFromInt(j + p * 31)) * 0.037 + 0.2) * 1.4;
+    }
+
+    // CPU exact F32 scalar reference (dequantRowScalar) + CPU AVX2 Q8_32 reference
+    var hq_cpu: [P * 36]qc.ActQ8_32Cpu = undefined;
+    for (0..P) |p| qc.quantizeX_Q8_32_cpu(h_act[p * I ..][0..I], hq_cpu[p * 36 ..][0..36]);
+    const ref_f32 = try alloc.alloc(f32, P * H);
+    defer alloc.free(ref_f32);
+    const ref_q8 = try alloc.alloc(f32, P * H);
+    defer alloc.free(ref_q8);
+    var w_row: [I]f32 = undefined;
+    for (0..H) |r| {
+        qc.dequantRowScalar(.nvfp4, exp_raw[r * rb ..][0..rb], &w_row);
+        var q8_dots: [12]f32 = undefined;
+        qc.dotRowQ8BatchAvx2(.nvfp4, exp_raw[r * rb ..][0..rb], &hq_cpu, 36, P, &q8_dots);
+        for (0..P) |p| {
+            var s: f32 = 0;
+            for (0..I) |j| s += w_row[j] * h_act[p * I + j];
+            ref_f32[p * H + r] = s * (h_tw[p] * exp_sc);
+            ref_q8[p * H + r] = q8_dots[p] * (h_tw[p] * exp_sc);
+        }
+    }
+
+    // Upload unpacked & packed expert, scales, activations, grouping metadata
+    const d_raw = try pool.allocDevice(eb, 64);
+    defer pool.freeDevice(d_raw, eb);
+    try drv.copySync(d_raw, exp_raw.ptr, eb);
+    const d_pk = try pool.allocDevice(eb, 64);
+    defer pool.freeDevice(d_pk, eb);
+    try drv.copySync(d_pk, packed_exp.ptr, eb);
+    const d_sc = try pool.allocDevice(16, 64);
+    defer pool.freeDevice(d_sc, 16);
+    try drv.copySync(d_sc, &[_]f32{exp_sc}, 4);
+    const d_h = try pool.allocDevice(P * I * 4, 64);
+    defer pool.freeDevice(d_h, P * I * 4);
+    try drv.copySync(d_h, &h_act, P * I * 4);
+    const d_hq = try pool.allocDevice(P * 36 * 40, 64);
+    defer pool.freeDevice(d_hq, P * 36 * 40);
+    const d_tw = try pool.allocDevice(P * 4, 64);
+    defer pool.freeDevice(d_tw, P * 4);
+    try drv.copySync(d_tw, &h_tw, P * 4);
+    const d_tidx = try pool.allocDevice(P * 4, 64);
+    defer pool.freeDevice(d_tidx, P * 4);
+    try drv.copySync(d_tidx, &[_]i32{ 0, 0, 0, 0 }, P * 4);
+    const d_uexp = try pool.allocDevice(16, 64);
+    defer pool.freeDevice(d_uexp, 16);
+    try drv.copySync(d_uexp, &[_]i32{0}, 4);
+    const d_uoff = try pool.allocDevice(16, 64);
+    defer pool.freeDevice(d_uoff, 16);
+    try drv.copySync(d_uoff, &[_]i32{0}, 4);
+    const d_ucnt = try pool.allocDevice(16, 64);
+    defer pool.freeDevice(d_ucnt, 16);
+    try drv.copySync(d_ucnt, &[_]i32{@intCast(P)}, 4);
+    const d_pids = try pool.allocDevice(P * 4, 64);
+    defer pool.freeDevice(d_pids, P * 4);
+    try drv.copySync(d_pids, &[_]i32{ 0, 1, 2, 3 }, P * 4);
+    const d_nuniq = try pool.allocDevice(16, 64);
+    defer pool.freeDevice(d_nuniq, 16);
+    try drv.copySync(d_nuniq, &[_]i32{1}, 4);
+
+    const k_quant = try drv.createKernel(drv.mod_dp4a.?, "quant_x_q8_32_sg16");
+    defer drv.destroyKernel(k_quant);
+    try drv.setArg(k_quant, 0, d_h);
+    try drv.setArg(k_quant, 1, d_hq);
+    try drv.setArg(k_quant, 2, @as(i32, @intCast(P)));
+    try drv.setArg(k_quant, 3, @as(i32, @intCast(I)));
+    try drv.launch(drv.imm_compute, k_quant, (P * 36 + 15) / 16, 1, 1, 256, 1, 1);
+    try drv.appendBarrier(drv.imm_compute);
+
+    const d_out = try pool.allocDevice(P * H * 4, 64);
+    defer pool.freeDevice(d_out, P * H * 4);
+    const got = try alloc.alloc(f32, P * H);
+    defer alloc.free(got);
+
+    // 1. M1 unpacked
+    const k_m1 = try drv.createKernel(drv.mod_dp4a.?, "moe_dn_nvfp4_m1_sg16");
+    defer drv.destroyKernel(k_m1);
+    try drv.setArg(k_m1, 0, d_raw);
+    try drv.setArg(k_m1, 1, d_tidx);
+    try drv.setArg(k_m1, 2, d_tw);
+    try drv.setArg(k_m1, 3, d_hq);
+    try drv.setArg(k_m1, 4, d_out);
+    try drv.setArg(k_m1, 5, @as(u64, eb));
+    try drv.setArg(k_m1, 6, @as(u64, rb));
+    try drv.setArg(k_m1, 7, @as(i32, @intCast(P)));
+    try drv.setArg(k_m1, 8, d_sc);
+    try drv.launch(drv.imm_compute, k_m1, @intCast(P), H / 4, 1, 64, 1, 1);
+    try drv.syncImm();
+    try drv.copySync(got.ptr, d_out, P * H * 4);
+    var d_m1: f32 = 0;
+    for (0..P * H) |i| d_m1 = @max(d_m1, @abs(got[i] - ref_q8[i]));
+    try std.testing.expect(d_m1 < 1e-5);
+
+    // 2. Grouped unpacked & 3. Grouped packed .zeink
+    inline for (.{ .{ "moe_dn_grp_nvfp4_sg16", d_raw }, .{ "moe_dn_grp_zeink_nvfp4", d_pk } }) |cfg| {
+        const k = try drv.createKernel(drv.mod_dp4a.?, cfg[0]);
+        defer drv.destroyKernel(k);
+        try drv.setArg(k, 0, cfg[1]);
+        try drv.setArg(k, 1, d_uexp);
+        try drv.setArg(k, 2, d_uoff);
+        try drv.setArg(k, 3, d_ucnt);
+        try drv.setArg(k, 4, d_pids);
+        try drv.setArg(k, 5, d_tw);
+        try drv.setArg(k, 6, d_hq);
+        try drv.setArg(k, 7, d_out);
+        try drv.setArg(k, 8, d_nuniq);
+        try drv.setArg(k, 9, @as(u64, eb));
+        try drv.setArg(k, 10, @as(u64, rb));
+        try drv.setArg(k, 11, d_sc);
+        try drv.launch(drv.imm_compute, k, 1, H / 4, 1, 64, 1, 1);
+        try drv.syncImm();
+        try drv.copySync(got.ptr, d_out, P * H * 4);
+        var md: f32 = 0;
+        for (0..P * H) |i| md = @max(md, @abs(got[i] - ref_q8[i]));
+        try std.testing.expect(md < 1e-5);
+    }
+
+    // 4. XMX FP16 DPAS (unpacked AND packed .zeink!)
+    const k_xmx = try drv.createKernel(drv.mod_xmx.?, "xmx_moe_dn_grp_nvfp4_sg16");
+    defer drv.destroyKernel(k_xmx);
+    inline for (.{ .{ d_raw, @as(u64, rb) }, .{ d_pk, @as(u64, rb) | (@as(u64, 1) << 63) } }) |cfg| {
+        try drv.setArg(k_xmx, 0, cfg[0]);
+        try drv.setArg(k_xmx, 1, d_uexp);
+        try drv.setArg(k_xmx, 2, d_uoff);
+        try drv.setArg(k_xmx, 3, d_ucnt);
+        try drv.setArg(k_xmx, 4, d_pids);
+        try drv.setArg(k_xmx, 5, d_tw);
+        try drv.setArg(k_xmx, 6, d_h);
+        try drv.setArg(k_xmx, 7, d_out);
+        try drv.setArg(k_xmx, 8, d_nuniq);
+        try drv.setArg(k_xmx, 9, @as(u64, eb));
+        try drv.setArg(k_xmx, 10, cfg[1]);
+        try drv.setArg(k_xmx, 11, d_sc);
+        try drv.launch(drv.imm_compute, k_xmx, 1, H / 128, 1, 256, 1, 1);
+        try drv.syncImm();
+        try drv.copySync(got.ptr, d_out, P * H * 4);
+        var md: f32 = 0;
+        for (0..P * H) |i| md = @max(md, @abs(got[i] - ref_f32[i]));
+        try std.testing.expect(md < 1e-3);
+    }
+    std.debug.print("  [NVFP4 M1/Grp/Zeink/XMX vs CPU] PASS (m1_diff={e:.3}, scale={e:.3})\n", .{ d_m1, exp_sc });
+}
+
+test "Ora-2.6bpw IQ4_XS embed_rms_iq4xs_sg16 and IQ3_XXS dense linear match CPU scalar" {
+    var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer _ = safe.deinit();
+    const alloc = safe.allocator();
+    var threaded: std.Io.Threaded = .init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var f = try openFixture(io, alloc, ORA_GGUF);
+    defer f.close();
+    var drv = try openTestGpu();
+    defer drv.deinit();
+    try drv.loadEmbeddedModules();
+    var pool = mp.MemPool.init(&drv);
+    defer pool.deinit();
+
+    // 1. IQ4_XS embedding + RMSNorm parity
+    const te = f.getTensor("token_embd.weight").?;
+    const tn = f.getTensor("token_embd_norm.weight").?;
+    try std.testing.expectEqual(gguf.GgmlType.iq4_xs, te.ggml_type);
+    const H: usize = 2304;
+    const emb_rb: usize = @intCast(gguf.GgmlType.iq4_xs.rowBytes(H)); // 1224 B
+    const n_toks: usize = 4;
+    const tok_ids = [n_toks]i32{ 0, 1, 2, 3 };
+    const emb_slice = f.tensorSlice(te)[0 .. n_toks * emb_rb];
+    const norm_f32 = std.mem.bytesAsSlice(f32, f.tensorSlice(tn))[0..H];
+
+    const h_emb = try pool.allocHostPinned(emb_slice.len, 64);
+    defer pool.freeHostPinned(h_emb, emb_slice.len);
+    @memcpy(h_emb[0..emb_slice.len], emb_slice);
+    const d_norm = try pool.allocDevice(H * 4, 64);
+    defer pool.freeDevice(d_norm, H * 4);
+    try drv.copySync(d_norm, norm_f32.ptr, H * 4);
+    const eng_mod = @import("engine.zig");
+    const st_raw = try pool.allocHostPinned(@sizeOf(eng_mod.StepState), 64);
+    defer pool.freeHostPinned(st_raw, @sizeOf(eng_mod.StepState));
+    const st: *eng_mod.StepState = @ptrCast(@alignCast(st_raw));
+    st.* = .{};
+    st.m = @intCast(n_toks);
+    for (0..n_toks) |i| st.tok_ids[i] = tok_ids[i];
+    const d_cur = try pool.allocDevice(n_toks * H * 4, 64);
+    defer pool.freeDevice(d_cur, n_toks * H * 4);
+
+    const k_emb = try drv.createKernel(drv.mod_light.?, "embed_rms_iq4xs_sg16");
+    defer drv.destroyKernel(k_emb);
+    try drv.setArg(k_emb, 0, h_emb);
+    try drv.setArg(k_emb, 1, d_norm);
+    try drv.setArg(k_emb, 2, st);
+    try drv.setArg(k_emb, 3, @as(usize, 0));
+    try drv.setArg(k_emb, 4, @as(usize, 0));
+    try drv.setArg(k_emb, 5, d_cur);
+    try drv.launch(drv.imm_compute, k_emb, @intCast(n_toks), 1, 1, 256, 1, 1);
+    try drv.syncImm();
+
+    var got_emb: [n_toks * H]f32 = undefined;
+    try drv.copySync(&got_emb, d_cur, n_toks * H * 4);
+    var emb_diff: f32 = 0;
+    var row_f32: [H]f32 = undefined;
+    for (0..n_toks) |m| {
+        qc.dequantRowScalar(.iq4_xs, emb_slice[m * emb_rb ..][0..emb_rb], &row_f32);
+        var ss: f32 = 0;
+        for (row_f32) |v| ss += v * v;
+        const inv = 1.0 / @sqrt(ss / @as(f32, H) + 1e-6);
+        for (0..H) |d| {
+            const ref = row_f32[d] * inv * norm_f32[d];
+            emb_diff = @max(emb_diff, @abs(got_emb[m * H + d] - ref));
+        }
+    }
+    try std.testing.expect(emb_diff < 1e-4);
+
+    // 2. IQ3_XXS dense linear (linear_iq3xxs_sg16 M=8 + dequant_iq3xxs_to_f16_sg16)
+    const tq = f.getTensor("blk.20.attn_q.weight").?;
+    try std.testing.expectEqual(gguf.GgmlType.iq3_xxs, tq.ggml_type);
+    const N: usize = 64;
+    const M: usize = 8;
+    const q_rb: usize = @intCast(gguf.GgmlType.iq3_xxs.rowBytes(H));
+    const q_raw = f.tensorSlice(tq)[0 .. N * q_rb];
+
+    const d_iq = try pool.allocDevice(iq.TOTAL_BYTES, 64);
+    defer pool.freeDevice(d_iq, iq.TOTAL_BYTES);
+    try drv.copySync(d_iq, iq.raw_blob.ptr, iq.TOTAL_BYTES);
+
+    const d_wq = try pool.allocDevice(q_raw.len, 64);
+    defer pool.freeDevice(d_wq, q_raw.len);
+    try drv.copySync(d_wq, q_raw.ptr, q_raw.len);
+
+    // 2a. dequant_iq3xxs_to_f16_sg16 vs CPU dequantRowScalar
+    const d_wf16 = try pool.allocDevice(N * H * 2, 64);
+    defer pool.freeDevice(d_wf16, N * H * 2);
+    const k_deq = try drv.createKernel(drv.mod_dp4a.?, "dequant_iq3xxs_to_f16_sg16");
+    defer drv.destroyKernel(k_deq);
+    try drv.setArg(k_deq, 0, d_wq);
+    try drv.setArg(k_deq, 1, d_wf16);
+    try drv.setArg(k_deq, 2, d_iq);
+    try drv.setArg(k_deq, 3, @as(i32, N));
+    try drv.setArg(k_deq, 4, @as(i32, H));
+    try drv.setArg(k_deq, 5, @as(u64, q_rb));
+    try drv.launch(drv.imm_compute, k_deq, (N + 15) / 16, H / 256, 1, 256, 1, 1);
+    try drv.syncImm();
+
+    const got_f16 = try alloc.alloc(u16, N * H);
+    defer alloc.free(got_f16);
+    try drv.copySync(std.mem.sliceAsBytes(got_f16).ptr, d_wf16, N * H * 2);
+    var deq_diff: f32 = 0;
+    for (0..N) |r| {
+        qc.dequantRowScalar(.iq3_xxs, q_raw[r * q_rb ..][0..q_rb], &row_f32);
+        for (0..H) |d| {
+            const ref_h: f32 = @floatCast(@as(f16, @floatCast(row_f32[d])));
+            const got_h: f32 = @floatCast(@as(f16, @bitCast(got_f16[r * H + d])));
+            deq_diff = @max(deq_diff, @abs(got_h - ref_h));
+        }
+    }
+    try std.testing.expect(deq_diff < 1e-4);
+
+    // 2b. linear_iq3xxs_sg16 (M=8) vs CPU dotRowQ8BatchAvx2
+    var hx: [M * H]f32 = undefined;
+    for (0..M) |m| for (0..H) |d| {
+        hx[m * H + d] = @sin(@as(f32, @floatFromInt(d + m * 17)) * 0.043 + 0.1) * 0.6;
+    };
+    var xq_cpu: [M * 72]qc.ActQ8_32Cpu = undefined;
+    for (0..M) |m| qc.quantizeX_Q8_32_cpu(hx[m * H ..][0..H], xq_cpu[m * 72 ..][0..72]);
+
+    const d_x = try pool.allocDevice(M * H * 4, 64);
+    defer pool.freeDevice(d_x, M * H * 4);
+    try drv.copySync(d_x, &hx, M * H * 4);
+    const d_xq = try pool.allocDevice(M * 72 * 40, 64);
+    defer pool.freeDevice(d_xq, M * 72 * 40);
+    const k_quant = try drv.createKernel(drv.mod_dp4a.?, "quant_x_q8_32_sg16");
+    defer drv.destroyKernel(k_quant);
+    try drv.setArg(k_quant, 0, d_x);
+    try drv.setArg(k_quant, 1, d_xq);
+    try drv.setArg(k_quant, 2, @as(i32, M));
+    try drv.setArg(k_quant, 3, @as(i32, H));
+    try drv.launch(drv.imm_compute, k_quant, (M * 72 + 15) / 16, 1, 1, 256, 1, 1);
+    try drv.appendBarrier(drv.imm_compute);
+
+    const d_y = try pool.allocDevice(M * N * 4, 64);
+    defer pool.freeDevice(d_y, M * N * 4);
+    const k_lin = try drv.createKernel(drv.mod_dp4a.?, "linear_iq3xxs_sg16");
+    defer drv.destroyKernel(k_lin);
+    try drv.setArg(k_lin, 0, d_wq);
+    try drv.setArg(k_lin, 1, d_xq);
+    try drv.setArg(k_lin, 2, d_iq);
+    try drv.setArg(k_lin, 3, d_y);
+    try drv.setArg(k_lin, 4, @as(i32, N));
+    try drv.setArg(k_lin, 5, @as(i32, H));
+    try drv.setArg(k_lin, 6, @as(i32, M));
+    try drv.setArg(k_lin, 7, @as(u64, q_rb));
+    try drv.launch(drv.imm_compute, k_lin, (N + 7) / 8, 1, 1, 128, 1, 1);
+    try drv.syncImm();
+
+    var got_y: [M * N]f32 = undefined;
+    try drv.copySync(&got_y, d_y, M * N * 4);
+    var lin_diff: f32 = 0;
+    for (0..N) |r| {
+        var ref_m: [12]f32 = undefined;
+        qc.dotRowQ8BatchAvx2(.iq3_xxs, q_raw[r * q_rb ..][0..q_rb], &xq_cpu, 72, M, &ref_m);
+        for (0..M) |m| lin_diff = @max(lin_diff, @abs(got_y[m * N + r] - ref_m[m]));
+    }
+    try std.testing.expect(lin_diff < 1e-4);
+    std.debug.print("  [Ora IQ4_XS embed + IQ3_XXS deq/lin] PASS (emb={e:.3}, deq={e:.3}, lin={e:.3})\n", .{ emb_diff, deq_diff, lin_diff });
 }

@@ -15,7 +15,7 @@ pub const SLOT_TOKENS: usize = 256;
 pub const ANCHOR_MAX_TOKENS: usize = 24576; // 0..24K pinned system/tools anchor
 pub const DEFAULT_CONTEXT: usize = 200_000;
 pub const MAX_CONTEXT: usize = eng.KV_TOKENS_PER_PAGE * eng.MAX_KV_PAGES_PER_LAYER;
-pub const MAX_PROMPT_SNAPSHOTS: usize = 4;
+pub const MAX_PROMPT_SNAPSHOTS: usize = 6;
 
 /// Exact in-memory PromptState snapshot captured at the end of a clean prefill
 /// (`pos == tokens.items.len`, before decode overwrites SWA rings and ShortConv4).
@@ -641,6 +641,10 @@ pub const HttpServer = struct {
         const tokens = prep.tokens;
         const loopcd = prep.loopcd orelse self.use_loopcd;
 
+        // Check for an already-disconnected client BEFORE touching live GPU state
+        // or snapshots so 0-tok probe disconnects leave the prefix cache intact.
+        if (progress) |p| try p.notify(p.context);
+
         // STRICT EXACT-SNAPSHOT INVARIANT:
         // Never prefill from `matched > 0` unless:
         //   (A) live GPU state is completely valid AND `matched == engine.cur_seq_len` (pure append, zero rewind!), OR
@@ -912,11 +916,15 @@ pub const HttpServer = struct {
         progress.writer = event_writer;
         progress.last = Io.Clock.awake.now(self.io);
         const matched = prefilled catch |err| {
-            self.live_valid = false;
-            self.cache.invalidate();
+            // `prefillPrompt` already invalidated `live_valid` / `cache` if it mutated GPU state.
+            // If it aborted before touching GPU state (0-tok probe disconnect), preserve live cache!
             switch (err) {
                 error.ClientDisconnected, error.WriteFailed => return err,
-                else => return self.inferenceError(req, progress.writer, err),
+                else => {
+                    self.live_valid = false;
+                    self.cache.invalidate();
+                    return self.inferenceError(req, progress.writer, err);
+                },
             }
         };
         const prefill_s = secondsSince(self.io, t_prefill0);
@@ -928,16 +936,17 @@ pub const HttpServer = struct {
         const rng = if (options.seed != null) &seeded else &self.rng;
         var first_sample = true;
         var valid_prefix = true;
+        var decode_mutated = false;
         var decode_completed = false;
         var verify_pos: ?usize = null;
         defer if (decode_completed and valid_prefix) {
-            self.retainPrefix(history.items, verify_pos, if (self.engine.cur_seq_len == prompt_toks.len) first_top else null) catch |err| {
+            self.retainPrefix(history.items, verify_pos, if (self.engine.cur_seq_len == prompt_toks.len) first_top else null, prompt_toks.len) catch |err| {
                 self.live_valid = false;
                 self.cache.invalidate();
                 std.debug.print("[zeink] prefix cache unavailable: {s}\n", .{@errorName(err)});
             };
-        } else {
-            // Aborted or errored request: never leave a half-rewound live state marked valid.
+        } else if (decode_mutated) {
+            // Aborted or errored mid-decode: never leave a half-rewound live state marked valid.
             // Clean pre-decode snapshots remain intact for exact restore on the next turn.
             self.live_valid = false;
             self.cache.invalidate();
@@ -981,6 +990,7 @@ pub const HttpServer = struct {
         var thinking_block_tokens: usize = 0;
         var text_block_tokens: usize = 0;
         var tool_block_tokens: usize = 0;
+        var aborted_tool_loop = false;
         var thinking_drafted: u64 = 0;
         var thinking_accepted: u64 = 0;
         self.spec_eng.resetStats();
@@ -994,7 +1004,7 @@ pub const HttpServer = struct {
                 .tool => .tool,
             });
             try progress.poll();
-            const hit_think_loop = (phase == .thinking and hasRepetitionLoop(history.items, thinking_block_tokens));
+            const hit_think_loop = (phase == .thinking and hasRepetitionLoop(history.items, thinking_block_tokens, false));
             if (hit_think_loop) std.debug.print("\n[zeink] caught repetitive thinking loop at {d} tok — closing <think> early!\n", .{thinking_tokens});
             const thinking_remaining = if (hit_think_loop) @as(usize, 0) else thinking_cap -| thinking_tokens;
             // Cap runaway reasoning without abandoning the live KV prefix.
@@ -1004,6 +1014,7 @@ pub const HttpServer = struct {
                     exhausted = true;
                     break;
                 }
+                decode_mutated = true;
                 valid_prefix = false;
                 self.live_valid = false;
                 self.cache.invalidate();
@@ -1039,6 +1050,7 @@ pub const HttpServer = struct {
                 emitted[0] = next_tok;
                 break :first 1;
             } else step: {
+                decode_mutated = true;
                 valid_prefix = false;
                 self.live_valid = false;
                 self.cache.invalidate();
@@ -1124,20 +1136,21 @@ pub const HttpServer = struct {
                     .thinking => {
                         thinking_tokens += 1;
                         thinking_block_tokens += 1;
-                        if (thinking_tokens == thinking_cap or hasRepetitionLoop(history.items, thinking_block_tokens)) {
+                        if (thinking_tokens == thinking_cap or hasRepetitionLoop(history.items, thinking_block_tokens, false)) {
                             continue :generation;
                         }
                     },
                     .text, .idle => {
                         text_block_tokens += 1;
-                        if (hasRepetitionLoop(history.items, text_block_tokens)) {
+                        if (hasRepetitionLoop(history.items, text_block_tokens, false)) {
                             std.debug.print("\n[zeink] caught repetitive text loop at {d} tok — stopping cleanly!\n", .{gen_count.*});
                             break :generation;
                         }
                     },
                     .tool => {
                         tool_block_tokens += 1;
-                        if (hasRepetitionLoop(history.items, tool_block_tokens)) {
+                        if (hasRepetitionLoop(history.items, tool_block_tokens, true)) {
+                            aborted_tool_loop = true;
                             std.debug.print("\n[zeink] caught repetitive tool-JSON loop at {d} tok — stopping cleanly!\n", .{gen_count.*});
                             break :generation;
                         }
@@ -1147,21 +1160,30 @@ pub const HttpServer = struct {
         }
         decode_completed = true;
 
-        if (utf8_pending.items.len > 0 and !hit_stop) {
+        if (utf8_pending.items.len > 0 and !hit_stop and !aborted_tool_loop) {
             const flushed = try validUtf8(alloc, utf8_pending.items);
             utf8_pending.clearRetainingCapacity();
             chat_stream.feed(-1, false, flushed, false) catch {};
             emitStreamDiffs(alloc, &chat_stream, event_writer, reply, options, reasoning_field, &content_buf, &content_sent, &hit_stop) catch {};
         }
         chat_stream.feed(-1, false, "", true) catch {};
-        if (!hit_stop) {
+        if (!hit_stop and !aborted_tool_loop) {
             emitStreamDiffs(alloc, &chat_stream, event_writer, reply, options, reasoning_field, &content_buf, &content_sent, &hit_stop) catch {};
         }
 
         const n_tools = chat_stream.finalToolCount();
+        var valid_tool_count: usize = 0;
+        var has_incomplete_tool = aborted_tool_loop;
         for (0..n_tools) |ti| {
             const tv = chat_stream.finalToolGet(ti);
-            std.debug.print("[zeink] tool_call[{d}]: {s}({s})\n", .{ ti, tv.name, tv.arguments });
+            const args_ok = isValidJsonObject(alloc, tv.arguments);
+            if (args_ok) {
+                valid_tool_count += 1;
+                std.debug.print("[zeink] tool_call[{d}]: {s}({s})\n", .{ ti, tv.name, tv.arguments });
+            } else {
+                has_incomplete_tool = true;
+                std.debug.print("[zeink] dropped incomplete/invalid tool_call[{d}]: {s} ({d} B truncated JSON)\n", .{ ti, tv.name, tv.arguments.len });
+            }
         }
 
         progress.stopConsole();
@@ -1170,10 +1192,12 @@ pub const HttpServer = struct {
             const drafted = self.spec_eng.total_drafted;
             const accepted = self.spec_eng.total_accepted;
             const acc_pct = if (drafted > 0) 100.0 * @as(f64, @floatFromInt(accepted)) / @as(f64, @floatFromInt(drafted)) else 0.0;
-            const computed: f64 = @floatFromInt(prompt_toks.len - matched);
-            std.debug.print("[zeink] prefill={d} tok in {d:.2}s ({d:.1} tok/s) | cached={d} tok | decode={d} tok in {d:.2}s ({d:.1} tok/s) | resident_once={d}/12 | spec drafted={d} accepted={d} ({d:.1}%) | DFlash2={d} | hot_experts={d}/{d} | LoopCD={} | T={d:.2} think_T={d:.2} thinking={d} tok accepted={d}/{d}\n", .{
-                prompt_toks.len - matched,  prefill_s,                                    computed / prefill_s,                             matched,
-                gen_count.*,                dt,                                           @as(f64, @floatFromInt(gen_count.*)) / dt,        self.engine.model.once_resident_count,
+            const delta_toks = prompt_toks.len - matched;
+            const delta_tps = if (delta_toks > 0) @as(f64, @floatFromInt(delta_toks)) / prefill_s else 0.0;
+            std.debug.print("[zeink] prompt={d} delta={d} cached={d} in {d:.2}s ({d:.1} tok/s) | decode={d} tok in {d:.2}s ({d:.1} tok/s) | resident_once={d}/12 | spec drafted={d} accepted={d} ({d:.1}%) | DFlash2={d} | hot_experts={d}/{d} | LoopCD={} | T={d:.2} think_T={d:.2} thinking={d} tok accepted={d}/{d}\n", .{
+                prompt_toks.len,            delta_toks,                                   matched,                                          prefill_s,
+                delta_tps,                  gen_count.*,                                  dt,                                               @as(f64, @floatFromInt(gen_count.*)) / dt,
+                self.engine.model.once_resident_count,
                 drafted,                    accepted,                                     acc_pct,                                          self.spec_eng.dflash_calls,
                 self.engine.hot_expert_hits - hot_hits_start, self.engine.hot_expert_misses - hot_misses_start, decode_opts.loopcd,
                 options.temperature,        think_temp,                                   thinking_tokens,                                  thinking_accepted,
@@ -1181,9 +1205,9 @@ pub const HttpServer = struct {
             });
         }
 
-        const finish: []const u8 = if (n_tools > 0)
+        const finish: []const u8 = if (valid_tool_count > 0 and !has_incomplete_tool)
             "tool_calls"
-        else if (!hit_stop and (exhausted or gen_count.* >= max_tokens))
+        else if (has_incomplete_tool or (!hit_stop and (exhausted or gen_count.* >= max_tokens)))
             "length"
         else
             "stop";
@@ -1194,17 +1218,19 @@ pub const HttpServer = struct {
             if (options.include_usage) try completionEvent(w, reply, [0]std.json.Value{}, usage, true);
             try endEventStream(w);
         } else {
-            const tool_calls = try alloc.alloc(api.ToolCall, n_tools);
+            var tool_calls_list = try std.ArrayList(api.ToolCall).initCapacity(alloc, valid_tool_count);
             for (0..n_tools) |ti| {
                 const tv = chat_stream.finalToolGet(ti);
-                tool_calls[ti] = .{
+                if (!isValidJsonObject(alloc, tv.arguments)) continue;
+                tool_calls_list.appendAssumeCapacity(.{
                     .id = tv.id,
                     .function = .{
                         .name = tv.name,
                         .arguments = tv.arguments,
                     },
-                };
+                });
             }
+            const tool_calls = tool_calls_list.items;
             const final_content = if (options.stops.items.len > 0) content_buf.items else chat_stream.finalContent();
             const final_reasoning = chat_stream.finalReasoning();
             var out: Io.Writer.Allocating = .init(alloc);
@@ -1231,16 +1257,50 @@ pub const HttpServer = struct {
         return self.prefillPrompt(&prep, save_snapshot, top, null);
     }
 
+    pub fn prefillAbortedProbeForTest(self: *HttpServer, tokens: []const i32, loopcd: bool) !void {
+        const AbortCtx = struct {
+            fn notify(_: *anyopaque) anyerror!void {
+                return error.ClientDisconnected;
+            }
+        };
+        var dummy: u8 = 0;
+        var top: eng.Top128Result = .{};
+        const prep: Prepared = .{
+            .tokens = @constCast(tokens),
+            .spans = &.{},
+            .embeds = &.{},
+            .embed_owned = &.{},
+            .forced_tool = null,
+            .tools_declared = false,
+            .loopcd = loopcd,
+        };
+        const res = self.prefillPrompt(&prep, true, &top, .{ .context = &dummy, .notify = AbortCtx.notify });
+        if (res) |_| return error.ExpectedClientDisconnected else |err| {
+            if (err != error.ClientDisconnected) return err;
+        }
+    }
+
+    pub fn retainPrefixForTest(self: *HttpServer, history: []const i32, prompt_len: usize) !void {
+        try self.retainPrefix(history, null, null, prompt_len);
+    }
+
     pub fn invalidateLiveForTest(self: *HttpServer) void {
         self.live_valid = false;
         self.cache.invalidate();
     }
 
-    fn retainPrefix(self: *HttpServer, history: []const i32, verify_pos: ?usize, top: ?eng.Top128Result) !void {
+    fn retainPrefix(self: *HttpServer, history: []const i32, verify_pos: ?usize, top: ?eng.Top128Result, prompt_len: usize) !void {
         try self.trimVerifiedPrefix(history.len, verify_pos);
         if (self.engine.cur_seq_len > history.len) return error.InvalidPrefixState;
-        try self.cache.recordTokens(history[0..self.engine.cur_seq_len], top);
+        const committed = history[0..self.engine.cur_seq_len];
+        try self.cache.recordTokens(committed, top);
         self.live_valid = true;
+        // Also snapshot the post-decode boundary when we generated tokens so a
+        // subsequent 0-tok probe disconnect never forces Turn 2 to rewind all
+        // the way back to the pre-decode snapshot and re-prefill the assistant turn!
+        if (committed.len > prompt_len) {
+            self.savePromptSnapshotSlot(committed, top orelse .{}, self.cache_loopcd);
+        }
     }
 
     fn trimVerifiedPrefix(self: *HttpServer, len: usize, verify_pos: ?usize) !void {
@@ -1265,35 +1325,109 @@ fn apiError(status: std.http.Status, code: []const u8, message: []const u8) ApiE
     } };
 }
 
-// Repetition breaker for every generation block (thinking, text, tool JSON).
-// Stops a tail that repeats an 8..160-token phrase three times back-to-back,
-// or a 28..320-token phrase twice, instead of emitting a thousand copies.
-test "repetition breaker catches short 3x and long 2x loops only" {
-    var hist: [80]i32 = undefined;
-    for (0..24) |i| hist[i] = @intCast(i % 8);
-    try std.testing.expect(hasRepetitionLoop(hist[0..24], 24));
-    for (0..80) |i| hist[i] = @intCast(i % 40);
-    try std.testing.expect(hasRepetitionLoop(hist[0..80], 80));
-    for (0..80) |i| hist[i] = @intCast(i);
-    try std.testing.expect(!hasRepetitionLoop(hist[0..80], 80));
+fn isValidJsonObject(alloc: std.mem.Allocator, raw: []const u8) bool {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{}) catch return false;
+    defer parsed.deinit();
+    return parsed.value == .object;
 }
 
-fn hasRepetitionLoop(hist: []const i32, block_toks: usize) bool {
+// Strict verbatim periodic repetition breaker for thinking, text, and tool JSON.
+// Structured code / HTML / CSS / JS lookup tables naturally share long boilerplates
+// with varying indices/colors/seeds (e.g. `makeTexture(1..11, ...)`). Therefore we
+// NEVER fire on near-similar patterns or 2x repeats — ONLY on exact verbatim
+// consecutive periodic cycles covering a large minimum token span:
+//   - Short periods (P = 2..63):  >= 4x exact verbatim repeats AND P * K >= min_span (256 text/think, 320 tool)
+//   - Long periods  (P = 64..384): >= 3x exact verbatim repeats AND P * K >= min_span (256 text/think, 320 tool)
+pub fn hasRepetitionLoop(hist: []const i32, block_toks: usize, is_tool: bool) bool {
+    const min_span: usize = if (is_tool) 320 else 256;
     const n = @min(hist.len, block_toks);
-    if (n < 24) return false;
+    if (n < min_span) return false;
     const tail = hist[hist.len - n ..];
-    const max2 = @min(@as(usize, 320), n / 2);
-    var L2: usize = 28;
-    while (L2 <= max2) : (L2 += 1) {
-        if (std.mem.eql(i32, tail[n - L2 .. n], tail[n - 2 * L2 .. n - L2])) return true;
-    }
-    const max3 = @min(@as(usize, 160), n / 3);
-    var L3: usize = 8;
-    while (L3 <= max3) : (L3 += 1) {
-        if (std.mem.eql(i32, tail[n - L3 .. n], tail[n - 2 * L3 .. n - L3]) and
-            std.mem.eql(i32, tail[n - L3 .. n], tail[n - 3 * L3 .. n - 2 * L3])) return true;
+    const max_p = @min(@as(usize, 384), n / 3);
+    const last0 = tail[n - 1];
+    const last1 = tail[n - 2];
+
+    var p: usize = 2;
+    while (p <= max_p) : (p += 1) {
+        // Fast O(1) rejection before touching slices.
+        if (tail[n - 1 - p] != last0 or tail[n - 2 - p] != last1) continue;
+        const min_k: usize = if (p < 64) 4 else 3;
+        const k: usize = @max(min_k, (min_span + p - 1) / p);
+        if (p * k > n) continue;
+        const base = tail[n - p .. n];
+        var matched = true;
+        var rep: usize = 1;
+        while (rep < k) : (rep += 1) {
+            const start = n - (rep + 1) * p;
+            if (!std.mem.eql(i32, tail[start .. start + p], base)) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
     }
     return false;
+}
+
+test "repetition breaker: zero false positives on JS makeTexture(1..11) table; catches strict verbatim loops" {
+    const alloc = std.testing.allocator;
+    // 1. Realistic Three.js texture lookup table (1..11) encoded byte-by-byte as token IDs.
+    //    Shares long `makeTexture(..., 'top', '#...')` boilerplates with varying block IDs & hex colors.
+    const js_table =
+        \\const BLOCK_TEXTURES = {
+        \\  1: { top: makeTexture(1, 'top', '#5ba33b'), side: makeTexture(1, 'side', '#7c5c3b'), bottom: makeTexture(1, 'bottom', '#6b4c2b') },
+        \\  2: { top: makeTexture(2, 'top', '#8a8a8a'), side: makeTexture(2, 'side', '#7a7a7a'), bottom: makeTexture(2, 'bottom', '#6a6a6a') },
+        \\  3: { top: makeTexture(3, 'top', '#7c5c3b'), side: makeTexture(3, 'side', '#6b4c2b'), bottom: makeTexture(3, 'bottom', '#5a3d1f') },
+        \\  4: { top: makeTexture(4, 'top', '#d9c68a'), side: makeTexture(4, 'side', '#cfc080'), bottom: makeTexture(4, 'bottom', '#c4b472') },
+        \\  5: { top: makeTexture(5, 'top', '#6e4f2e'), side: makeTexture(5, 'side', '#5f4225'), bottom: makeTexture(5, 'bottom', '#50361d') },
+        \\  6: { top: makeTexture(6, 'top', '#2f7a2c'), side: makeTexture(6, 'side', '#286c25'), bottom: makeTexture(6, 'bottom', '#215c1f') },
+        \\  7: { top: makeTexture(7, 'top', '#3876c4'), side: makeTexture(7, 'side', '#326bb4'), bottom: makeTexture(7, 'bottom', '#2b5ea0') },
+        \\  8: { top: makeTexture(8, 'top', '#b59461'), side: makeTexture(8, 'side', '#a68553'), bottom: makeTexture(8, 'bottom', '#967647') },
+        \\  9: { top: makeTexture(9, 'top', '#bfe3f2'), side: makeTexture(9, 'side', '#b0d8ea'), bottom: makeTexture(9, 'bottom', '#a1cde0') },
+        \\  10: { top: makeTexture(10, 'top', '#8c3b2b'), side: makeTexture(10, 'side', '#7d3224'), bottom: makeTexture(10, 'bottom', '#6e2a1e') },
+        \\  11: { top: makeTexture(11, 'top', '#f2f5f7'), side: makeTexture(11, 'side', '#e3e8ec'), bottom: makeTexture(11, 'bottom', '#d5dce2') },
+        \\};
+    ;
+    var table_toks = try alloc.alloc(i32, js_table.len);
+    defer alloc.free(table_toks);
+    for (js_table, 0..) |ch, i| {
+        table_toks[i] = ch;
+        try std.testing.expect(!hasRepetitionLoop(table_toks[0 .. i + 1], i + 1, true));
+        try std.testing.expect(!hasRepetitionLoop(table_toks[0 .. i + 1], i + 1, false));
+    }
+
+    // 2. Two verbatim copies of a 40-token helper MUST NOT trigger (previously killed at 2x 28!).
+    var two_x: [80]i32 = undefined;
+    for (0..80) |i| two_x[i] = @intCast(100 + (i % 40));
+    try std.testing.expect(!hasRepetitionLoop(&two_x, two_x.len, true));
+    try std.testing.expect(!hasRepetitionLoop(&two_x, two_x.len, false));
+
+    // 3. Genuine short-period JSON spam `"a":1,` repeated until >= 320 tokens MUST trigger.
+    const json_spam = "\"a\":1,";
+    var spam_toks = try alloc.alloc(i32, 360);
+    defer alloc.free(spam_toks);
+    for (0..360) |i| spam_toks[i] = json_spam[i % json_spam.len];
+    try std.testing.expect(hasRepetitionLoop(spam_toks, 360, true));
+
+    // 4. Genuine `working_directory({})` tool-call spam repeated until >= 320 tokens MUST trigger.
+    const wd_spam = "working_directory({})\n";
+    var wd_toks = try alloc.alloc(i32, 360);
+    defer alloc.free(wd_toks);
+    for (0..360) |i| wd_toks[i] = wd_spam[i % wd_spam.len];
+    try std.testing.expect(hasRepetitionLoop(wd_toks, 360, true));
+
+    // 5. Long period P=120 repeated 3x verbatim (360 tokens) MUST trigger.
+    var long_3x: [360]i32 = undefined;
+    for (0..360) |i| long_3x[i] = @intCast(500 + (i % 120));
+    try std.testing.expect(hasRepetitionLoop(&long_3x, 360, true));
+    try std.testing.expect(hasRepetitionLoop(&long_3x, 360, false));
+
+    // 6. Truncated tool JSON validator rejects incomplete JSON and accepts complete JSON.
+    try std.testing.expect(isValidJsonObject(alloc, "{\"path\":\"index.html\",\"content\":\"ok\"}"));
+    try std.testing.expect(!isValidJsonObject(alloc, "{\"path\":\"index.html\",\"content\":\"9: { top: makeTexture(9, 'top', '#bfe3f2"));
+    try std.testing.expect(!isValidJsonObject(alloc, ""));
 }
 
 fn thinkingTokenCap(root: std.json.Value, override: ?usize) usize {
@@ -1727,7 +1861,22 @@ test "4-slot prompt snapshot ring enforces exact match, invalidation, and ring e
     ring.slots[s_fill].loopcd = true;
     ring.slots[s_fill].valid = true;
 
-    // All 4 slots are now valid -> next pickSaveSlot evicts ring slot 0 (oldest).
-    const s_wrap = ring.pickSaveSlot(12);
+    // All remaining slots fill cleanly before wrapping the 6-slot ring back to slot 0.
+    const t7 = [_]i32{ 1, 2, 3, 4, 10, 11, 99, 98, 97, 100, 101 };
+    const s_fill2 = ring.pickSaveSlot(t7.len);
+    try std.testing.expect(!ring.slots[s_fill2].valid);
+    try ring.slots[s_fill2].tokens.appendSlice(alloc, &t7);
+    ring.slots[s_fill2].loopcd = true;
+    ring.slots[s_fill2].valid = true;
+
+    const t8 = [_]i32{ 1, 2, 3, 4, 10, 11, 99, 98, 97, 100, 101, 102 };
+    const s_fill3 = ring.pickSaveSlot(t8.len);
+    try std.testing.expect(!ring.slots[s_fill3].valid);
+    try ring.slots[s_fill3].tokens.appendSlice(alloc, &t8);
+    ring.slots[s_fill3].loopcd = true;
+    ring.slots[s_fill3].valid = true;
+
+    // All 6 slots are now valid -> next pickSaveSlot evicts ring slot 0 (oldest).
+    const s_wrap = ring.pickSaveSlot(14);
     try std.testing.expectEqual(@as(usize, 0), s_wrap);
 }

@@ -15,6 +15,8 @@ param(
     [string]$Model,
 
     [switch]$NoZeink,
+    [switch]$OraModel,
+    [switch]$Iq2sModel,
     [switch]$MidModel,
     [switch]$QualityModel,
     [switch]$NoDraft,
@@ -53,14 +55,16 @@ Start-Zeink.ps1 - Zeink (Inkling-2-Mini on Intel Arc B580), OpenAI-compatible AP
 
 Usage:
   .\Start-Zeink.cmd
-  .\Start-Zeink.ps1 [-Model <path>] [-MidModel | -QualityModel] [-NoZeink]
+  .\Start-Zeink.ps1 [-Model <path>] [-OraModel | -Iq2sModel | -MidModel | -QualityModel] [-NoZeink]
                     [-NoDraft] [-NoVision] [-Context <n>] [-HostAddr <addr>]
                     [-Port <n>] [-Help] [-DryRun] [zeink CLI flags...]
 
 Launcher options:
   -Model <path>     Explicit model path (.gguf or packed .zeink).
-  -MidModel         Q2_K_XL profile instead of the default IQ2_S.
-  -QualityModel     IQ3_S profile instead of the default IQ2_S.
+  -OraModel         Ora-2.6bpw profile (default when present, falls back to IQ2_S).
+  -Iq2sModel        IQ2_S profile explicitly.
+  -MidModel         Q2_K_XL profile.
+  -QualityModel     IQ3_S profile.
   -NoZeink          Choose .gguf even when a packed .zeink sibling exists.
   -NoDraft          Disable the DFlash 2 drafter.
   -Fast             Flagship preset (DEFAULT ON): WS3P + L17-Coda 5.0 + WHT-KV4 Sparse.
@@ -134,15 +138,27 @@ function Resolve-ModelPath {
     return $null
 }
 
-if ($MidModel -and $QualityModel) {
-    throw 'Use at most one of -MidModel or -QualityModel.'
+$profileFlags = @($OraModel, $Iq2sModel, $MidModel, $QualityModel) | Where-Object { $_ }
+if ($profileFlags.Count -gt 1) {
+    throw 'Use at most one of -OraModel, -Iq2sModel, -MidModel, or -QualityModel.'
 }
-$profile = if ($QualityModel) { 'Inkling-2-Mini-GSQ-RCO-IQ3_S' }
-           elseif ($MidModel) { 'Inkling-2-Mini-GSQ-RCO-Q2_K_XL' }
-           else { 'Inkling-2-Mini-GSQ-RCO-IQ2_S' }
 
-$lookup = if ($Model) { $Model } else { $profile }
-$modelPath = Resolve-ModelPath -Name $lookup -Dirs $modelDirs -PreferPacked (-not $NoZeink)
+if ($Model) {
+    $modelPath = Resolve-ModelPath -Name $Model -Dirs $modelDirs -PreferPacked (-not $NoZeink)
+} elseif ($QualityModel) {
+    $modelPath = Resolve-ModelPath -Name 'Inkling-2-Mini-GSQ-RCO-IQ3_S' -Dirs $modelDirs -PreferPacked (-not $NoZeink)
+} elseif ($MidModel) {
+    $modelPath = Resolve-ModelPath -Name 'Inkling-2-Mini-GSQ-RCO-Q2_K_XL' -Dirs $modelDirs -PreferPacked (-not $NoZeink)
+} elseif ($Iq2sModel) {
+    $modelPath = Resolve-ModelPath -Name 'Inkling-2-Mini-GSQ-RCO-IQ2_S' -Dirs $modelDirs -PreferPacked (-not $NoZeink)
+} elseif ($OraModel) {
+    $modelPath = Resolve-ModelPath -Name 'Inkling-2-Mini-Ora-2.6bpw' -Dirs $modelDirs -PreferPacked (-not $NoZeink)
+} else {
+    $modelPath = Resolve-ModelPath -Name 'Inkling-2-Mini-Ora-2.6bpw' -Dirs $modelDirs -PreferPacked (-not $NoZeink)
+    if (-not $modelPath) {
+        $modelPath = Resolve-ModelPath -Name 'Inkling-2-Mini-GSQ-RCO-IQ2_S' -Dirs $modelDirs -PreferPacked (-not $NoZeink)
+    }
+}
 
 # Optional siblings are looked up beside the model first, then in the search dirs.
 $modelFolder = if ($modelPath) { Split-Path -Parent $modelPath } else { $modelDirs[0] }

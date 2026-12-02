@@ -181,6 +181,62 @@ SG16 kernel void embed_rms_sg16(
     }
 }
 
+// 1b. Token Embedding for IQ4_XS (Host-USM IQ4_XS lookup + RMSNorm + optional Vision bypass)
+// Single-pass Host-USM read: 256 threads decode all 9 superblocks (2304 elems) into registers once!
+constant char LIGHT_IQ4NL_LUT[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+SG16 kernel void embed_rms_iq4xs_sg16(
+    global const uchar* emb_iq4xs,
+    global const float* norm_w,
+    global const StepState* st,
+    global const uchar* is_img,
+    global const float* img_emb,
+    global float* cur_out)
+{
+    local float sh[16];
+    int m = (int)get_group_id(0);
+    int tid = (int)get_local_id(0);
+    if (m >= st->m) return;
+    global float* dst = cur_out + (ulong)m * INK_D;
+    if (is_img != 0 && is_img[m] != 0) {
+        global const float* src = img_emb + (ulong)m * INK_D;
+        for (int d = tid; d < INK_D; d += 256) dst[d] = src[d];
+        return;
+    }
+    int id = st->tok_ids[m];
+    // 2304 = 9 superblocks * 136 bytes = 1224 bytes/row
+    global const uchar* row = emb_iq4xs + (ulong)id * 1224ul;
+    int ib = tid >> 5;           // 0..7 sub-block (32 elems each)
+    int hi = (tid >> 4) & 1;     // 0: elems 0..15 (low nibble), 1: elems 16..31 (high nibble)
+    int j = tid & 15;            // 0..15 byte index inside sub-block
+    float vals[9];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int sb = 0; sb < 9; ++sb) {
+        global const uchar* blk = row + (ulong)sb * 136ul;
+        ushort d_bits = (ushort)blk[0] | ((ushort)blk[1] << 8);
+        ushort sh_bits = (ushort)blk[2] | ((ushort)blk[3] << 8);
+        float d = (float)as_half(d_bits);
+        int lo = (blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+        int hib = (int)(((sh_bits >> (2 * ib)) & 3u) << 4);
+        float dl = d * (float)((lo | hib) - 32);
+        uchar qb = blk[8 + ib * 16 + j];
+        uint q = hi ? (uint)(qb >> 4) : (uint)(qb & 15u);
+        float v = dl * (float)LIGHT_IQ4NL_LUT[q];
+        vals[sb] = v;
+        ss += v * v;
+    }
+    float inv = rsqrt(wg_sum16(ss, sh) / (float)INK_D + INK_RMS_EPS);
+    #pragma unroll
+    for (int sb = 0; sb < 9; ++sb) {
+        int d = sb * 256 + tid;
+        dst[d] = vals[sb] * inv * norm_w[d];
+    }
+}
+
 // 2. Attention-Residual Mix (1..4 queries, exact block norm + softmax + optional copy_cur)
 SG16 kernel void attn_res_mix_sg16(
     global const float* blocks_buf,

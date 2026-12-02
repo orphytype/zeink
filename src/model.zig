@@ -130,6 +130,8 @@ pub const LayerWeights = struct {
     // Routed MoE Experts (128 experts)
     gu_type: gguf.GgmlType = .iq3_s,
     dn_type: gguf.GgmlType = .iq4_nl,
+    dn_scale: ?[*]u8 = null, // optional [128] f32 per-expert tensor scale for NVFP4 down-projections
+    dn_scale_host: ?[]const f32 = null,
     gu_row_bytes: u64 = 0,
     dn_row_bytes: u64 = 0,
     gu_exp_bytes: u64 = 0,
@@ -207,9 +209,10 @@ pub const Model = struct {
     // Shared IQ lookup tables on GPU (33,936 B)
     iq_grids_dev: [*]u8 = undefined,
 
-    // Host-USM BF16 token embeddings (883.4 MiB, 0 MiB VRAM!)
+    // Host-USM token embeddings (BF16 or IQ4_XS, 0 MiB VRAM!)
     embed_host: [*]u8 = undefined,
     embed_bytes: usize = 0,
+    embed_type: gguf.GgmlType = .bf16,
 
     // Trunk norms & unembed (Tier 1 VRAM)
     embed_norm: [*]u8 = undefined,
@@ -484,9 +487,11 @@ pub const Model = struct {
         // 1. IQ codebook tables
         self.iq_grids_dev = try self.uploadRaw(iq.raw_blob[0..iq.TOTAL_BYTES]);
 
-        // 2. Host-USM BF16 token embeddings (0 MiB VRAM!)
+        // 2. Host-USM token embeddings (BF16 or IQ4_XS, 0 MiB VRAM!)
         const te_ti = gf.getTensor("token_embd.weight") orelse return error.MissingTensor;
+        if (te_ti.ggml_type != .bf16 and te_ti.ggml_type != .iq4_xs) return error.UnsupportedEmbeddingType;
         const te_raw = gf.tensorSlice(te_ti);
+        self.embed_type = te_ti.ggml_type;
         self.embed_bytes = te_raw.len;
         self.embed_host = try self.pool.allocHostPinned(te_raw.len, 4096);
         @memcpy(self.embed_host[0..te_raw.len], te_raw);
@@ -577,6 +582,11 @@ pub const Model = struct {
                 return error.InvalidPackedExpertShape;
             lw.gu_type = gu_ti.ggml_type;
             lw.dn_type = dn_ti.ggml_type;
+            if (gf.getTensor(try std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_down_exps.scale", .{il}))) |sc_ti| {
+                const sc_raw = gf.tensorSlice(sc_ti);
+                lw.dn_scale = try self.uploadRaw(sc_raw);
+                lw.dn_scale_host = @alignCast(std.mem.bytesAsSlice(f32, sc_raw));
+            }
             lw.gu_row_bytes = lw.gu_type.rowBytes(H);
             lw.dn_row_bytes = lw.dn_type.rowBytes(I);
             lw.gu_exp_bytes = gu_raw.len / N_EXP;

@@ -817,7 +817,50 @@ fn runPrefixCheck(
         }
     }
 
-    std.debug.print("[prefix-check] PASS: ALL 3 multi-page steps (14.5K -> 18K -> 22K + 64-part decode + SWA wrap + 0-tok abort) are 100% BIT-EXACT (max|dlogit| = 0.000e0)!\n", .{});
+    // 3. Bug #2 regression: Turn-N post-decode continuation + pre-mutation 0-tok probe abort!
+    //    Advance 1,500 assistant tokens past Step 3, retain post-decode prefix+snapshot, fire a 0-tok
+    //    probe disconnect BEFORE GPU mutation, then prefill Turn 4 (+1,500 new tool-result tokens)
+    //    and verify matched == full committed length (NOT rewinding 1,500 tok!) AND delta completes fast.
+    {
+        const s3_len = step_tokens[2].len;
+        const asst_len: usize = 1500;
+        const tool_len: usize = 1500;
+        var turn4_toks = try alloc.alloc(i32, s3_len + asst_len + tool_len);
+        defer alloc.free(turn4_toks);
+        @memcpy(turn4_toks[0..s3_len], step_tokens[2]);
+        for (0..asst_len) |i| turn4_toks[s3_len + i] = @intCast(600 + (i * 29) % 10000);
+        for (0..tool_len) |i| turn4_toks[s3_len + asst_len + i] = @intCast(700 + (i * 41) % 10000);
+
+        // Cold reference for Turn 4
+        var cold_t4: eng.Top128Result = .{};
+        try engine.resetState();
+        try engine.prefill(turn4_toks, 0, opts, &cold_t4);
+
+        // Warm path: restore Step 3 snapshot, advance 1500 assistant tokens (already committed), retainPrefix!
+        var s3_top: eng.Top128Result = .{};
+        _ = try http_srv.prefillTokensForTest(step_tokens[2], true, use_loopcd, &s3_top);
+        try engine.prefill(turn4_toks[s3_len .. s3_len + asst_len], s3_len, opts, null);
+        try http_srv.retainPrefixForTest(turn4_toks[0 .. s3_len + asst_len], s3_len);
+
+        // Fire a 0-tok client disconnect probe BEFORE Turn 4: must NOT invalidate live cache!
+        try http_srv.prefillAbortedProbeForTest(turn4_toks, use_loopcd);
+
+        // Now run Turn 4: must match full s3_len + asst_len and only prefill tool_len (1500 tok)!
+        var warm_t4: eng.Top128Result = .{};
+        const t4_start = std.Io.Clock.awake.now(io);
+        const m4 = try http_srv.prefillTokensForTest(turn4_toks, true, use_loopcd, &warm_t4);
+        const t4_s = @as(f64, @floatFromInt(t4_start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
+        if (m4 != s3_len + asst_len) {
+            std.debug.print("[prefix-check] Turn 4 post-decode cache MISS: matched={d}, expected={d}!\n", .{ m4, s3_len + asst_len });
+            return error.PrefixCacheSnapshotMismatch;
+        }
+        try compareTop128("Turn 4 (post-decode + 0-tok probe abort, 1500 delta vs cold)", warm_t4, cold_t4);
+        std.debug.print("[prefix-check] Turn 4 delta={d} tok (cached={d}) in {d:.2}s ({d:.1} tok/s) — post-decode snapshot + 0-tok abort preserved!\n", .{
+            tool_len, m4, t4_s, @as(f64, @floatFromInt(tool_len)) / @max(t4_s, 1e-6),
+        });
+    }
+
+    std.debug.print("[prefix-check] PASS: ALL 3 multi-page steps (14.5K -> 18K -> 22K + 64-part decode + SWA wrap + 0-tok abort) + Turn-4 post-decode delta are 100% BIT-EXACT (max|dlogit| = 0.000e0)!\n", .{});
 }
 
 /// 64K 3-Needle Recall + 40K/64K Decode Throughput Verification:

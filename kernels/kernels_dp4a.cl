@@ -59,6 +59,23 @@ inline uint ld_u32_u16(global const uchar* p) {
 inline int pack4_s8(int a, int b, int c, int d) {
     return (a & 0xFF) | ((b & 0xFF) << 8) | ((c & 0xFF) << 16) | ((d & 0xFF) << 24);
 }
+// Tableless register-only UE4M3 * 0.5 micro-scale and 2x-scaled FP4 E2M1 decode for NVFP4 (type 40).
+inline float ue4m3_half_to_f32(uchar x) {
+    if (x == 0 || x == 0x7Fu) return 0.0f;
+    uint e = ((uint)x >> 3) & 0xFu;
+    uint m = (uint)x & 0x7u;
+    if (e == 0u) return (float)m * (1.0f / 1024.0f);
+    return as_float(((e + 119u) << 23) | (m << 20));
+}
+inline int nvfp4_val(uint q) {
+    uint m = q & 7u;
+    int mag = (m < 2u) ? (int)m : (int)((2u + (m & 1u)) << ((m >> 1) - 1u));
+    return (q & 8u) ? -mag : mag;
+}
+inline int pack4_nvfp4(uint q4) {
+    return pack4_s8(nvfp4_val(q4 & 15u), nvfp4_val((q4 >> 8) & 15u),
+                    nvfp4_val((q4 >> 16) & 15u), nvfp4_val((q4 >> 24) & 15u));
+}
 inline int apply_sign4_swar(uint g32, uchar signs, int sb) {
     uint idx = ((uint)signs >> sb) & 15u;
     uint nz = (g32 + 0x7F7F7F7Fu) & 0x80808080u;
@@ -538,6 +555,102 @@ SG16 kernel void dequant_mat_to_f16_sg16(
     } else if (ggml_type == 0) { // F32
         global const float* fs = (global const float*)(row + (ulong)sb * 1024ul);
         for (int i = lane; i < 256; i += 16) dst[i] = (half)fs[i];
+    }
+}
+
+// SLM-cached IQ3_XXS -> FP16 dequantizer for dense Coda attn_q.weight XMX prefill.
+// Grid: gx = (N + 15) / 16, gy = K / 256, local = 256.
+SG16 kernel void dequant_iq3xxs_to_f16_sg16(
+    global const uchar* W,
+    global half* W_f16,
+    global const uchar* iq_grids,
+    int N, int K, ulong row_bytes)
+{
+    local uint sh_gt[256];
+    local uchar sh_ks[128];
+    int tid = (int)get_local_id(0);
+    sh_gt[tid] = ((global const uint*)(iq_grids + OFF_IQ3XXS))[tid];
+    if (tid < 128) sh_ks[tid] = iq_grids[OFF_KSIGNS + tid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int sg = tid >> 4, lane = tid & 15;
+    int r = (int)get_group_id(0) * 16 + sg;
+    int sb = (int)get_group_id(1);
+    if (r >= N) return;
+
+    global const uchar* blk = W + (ulong)r * row_bytes + (ulong)sb * 98ul;
+    global half* dst = W_f16 + (ulong)r * (ulong)K + (ulong)sb * 256ul;
+    int ib = lane >> 1, hi_h = lane & 1, l0 = hi_h * 2;
+    uint aux = ld_u32_u16(blk + 66 + ib * 4);
+    float db = ld_f16_al(blk) * (0.5f + (float)(aux >> 28)) * 0.5f;
+    uint q4 = ld_u32_u16(blk + 2 + lane * 4);
+    uchar s0 = sh_ks[(aux >> (7 * l0)) & 127u];
+    uchar s1 = sh_ks[(aux >> (7 * (l0 + 1))) & 127u];
+    char4 w0 = as_char4(apply_sign4_swar(sh_gt[q4 & 0xFFu], s0, 0));
+    char4 w1 = as_char4(apply_sign4_swar(sh_gt[(q4 >> 8) & 0xFFu], s0, 4));
+    char4 w2 = as_char4(apply_sign4_swar(sh_gt[(q4 >> 16) & 0xFFu], s1, 0));
+    char4 w3 = as_char4(apply_sign4_swar(sh_gt[q4 >> 24], s1, 4));
+    int o0 = ib * 32 + l0 * 8;
+    dst[o0 + 0] = (half)((float)w0.x * db); dst[o0 + 1] = (half)((float)w0.y * db);
+    dst[o0 + 2] = (half)((float)w0.z * db); dst[o0 + 3] = (half)((float)w0.w * db);
+    dst[o0 + 4] = (half)((float)w1.x * db); dst[o0 + 5] = (half)((float)w1.y * db);
+    dst[o0 + 6] = (half)((float)w1.z * db); dst[o0 + 7] = (half)((float)w1.w * db);
+    dst[o0 + 8]  = (half)((float)w2.x * db); dst[o0 + 9]  = (half)((float)w2.y * db);
+    dst[o0 + 10] = (half)((float)w2.z * db); dst[o0 + 11] = (half)((float)w2.w * db);
+    dst[o0 + 12] = (half)((float)w3.x * db); dst[o0 + 13] = (half)((float)w3.y * db);
+    dst[o0 + 14] = (half)((float)w3.z * db); dst[o0 + 15] = (half)((float)w3.w * db);
+}
+
+// SLM-cached batched IQ3_XXS dense linear (M = 1..12, single weight read per row!).
+// Grid: gx = (N + 7) / 8, gy = 1, local = 128 (8 SG16s amortizing 1.1 KB SLM table).
+SG16 kernel void linear_iq3xxs_sg16(
+    global const uchar* W, global const ActQ8_32* Xq, global const uchar* iq_grids, global float* Y,
+    int N, int K, int M, ulong row_bytes)
+{
+    local uint sh_gt[256];
+    local uchar sh_ks[128];
+    int tid = (int)get_local_id(0);
+    int lsz = (int)get_local_size(0);
+    global const uint* gs = (global const uint*)(iq_grids + OFF_IQ3XXS);
+    for (int i = tid; i < 256; i += lsz) sh_gt[i] = gs[i];
+    for (int i = tid; i < 128; i += lsz) sh_ks[i] = iq_grids[OFF_KSIGNS + i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int nsg = lsz >> 4;
+    int r = (int)get_group_id(0) * nsg + (tid >> 4);
+    int lane = tid & 15;
+    if (r >= N) return;
+
+    global const uchar* row = W + (ulong)r * row_bytes;
+    int nb = K >> 8, nb32 = K >> 5;
+    int ib = lane >> 1, hi_h = lane & 1, l0 = hi_h * 2;
+    float acc[12];
+    #pragma unroll
+    for (int t = 0; t < 12; ++t) acc[t] = 0.0f;
+
+    for (int sb = 0; sb < nb; ++sb) {
+        global const uchar* blk = row + (ulong)sb * 98ul;
+        uint aux = ld_u32_u16(blk + 66 + ib * 4);
+        float db = ld_f16_al(blk) * (0.5f + (float)(aux >> 28)) * 0.5f;
+        uint q4 = ld_u32_u16(blk + 2 + lane * 4);
+        uchar s0 = sh_ks[(aux >> (7 * l0)) & 127u];
+        uchar s1 = sh_ks[(aux >> (7 * (l0 + 1))) & 127u];
+        int w0 = apply_sign4_swar(sh_gt[q4 & 0xFFu], s0, 0);
+        int w1 = apply_sign4_swar(sh_gt[(q4 >> 8) & 0xFFu], s0, 4);
+        int w2 = apply_sign4_swar(sh_gt[(q4 >> 16) & 0xFFu], s1, 0);
+        int w3 = apply_sign4_swar(sh_gt[q4 >> 24], s1, 4);
+        for (int t = 0; t < M; ++t) {
+            global const ActQ8_32* xp = Xq + (ulong)t * (ulong)nb32 + sb * 8 + ib;
+            int id = __builtin_IB_dp4a_ss(0, w0, xp->q[l0 * 2 + 0]);
+            id = __builtin_IB_dp4a_ss(id, w1, xp->q[l0 * 2 + 1]);
+            id = __builtin_IB_dp4a_ss(id, w2, xp->q[l0 * 2 + 2]);
+            id = __builtin_IB_dp4a_ss(id, w3, xp->q[l0 * 2 + 3]);
+            acc[t] += (float)id * (db * xp->d);
+        }
+    }
+    for (int t = 0; t < M; ++t) {
+        float s = sub_group_reduce_add(acc[t]);
+        if (lane == 0) Y[(ulong)t * (ulong)N + r] = s;
     }
 }
 
@@ -1089,6 +1202,30 @@ inline float dot_iq4_nl_coalesced(global const uchar* row, global const ActQ8_32
     return sub_group_reduce_add(acc);
 }
 
+// 100%-Coalesced Tableless NVFP4 (type 40, 36 B / 64 elems):
+// 2 contiguous blocks per iteration (18 blocks = 9 iterations for K=1152!).
+inline float dot_nvfp4_coalesced(global const uchar* row, global const ActQ8_32* xq, int K, int lane) {
+    int nb = K >> 6;
+    int sub = lane >> 3;          // 0 or 1 (which block of the pair)
+    int s = (lane >> 1) & 3;      // 0..3 (16-elem sub-block)
+    int h = lane & 1;             // 0..1 (4B uint within 8B sub-block qs)
+    int q_lo = (s & 1) * 4 + h;
+    int q_hi = q_lo + 2;
+    float acc = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += 2) {
+        int b = b0 + sub;
+        global const uchar* blk = row + (ulong)b * 36ul;
+        float wd = ue4m3_half_to_f32(blk[s]);
+        uint q4 = ld_u32_u16(blk + 4 + s * 8 + h * 4);
+        int wl = pack4_nvfp4(q4);
+        int wh = pack4_nvfp4(q4 >> 4);
+        global const ActQ8_32* xp = xq + b * 2 + (s >> 1);
+        int id = __builtin_IB_dp4a_ss(__builtin_IB_dp4a_ss(0, wl, xp->q[q_lo]), wh, xp->q[q_hi]);
+        acc += (float)id * (wd * xp->d);
+    }
+    return sub_group_reduce_add(acc);
+}
+
 // Individual 100%-coalesced (ib = lane >> 1, hi_h = lane & 1) single-row IQ dot helpers (ZERO spill in 128-GRF!)
 inline float dot_iq3s_c(global const uchar* row, global const ActQ8_32* xq, global const uint* gt, int nb, int lane) {
     int ib = lane >> 1, hi_h = lane & 1, l0 = hi_h * 2;
@@ -1281,6 +1418,7 @@ SG16 kernel void linear_dp4a_sg16(
         float val = 0.0f;
         switch (ggml_type) {
             case 42: val = dot_q2_0_coalesced(row, xm, K, lane); break;
+            case 40: val = dot_nvfp4_coalesced(row, xm, K, lane); break;
             case 20: val = dot_iq4_nl_coalesced(row, xm, K, lane); break;
             case 19: val = dot_iq1s_c(row, xm, (global const ulong*)(iq_grids + OFF_IQ1S), nb, lane); break;
             case 29: val = dot_iq1m_c(row, xm, (global const ulong*)(iq_grids + OFF_IQ1S), nb, lane); break;
@@ -3468,3 +3606,101 @@ SG16 kernel void NAME(global const uchar* exps, global const int* ids, \
 
 ZEINK_DN_BODY(moe_dn_grp_zeink_q2, true)
 ZEINK_DN_BODY(moe_dn_grp_zeink_iq4, false)
+
+// ---- Tableless NVFP4 MoE Down Kernels (M=1, Grouped Unpacked, Grouped Packed .zeink) ----
+// All apply per-expert F32 `dn_scale[e]` once in the FP32 epilogue.
+SG16 kernel void moe_dn_nvfp4_m1_sg16(
+    global const uchar* exps_base, global const int* topk_idx, global const float* topk_w,
+    global const ActQ8_32* Hq, global float* y_pairs,
+    ulong exp_bytes, ulong row_bytes, int K_top, global const float* dn_scale)
+{
+    int pid = (int)get_group_id(0);
+    if (pid >= K_top) return;
+    int nsg = (int)get_local_size(0) >> 4;
+    int r = (int)get_group_id(1) * nsg + ((int)get_local_id(0) >> 4);
+    int lane = (int)get_local_id(0) & 15;
+    if (r >= 2304) return;
+    int e = topk_idx[pid];
+    global const uchar* row = exps_base + (ulong)e * exp_bytes + (ulong)r * row_bytes;
+    float sum = dot_nvfp4_coalesced(row, Hq + (ulong)pid * 36ul, 1152, lane);
+    if (lane == 0) {
+        float es = (dn_scale != 0) ? dn_scale[e] : 1.0f;
+        y_pairs[(ulong)pid * 2304 + r] = sum * (topk_w[pid] * es);
+    }
+}
+
+#define NVFP4_DN_GRP_BODY(NAME, PACKED) \
+SG16 kernel void NAME( \
+    global const uchar* exps_base, \
+    global const int* u_exp, global const int* u_off, global const int* u_cnt, \
+    global const int* sorted_pids, global const float* topk_w, \
+    global const ActQ8_32* Hq, global float* y_pairs, global const int* n_uniq_buf, \
+    ulong exp_bytes, ulong row_bytes, global const float* dn_scale) \
+{ \
+    int ug = (int)get_group_id(0); \
+    if (ug >= n_uniq_buf[0]) return; \
+    int nsg = (int)get_local_size(0) >> 4; \
+    int r = (int)get_group_id(1) * nsg + ((int)get_local_id(0) >> 4); \
+    int lane = (int)get_local_id(0) & 15; \
+    if (r >= 2304) return; \
+    int e = u_exp[ug], off = u_off[ug], cnt = u_cnt[ug]; \
+    float es = (dn_scale != 0) ? dn_scale[e] : 1.0f; \
+    int slot = r & 15; \
+    global const uchar* base_ptr = (PACKED) \
+        ? (exps_base + (ulong)e * exp_bytes + (ulong)(r & ~15) * row_bytes) \
+        : (exps_base + (ulong)e * exp_bytes + (ulong)r * row_bytes); \
+    int sub = lane >> 3, s = (lane >> 1) & 3, h = lane & 1; \
+    int q_lo = (s & 1) * 4 + h, q_hi = q_lo + 2; \
+    if (cnt == 1) { \
+        int pid = sorted_pids[off]; \
+        float acc = 0.0f; \
+        for (int b0 = 0; b0 < 18; b0 += 2) { \
+            int b = b0 + sub; \
+            global const uchar* blk = base_ptr + (ulong)b * ((PACKED) ? 576ul : 36ul); \
+            float wd = ue4m3_half_to_f32(blk[(PACKED) ? (slot * 4 + s) : s]); \
+            uint q4 = (PACKED) ? ((global const uint*)(blk + 64 + slot * 32))[s * 2 + h] \
+                               : ld_u32_u16(blk + 4 + s * 8 + h * 4); \
+            int wl = pack4_nvfp4(q4); \
+            int wh = pack4_nvfp4(q4 >> 4); \
+            global const ActQ8_32* xp = Hq + (ulong)pid * 36ul + b * 2 + (s >> 1); \
+            int id = __builtin_IB_dp4a_ss(__builtin_IB_dp4a_ss(0, wl, xp->q[q_lo]), wh, xp->q[q_hi]); \
+            acc += (float)id * (wd * xp->d); \
+        } \
+        float v = sub_group_reduce_add(acc); \
+        if (lane == 0) y_pairs[(ulong)pid * 2304 + r] = v * (topk_w[pid] * es); \
+        return; \
+    } \
+    for (int c0 = 0; c0 < cnt; c0 += 4) { \
+        int mt = min(4, cnt - c0); \
+        int p0 = sorted_pids[off + c0]; \
+        int p1 = (mt > 1) ? sorted_pids[off + c0 + 1] : p0; \
+        int p2 = (mt > 2) ? sorted_pids[off + c0 + 2] : p0; \
+        int p3 = (mt > 3) ? sorted_pids[off + c0 + 3] : p0; \
+        ulong b0p = (ulong)p0 * 36ul, b1p = (ulong)p1 * 36ul, b2p = (ulong)p2 * 36ul, b3p = (ulong)p3 * 36ul; \
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
+        for (int b0 = 0; b0 < 18; b0 += 2) { \
+            int b = b0 + sub; \
+            global const uchar* blk = base_ptr + (ulong)b * ((PACKED) ? 576ul : 36ul); \
+            float wd = ue4m3_half_to_f32(blk[(PACKED) ? (slot * 4 + s) : s]); \
+            uint q4 = (PACKED) ? ((global const uint*)(blk + 64 + slot * 32))[s * 2 + h] \
+                               : ld_u32_u16(blk + 4 + s * 8 + h * 4); \
+            int wl = pack4_nvfp4(q4); \
+            int wh = pack4_nvfp4(q4 >> 4); \
+            int xoff = b * 2 + (s >> 1); \
+            global const ActQ8_32* xp = Hq + b0p + xoff; \
+            a0 += (float)__builtin_IB_dp4a_ss(__builtin_IB_dp4a_ss(0, wl, xp->q[q_lo]), wh, xp->q[q_hi]) * (wd * xp->d); \
+            if (mt > 1) { xp = Hq + b1p + xoff; a1 += (float)__builtin_IB_dp4a_ss(__builtin_IB_dp4a_ss(0, wl, xp->q[q_lo]), wh, xp->q[q_hi]) * (wd * xp->d); } \
+            if (mt > 2) { xp = Hq + b2p + xoff; a2 += (float)__builtin_IB_dp4a_ss(__builtin_IB_dp4a_ss(0, wl, xp->q[q_lo]), wh, xp->q[q_hi]) * (wd * xp->d); } \
+            if (mt > 3) { xp = Hq + b3p + xoff; a3 += (float)__builtin_IB_dp4a_ss(__builtin_IB_dp4a_ss(0, wl, xp->q[q_lo]), wh, xp->q[q_hi]) * (wd * xp->d); } \
+        } \
+        float v = sub_group_reduce_add(a0); \
+        if (lane == 0) y_pairs[(ulong)p0 * 2304 + r] = v * (topk_w[p0] * es); \
+        if (mt > 1) { v = sub_group_reduce_add(a1); if (lane == 0) y_pairs[(ulong)p1 * 2304 + r] = v * (topk_w[p1] * es); } \
+        if (mt > 2) { v = sub_group_reduce_add(a2); if (lane == 0) y_pairs[(ulong)p2 * 2304 + r] = v * (topk_w[p2] * es); } \
+        if (mt > 3) { v = sub_group_reduce_add(a3); if (lane == 0) y_pairs[(ulong)p3 * 2304 + r] = v * (topk_w[p3] * es); } \
+    } \
+}
+
+NVFP4_DN_GRP_BODY(moe_dn_grp_nvfp4_sg16, false)
+NVFP4_DN_GRP_BODY(moe_dn_grp_zeink_nvfp4, true)
+#undef NVFP4_DN_GRP_BODY

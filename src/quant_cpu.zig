@@ -687,8 +687,31 @@ pub fn dequantRowScalar(t: gguf.GgmlType, raw: []const u8, dst: []f32) void {
                 }
             }
         },
+        .nvfp4 => {
+            const kvals = [16]i8{ 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+            const nb = dst.len / 64;
+            for (0..nb) |b| {
+                const blk = raw[b * 36 ..][0..36];
+                for (0..4) |s| {
+                    const d = ue4m3HalfToF32(blk[s]);
+                    for (0..8) |j| {
+                        const q = blk[4 + s * 8 + j];
+                        dst[b * 64 + s * 16 + j] = @as(f32, @floatFromInt(kvals[q & 0x0F])) * d;
+                        dst[b * 64 + s * 16 + 8 + j] = @as(f32, @floatFromInt(kvals[q >> 4])) * d;
+                    }
+                }
+            }
+        },
         else => @memset(dst, 0.0),
     }
+}
+
+pub inline fn ue4m3HalfToF32(x: u8) f32 {
+    if (x == 0 or x == 0x7F) return 0.0;
+    const e: u32 = (x >> 3) & 0x0F;
+    const m: u32 = x & 0x07;
+    if (e == 0) return @as(f32, @floatFromInt(m)) * (1.0 / 1024.0);
+    return @bitCast(((e + 119) << 23) | (m << 20));
 }
 
 // ---- SIMD AVX2 @Vector(8, f32) + inline AVX2 `vpshufb` CPU Expert Dot Kernels ----
@@ -1088,6 +1111,30 @@ pub fn dotRowQ8BatchAvx2(
                     const xp1 = &xq[ti * nb32 + b * 2 + 1];
                     out[ti] += d * (@as(f32, @floatFromInt(dotS8S8x32Avx2(w0, xp0.q))) * xp0.d +
                         @as(f32, @floatFromInt(dotS8S8x32Avx2(w1, xp1.q))) * xp1.d);
+                }
+            }
+        },
+        .nvfp4 => {
+            const kvals = [16]i8{ 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+            const nb = nb32 / 2;
+            for (0..nb) |b| {
+                const blk = raw[b * 36 ..][0..36];
+                for (0..4) |s| {
+                    const d = ue4m3HalfToF32(blk[s]);
+                    var w16: [16]i8 = undefined;
+                    for (0..8) |j| {
+                        const q = blk[4 + s * 8 + j];
+                        w16[j] = kvals[q & 0x0F];
+                        w16[8 + j] = kvals[q >> 4];
+                    }
+                    const x_blk = b * 2 + (s >> 1);
+                    const x_off: usize = (s & 1) * 16;
+                    for (0..m) |ti| {
+                        const xp = &xq[ti * nb32 + x_blk];
+                        var acc: i32 = 0;
+                        for (0..16) |j| acc += @as(i32, w16[j]) * @as(i32, xp.q[x_off + j]);
+                        out[ti] += @as(f32, @floatFromInt(acc)) * (d * xp.d);
+                    }
                 }
             }
         },

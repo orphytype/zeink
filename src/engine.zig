@@ -182,6 +182,7 @@ pub const Engine = struct {
     // Kernels (light 128-GRF + heavy 256-GRF)
     k_embed: ze.ZeKernelHandle = undefined,
     k_armix: ze.ZeKernelHandle = undefined,
+    k_armix_multi: ze.ZeKernelHandle = undefined,
     k_ctrl_cat: ze.ZeKernelHandle = undefined,
     k_ctrl_app: ze.ZeKernelHandle = undefined,
     k_ctrl_app_pre: ze.ZeKernelHandle = undefined,
@@ -250,7 +251,9 @@ pub const Engine = struct {
     k_lin_q8_0_m1: ze.ZeKernelHandle = undefined,
     k_lin_q8_0_m8: ze.ZeKernelHandle = undefined,
     k_lin_iq4xs_m1: ze.ZeKernelHandle = undefined,
+    k_lin_iq3xxs: ze.ZeKernelHandle = undefined,
     k_deq_f16: ze.ZeKernelHandle = undefined,
+    k_deq_iq3xxs_f16: ze.ZeKernelHandle = undefined,
     k_lin_qk_m2: ze.ZeKernelHandle = undefined,
     k_lin_qk_m4: ze.ZeKernelHandle = undefined,
     k_lin_qk_m8: ze.ZeKernelHandle = undefined,
@@ -271,6 +274,7 @@ pub const Engine = struct {
     k_moe_gu_iq1m: ze.ZeKernelHandle = undefined,
     k_moe_dn_iq4nl: ze.ZeKernelHandle = undefined,
     k_moe_dn_q2_0: ze.ZeKernelHandle = undefined,
+    k_moe_dn_nvfp4: ze.ZeKernelHandle = undefined,
     k_moe_plan: ze.ZeKernelHandle = undefined,
     k_moe_gu_grp_iq3s: ze.ZeKernelHandle = undefined,
     k_moe_gu_grp_iq3xxs: ze.ZeKernelHandle = undefined,
@@ -283,11 +287,13 @@ pub const Engine = struct {
     k_moe_gu_grp_zeink_iq2s: ze.ZeKernelHandle = undefined,
     k_moe_dn_grp_zeink_q2: ze.ZeKernelHandle = undefined,
     k_moe_dn_grp_zeink_iq4: ze.ZeKernelHandle = undefined,
+    k_moe_dn_grp_zeink_nvfp4: ze.ZeKernelHandle = undefined,
     k_moe_gu_grp_iq2s: ze.ZeKernelHandle = undefined,
     k_moe_gu_grp_iq1s: ze.ZeKernelHandle = undefined,
     k_moe_gu_grp_iq1m: ze.ZeKernelHandle = undefined,
     k_moe_dn_grp_iq4nl: ze.ZeKernelHandle = undefined,
     k_moe_dn_grp_q2_0: ze.ZeKernelHandle = undefined,
+    k_moe_dn_grp_nvfp4: ze.ZeKernelHandle = undefined,
     k_moe_gu_grp2_iq3s: ze.ZeKernelHandle = undefined,
     k_moe_gu_grp2_iq3xxs: ze.ZeKernelHandle = undefined,
     k_moe_gu_grp2_iq2xxs: ze.ZeKernelHandle = undefined,
@@ -302,6 +308,8 @@ pub const Engine = struct {
     k_moe_gu_sub: ze.ZeKernelHandle = undefined,
     k_moe_dn_sub: ze.ZeKernelHandle = undefined,
     k_xmx_f16: ze.ZeKernelHandle = undefined,
+    k_xmx_f16_n64: ze.ZeKernelHandle = undefined,
+    k_xmx_ctrl_app: ze.ZeKernelHandle = undefined,
     k_xmx_gemm: ze.ZeKernelHandle = undefined,
     k_xmx_fa: ze.ZeKernelHandle = undefined,
     k_xmx_paged_fa: ze.ZeKernelHandle = undefined,
@@ -315,6 +323,7 @@ pub const Engine = struct {
     k_xmx_moe_gu_iq1m: ze.ZeKernelHandle = undefined,
     k_xmx_moe_dn_iq4nl: ze.ZeKernelHandle = undefined,
     k_xmx_moe_dn_q2_0: ze.ZeKernelHandle = undefined,
+    k_xmx_moe_dn_nvfp4: ze.ZeKernelHandle = undefined,
 
     // 40 SWA 1024-token FP8 KV rings (85.0 MiB pinned Tier 1)
     swa_kv: [mdl.N_VISITS]?[*]u8 = @splat(null),
@@ -407,6 +416,7 @@ pub const Engine = struct {
     h_gpu_pids: [*]i32 = undefined,
     h_gpu_slots: [*]i32 = undefined,
     h_u_exp: [*]i32 = undefined,
+    h_stage_dn_scale: [*]f32 = undefined,
     h_u_off: [*]i32 = undefined,
     h_u_cnt: [*]i32 = undefined,
     h_sorted_pids: [*]i32 = undefined,
@@ -428,6 +438,7 @@ pub const Engine = struct {
     b_u_cnt: [*]u8 = undefined,
     b_sorted_pids: [*]u8 = undefined,
     b_n_uniq: [*]u8 = undefined,
+    b_stage_dn_scale: [*]u8 = undefined,
 
     // Extra OOO parallel scratch slots for concurrent Q/K/V controllers & quant_x (< 0.6 MiB total!)
     b_cat_k: [*]u8 = undefined,
@@ -483,6 +494,7 @@ pub const Engine = struct {
     cur_seq_len: usize = 0,
     fast_prefill: bool = true,
     prompt_state: ?[]u8 = null,
+    prompt_state_seq_len: usize = 0,
     cold_split_mode: u8 = 3, // 0=100%CPU, 1=75%CPU/25%GPU, 2=50%CPU/50%GPU, 3=100%GPU Ping-Pong DMA!
     /// Spilled Host-USM KV pages are staged in small batches borrowed from
     /// spare Elastic pages for the lifetime of a prefill arena, then returned.
@@ -626,6 +638,7 @@ pub const Engine = struct {
         self.pool.freeHostPinned(@ptrCast(self.h_gpu_pids), MAX_DECODE_M * 8 * 4);
         self.pool.freeHostPinned(@ptrCast(self.h_gpu_slots), MAX_DECODE_M * 8 * 4);
         self.pool.freeHostPinned(@ptrCast(self.h_u_exp), 2 * mdl.N_EXP * 4);
+        self.pool.freeHostPinned(@ptrCast(self.h_stage_dn_scale), 2 * mdl.N_EXP * 4);
         self.pool.freeHostPinned(@ptrCast(self.prefill_kv_pages), @sizeOf(@TypeOf(self.prefill_kv_pages.*)));
         self.pool.freeHostPinned(@ptrCast(self.decode_kv_pages), @sizeOf(@TypeOf(self.decode_kv_pages.*)));
         self.pool.freeHostPinned(@ptrCast(self.h_u_off), 2 * mdl.N_EXP * 4);
@@ -640,29 +653,28 @@ pub const Engine = struct {
         self.dev_allocs.deinit(self.alloc);
 
         const ks = [_]ze.ZeKernelHandle{
-            self.k_embed,              self.k_armix,             self.k_ctrl_cat,          self.k_ctrl_app,         self.k_ctrl_app_pre,
-            self.k_rms,                self.k_add,               self.k_sc_dec,            self.k_sc_pre,           self.k_sc_res,
-            self.k_qr,                 self.k_qr_wht,            self.k_compute_dc_mean,   self.k_kv_store,         self.k_kv_store_wht4,
-            self.k_attn_dec,           self.k_attn_gqa,          self.k_attn_gqa_wht4,     self.k_attn_swa,         self.k_attn_gqa_sparse,
-            self.k_quest_select,       self.k_kv_bounds_update,  self.k_steer_l17,         self.k_attn_merge,       self.k_attn_merge_wht,
-            self.k_router,             self.k_moe_red,           self.k_moe_scat,          self.k_softcap,          self.k_topk128,
-            self.k_loopcd,             self.k_loopcd_snap,       self.k_f32_f16,           self.k_unpack_kv,        self.k_quant,
-            self.k_rms_quant,          self.k_lin_f32,           self.k_lin_bf16,          self.k_lin_f32_sn,       self.k_lin_bf16_sn,
-            self.k_lin_q4k_m1,         self.k_lin_q5k_m1,        self.k_lin_q5k_head,      self.k_lin_q5k_head_m4,  self.k_lin_q6k_m1,
-            self.k_lin_q8_0_m1,        self.k_lin_q8_0_m8,       self.k_lin_iq4xs_m1,      self.k_deq_f16,          self.k_lin_qk_m2,
-            self.k_lin_qk_m4,          self.k_lin_qk_m8,         self.k_lin_qk_m12,        self.k_lin_dp4a,         self.k_unemb128,
-            self.k_unemb128_iq4xs,     self.k_lin_iq4xs_head,    self.k_lin_iq4xs_head_m4, self.k_lin_iq4xs_head_m12,
-            self.k_moe_gu_iq3s,
-            self.k_moe_gu_iq3xxs,      self.k_moe_gu_iq2xxs,     self.k_moe_gu_iq2xs,      self.k_moe_gu_iq2s,      self.k_moe_gu_iq1s,
-            self.k_moe_gu_iq1m,        self.k_moe_dn_iq4nl,      self.k_moe_dn_q2_0,       self.k_moe_plan,         self.k_moe_gu_grp_iq3s,
-            self.k_moe_gu_grp_iq3xxs,  self.k_moe_gu_grp_iq2xxs, self.k_moe_gu_grp_iq2xs,  self.k_moe_gu_grp_iq2s,  self.k_moe_gu_grp_iq1s,
-            self.k_moe_gu_grp_iq1m,    self.k_moe_dn_grp_iq4nl,  self.k_moe_dn_grp_q2_0,   self.k_moe_gu_grp2_iq3s, self.k_moe_gu_grp2_iq3xxs,
-            self.k_moe_gu_grp2_iq2xxs, self.k_moe_gu_grp2_iq2xs, self.k_moe_gu_grp2_iq2s,  self.k_moe_gu_grp2_iq1s, self.k_moe_gu_grp2_iq1m,
-            self.k_moe_dn_grp2_iq4nl,  self.k_moe_dn_grp2_q2_0,  self.k_moe_gu_grp,        self.k_moe_dn_grp,       self.k_moe_gu_sub,
-            self.k_moe_dn_sub,         self.k_xmx_f16,           self.k_xmx_gemm,          self.k_xmx_fa,           self.k_xmx_paged_fa,
-            self.k_xmx_paged_wht4_fa,
-            self.k_xmx_moe_gu_iq3s,    self.k_xmx_moe_gu_iq3xxs, self.k_xmx_moe_gu_iq2xxs, self.k_xmx_moe_gu_iq2xs, self.k_xmx_moe_gu_iq2s,
-            self.k_xmx_moe_gu_iq1s,    self.k_xmx_moe_gu_iq1m,   self.k_xmx_moe_dn_iq4nl,  self.k_xmx_moe_dn_q2_0,
+            self.k_embed,              self.k_armix,             self.k_armix_multi,       self.k_ctrl_cat,          self.k_ctrl_app,
+            self.k_ctrl_app_pre,       self.k_rms,               self.k_add,               self.k_sc_dec,            self.k_sc_pre,
+            self.k_sc_res,             self.k_qr,                self.k_qr_wht,            self.k_compute_dc_mean,   self.k_kv_store,
+            self.k_kv_store_wht4,      self.k_attn_dec,          self.k_attn_gqa,          self.k_attn_gqa_wht4,     self.k_attn_swa,
+            self.k_attn_gqa_sparse,    self.k_quest_select,      self.k_kv_bounds_update,  self.k_steer_l17,         self.k_attn_merge,
+            self.k_attn_merge_wht,     self.k_router,            self.k_moe_red,           self.k_moe_scat,          self.k_softcap,
+            self.k_topk128,            self.k_loopcd,            self.k_loopcd_snap,       self.k_f32_f16,           self.k_unpack_kv,
+            self.k_quant,              self.k_rms_quant,         self.k_lin_f32,           self.k_lin_bf16,          self.k_lin_f32_sn,
+            self.k_lin_bf16_sn,        self.k_lin_q4k_m1,        self.k_lin_q5k_m1,        self.k_lin_q5k_head,      self.k_lin_q5k_head_m4,
+            self.k_lin_q6k_m1,         self.k_lin_q8_0_m1,       self.k_lin_q8_0_m8,       self.k_lin_iq4xs_m1,      self.k_deq_f16,
+            self.k_lin_qk_m2,          self.k_lin_qk_m4,         self.k_lin_qk_m8,         self.k_lin_qk_m12,        self.k_lin_dp4a,
+            self.k_unemb128,           self.k_unemb128_iq4xs,    self.k_lin_iq4xs_head,    self.k_lin_iq4xs_head_m4, self.k_lin_iq4xs_head_m12,
+            self.k_moe_gu_iq3s,        self.k_moe_gu_iq3xxs,     self.k_moe_gu_iq2xxs,     self.k_moe_gu_iq2xs,      self.k_moe_gu_iq2s,
+            self.k_moe_gu_iq1s,        self.k_moe_gu_iq1m,       self.k_moe_dn_iq4nl,      self.k_moe_dn_q2_0,       self.k_moe_plan,
+            self.k_moe_gu_grp_iq3s,    self.k_moe_gu_grp_iq3xxs, self.k_moe_gu_grp_iq2xxs, self.k_moe_gu_grp_iq2xs,  self.k_moe_gu_grp_iq2s,
+            self.k_moe_gu_grp_iq1s,    self.k_moe_gu_grp_iq1m,   self.k_moe_dn_grp_iq4nl,  self.k_moe_dn_grp_q2_0,   self.k_moe_gu_grp2_iq3s,
+            self.k_moe_gu_grp2_iq3xxs, self.k_moe_gu_grp2_iq2xxs, self.k_moe_gu_grp2_iq2xs, self.k_moe_gu_grp2_iq2s, self.k_moe_gu_grp2_iq1s,
+            self.k_moe_gu_grp2_iq1m,   self.k_moe_dn_grp2_iq4nl, self.k_moe_dn_grp2_q2_0,  self.k_moe_gu_grp,        self.k_moe_dn_grp,
+            self.k_moe_gu_sub,         self.k_moe_dn_sub,        self.k_xmx_f16,           self.k_xmx_f16_n64,       self.k_xmx_ctrl_app,
+            self.k_xmx_gemm,           self.k_xmx_fa,            self.k_xmx_paged_fa,      self.k_xmx_paged_wht4_fa, self.k_xmx_moe_gu_iq3s,
+            self.k_xmx_moe_gu_iq3xxs,  self.k_xmx_moe_gu_iq2xxs, self.k_xmx_moe_gu_iq2xs,  self.k_xmx_moe_gu_iq2s,   self.k_xmx_moe_gu_iq1s,
+            self.k_xmx_moe_gu_iq1m,    self.k_xmx_moe_dn_iq4nl,  self.k_xmx_moe_dn_q2_0,
         };
         for (ks) |k| self.driver.destroyKernel(k);
         self.driver.destroyKernel(self.k_moe_gu_grp_zeink_iq2xxs);
@@ -672,6 +684,12 @@ pub const Engine = struct {
         self.driver.destroyKernel(self.k_moe_gu_grp_zeink_iq2s);
         self.driver.destroyKernel(self.k_moe_dn_grp_zeink_q2);
         self.driver.destroyKernel(self.k_moe_dn_grp_zeink_iq4);
+        self.driver.destroyKernel(self.k_moe_dn_grp_zeink_nvfp4);
+        self.driver.destroyKernel(self.k_lin_iq3xxs);
+        self.driver.destroyKernel(self.k_deq_iq3xxs_f16);
+        self.driver.destroyKernel(self.k_moe_dn_nvfp4);
+        self.driver.destroyKernel(self.k_moe_dn_grp_nvfp4);
+        self.driver.destroyKernel(self.k_xmx_moe_dn_nvfp4);
         for (self.k_lin_attn) |k| self.driver.destroyKernel(k);
     }
 
@@ -686,8 +704,9 @@ pub const Engine = struct {
         const ml = self.driver.mod_light.?;
         const md = self.driver.mod_dp4a.?;
         const mx = self.driver.mod_xmx.?;
-        self.k_embed = try self.driver.createKernel(ml, "embed_rms_sg16");
+        self.k_embed = try self.driver.createKernel(ml, if (self.model.embed_type == .iq4_xs) "embed_rms_iq4xs_sg16" else "embed_rms_sg16");
         self.k_armix = try self.driver.createKernel(ml, "attn_res_mix_sg16");
+        self.k_armix_multi = try self.driver.createKernel(ml, "attn_res_mix_multi_sg16");
         self.k_ctrl_cat = try self.driver.createKernel(ml, "ctrl_cat_rms_sg16");
         self.k_ctrl_app = try self.driver.createKernel(ml, "ctrl_apply_sg16");
         self.k_ctrl_app_pre = try self.driver.createKernel(ml, "ctrl_apply_prefill_sg16");
@@ -735,7 +754,9 @@ pub const Engine = struct {
         self.k_lin_q8_0_m1 = try self.driver.createKernel(md, "linear_q8_0_m1_sg16");
         self.k_lin_q8_0_m8 = try self.driver.createKernel(md, "linear_q8_0_m8_sg16");
         self.k_lin_iq4xs_m1 = try self.driver.createKernel(md, "linear_iq4xs_m1_sg16");
+        self.k_lin_iq3xxs = try self.driver.createKernel(md, "linear_iq3xxs_sg16");
         self.k_deq_f16 = try self.driver.createKernel(md, "dequant_mat_to_f16_sg16");
+        self.k_deq_iq3xxs_f16 = try self.driver.createKernel(md, "dequant_iq3xxs_to_f16_sg16");
         self.k_lin_qk_m2 = try self.driver.createKernel(md, "linear_qk_m2_sg16");
         self.k_lin_qk_m4 = try self.driver.createKernel(md, "linear_qk_m4_sg16");
         self.k_lin_qk_m8 = try self.driver.createKernel(md, "linear_qk_m8_sg16");
@@ -759,6 +780,7 @@ pub const Engine = struct {
         self.k_moe_gu_iq1m = try self.driver.createKernel(md, "moe_gu_iq1m_m1_sg16");
         self.k_moe_dn_iq4nl = try self.driver.createKernel(md, "moe_dn_iq4nl_m1_sg16");
         self.k_moe_dn_q2_0 = try self.driver.createKernel(md, "moe_dn_q2_0_m1_sg16");
+        self.k_moe_dn_nvfp4 = try self.driver.createKernel(md, "moe_dn_nvfp4_m1_sg16");
         self.k_moe_plan = try self.driver.createKernel(md, "moe_plan_sg16");
         self.k_moe_gu_grp_iq3s = try self.driver.createKernel(md, "moe_gu_grp_iq3s_sg16");
         self.k_moe_gu_grp_iq3xxs = try self.driver.createKernel(md, "moe_gu_grp_iq3xxs_sg16");
@@ -771,11 +793,13 @@ pub const Engine = struct {
         self.k_moe_gu_grp_zeink_iq2s = try self.driver.createKernel(md, "moe_gu_grp_zeink_iq2s");
         self.k_moe_dn_grp_zeink_q2 = try self.driver.createKernel(md, "moe_dn_grp_zeink_q2");
         self.k_moe_dn_grp_zeink_iq4 = try self.driver.createKernel(md, "moe_dn_grp_zeink_iq4");
+        self.k_moe_dn_grp_zeink_nvfp4 = try self.driver.createKernel(md, "moe_dn_grp_zeink_nvfp4");
         self.k_moe_gu_grp_iq2s = try self.driver.createKernel(md, "moe_gu_grp_iq2s_sg16");
         self.k_moe_gu_grp_iq1s = try self.driver.createKernel(md, "moe_gu_grp_iq1s_sg16");
         self.k_moe_gu_grp_iq1m = try self.driver.createKernel(md, "moe_gu_grp_iq1m_sg16");
         self.k_moe_dn_grp_iq4nl = try self.driver.createKernel(md, "moe_dn_grp_iq4nl_sg16");
         self.k_moe_dn_grp_q2_0 = try self.driver.createKernel(md, "moe_dn_grp_q2_0_sg16");
+        self.k_moe_dn_grp_nvfp4 = try self.driver.createKernel(md, "moe_dn_grp_nvfp4_sg16");
         self.k_moe_gu_grp2_iq3s = try self.driver.createKernel(md, "moe_gu_grp2_iq3s_sg16");
         self.k_moe_gu_grp2_iq3xxs = try self.driver.createKernel(md, "moe_gu_grp2_iq3xxs_sg16");
         self.k_moe_gu_grp2_iq2xxs = try self.driver.createKernel(md, "moe_gu_grp2_iq2xxs_sg16");
@@ -791,6 +815,8 @@ pub const Engine = struct {
         self.k_moe_dn_sub = try self.driver.createKernel(md, "moe_dn_dp4a_subset_sg16");
 
         self.k_xmx_f16 = try self.driver.createKernel(mx, "xmx_fp16_gemm_sg16");
+        self.k_xmx_f16_n64 = try self.driver.createKernel(mx, "xmx_fp16_gemm_n64_sg16");
+        self.k_xmx_ctrl_app = try self.driver.createKernel(mx, "xmx_ctrl_apply_sg16");
         self.k_xmx_gemm = try self.driver.createKernel(mx, "xmx_int8_gemm_sg16");
         self.k_xmx_fa = try self.driver.createKernel(mx, "xmx_fp16_flash_attn_relpos_sg16");
         self.k_xmx_paged_fa = try self.driver.createKernel(mx, "xmx_paged_fp8_flash_attn_relpos_sg16");
@@ -807,6 +833,7 @@ pub const Engine = struct {
         self.k_xmx_moe_gu_iq1m = try self.driver.createKernel(mx, "xmx_moe_gu_grp_iq1m_sg16");
         self.k_xmx_moe_dn_iq4nl = try self.driver.createKernel(mx, "xmx_moe_dn_grp_iq4nl_sg16");
         self.k_xmx_moe_dn_q2_0 = try self.driver.createKernel(mx, "xmx_moe_dn_grp_q2_0_sg16");
+        self.k_xmx_moe_dn_nvfp4 = try self.driver.createKernel(mx, "xmx_moe_dn_grp_nvfp4_sg16");
     }
 
     fn allocBuffers(self: *Engine) !void {
@@ -872,7 +899,6 @@ pub const Engine = struct {
         self.b_topk_idx = try self.allocDev(MD * 8 * 4);
         self.b_topk_w = try self.allocDev(MD * 8 * 4);
         self.b_k_topk = try self.allocDev((MAX_PREFILL_M + MD) * 4);
-        self.b_k_topk = try self.allocDev((MAX_PREFILL_M + MD) * 4);
         self.b_xq = try self.allocDev(@as(usize, @max(MD * 96, 8 * 288)) * 40);
         self.b_hq = try self.allocDev(MD * 8 * 36 * 40);
         self.b_moe_h = try self.allocDev(MD * 8 * mdl.I * 4);
@@ -899,6 +925,7 @@ pub const Engine = struct {
         self.h_gpu_pids = @ptrCast(@alignCast(try self.pool.allocHostPinned(MD * 8 * 4, 64)));
         self.h_gpu_slots = @ptrCast(@alignCast(try self.pool.allocHostPinned(MD * 8 * 4, 64)));
         self.h_u_exp = @ptrCast(@alignCast(try self.pool.allocHostPinned(2 * mdl.N_EXP * 4, 64)));
+        self.h_stage_dn_scale = @ptrCast(@alignCast(try self.pool.allocHostPinned(2 * mdl.N_EXP * 4, 64)));
         self.prefill_kv_pages = @ptrCast(@alignCast(try self.pool.allocHostPinned(@sizeOf(@TypeOf(self.prefill_kv_pages.*)), 64)));
         self.decode_kv_pages = @ptrCast(@alignCast(try self.pool.allocHostPinned(@sizeOf(@TypeOf(self.decode_kv_pages.*)), 64)));
         self.h_u_off = @ptrCast(@alignCast(try self.pool.allocHostPinned(2 * mdl.N_EXP * 4, 64)));
@@ -928,6 +955,7 @@ pub const Engine = struct {
         self.b_u_cnt = try self.allocDev(mdl.N_EXP * 4);
         self.b_sorted_pids = try self.allocDev(MD * 8 * 4);
         self.b_n_uniq = try self.allocDev(64);
+        self.b_stage_dn_scale = try self.allocDev(mdl.N_EXP * 4);
         self.b_cat_k = try self.allocDev(MD * 2 * mdl.H * 4);
         self.b_cat_v = try self.allocDev(MD * 2 * mdl.H * 4);
         self.b_cg_k = try self.allocDev(MD * mdl.GATE_RANK * 4);
@@ -1320,7 +1348,7 @@ pub const Engine = struct {
     }
 
     pub fn clampKvBounds(self: *Engine, seq_len: usize) void {
-        const blk = seq_len / 64;
+        const blk = if (seq_len == 0) 0 else (seq_len - 1) / WHT_PAGE_TOKS;
         for (&self.kv_bounds_verified_blk) |*v| {
             if (v.* > blk) v.* = blk;
         }
@@ -1378,7 +1406,9 @@ pub const Engine = struct {
         self.dc_mean_calibrated = src.dc_mean_calibrated;
         self.step_state.use_dc_mean = @intFromBool(src.dc_mean_calibrated);
         self.coda_prediction = null;
-        self.kv_bounds_verified_blk = @splat(0);
+        // Prefix Global WHT-KV4 pages [0 .. (seq_len-1)/64) are immutable and
+        // already summarized; only clamp the verified frontier to the tail block!
+        self.clampKvBounds(src.seq_len);
     }
 
     /// Copy the mutable state needed to resume a prompt. Global KV is append-only
@@ -1393,9 +1423,10 @@ pub const Engine = struct {
         if (restore) {
             self.dflash_context_start, self.dflash_context_end = self.dflash_checkpoint;
             self.coda_prediction = null;
-            self.kv_bounds_verified_blk = @splat(0);
+            self.clampKvBounds(self.prompt_state_seq_len);
         } else {
             self.dflash_checkpoint = .{ self.dflash_context_start, self.dflash_context_end };
+            self.prompt_state_seq_len = self.cur_seq_len;
         }
     }
 
@@ -1778,7 +1809,7 @@ pub const Engine = struct {
         // Xe2 XMX FP16 DPAS fast path (116 TFLOPS) whenever Ephemeral Prefill/Vision Arena is bound (32 <= M <= xmx_max_m)!
         // Supports ALL N >= 16 and K <= 4608 (covers QKV, Gate, Wo, Wr, Router 128, CtrlDown 64x4608, Sinks, K/V Dyn!)
         const xmx_ok = (self.xmx_max_m > 0) and (m >= 32) and (m <= self.xmx_max_m) and (n >= 16) and (k % 256 == 0) and (@as(usize, n) * @as(usize, k) <= self.xmx_max_wk) and (k <= 4608) and switch (mat.ggml_type) {
-            .q8_0, .q4_k, .q5_k, .q6_k, .iq4_xs, .bf16, .f32 => true,
+            .q8_0, .q4_k, .q5_k, .q6_k, .iq4_xs, .iq3_xxs, .bf16, .f32 => true,
             else => false,
         };
         if (xmx_ok)
@@ -1891,6 +1922,19 @@ pub const Engine = struct {
             return;
         }
 
+        if (mat.ggml_type == .iq3_xxs and m <= MAX_DECODE_M) {
+            try self.driver.setArg(self.k_lin_iq3xxs, 0, mat.ptr);
+            try self.driver.setArg(self.k_lin_iq3xxs, 1, xq_buf);
+            try self.driver.setArg(self.k_lin_iq3xxs, 2, self.model.iq_grids_dev);
+            try self.driver.setArg(self.k_lin_iq3xxs, 3, y_f32);
+            try self.driver.setArg(self.k_lin_iq3xxs, 4, @as(i32, @intCast(n)));
+            try self.driver.setArg(self.k_lin_iq3xxs, 5, @as(i32, @intCast(k)));
+            try self.driver.setArg(self.k_lin_iq3xxs, 6, m_i32);
+            try self.driver.setArg(self.k_lin_iq3xxs, 7, mat.row_bytes);
+            try self.driver.launch(cl, self.k_lin_iq3xxs, (n + 7) / 8, 1, 1, 128, 1, 1);
+            return;
+        }
+
         try self.driver.setArg(self.k_lin_dp4a, 0, mat.ptr);
         try self.driver.setArg(self.k_lin_dp4a, 1, xq_buf);
         try self.driver.setArg(self.k_lin_dp4a, 2, self.model.iq_grids_dev);
@@ -1923,21 +1967,41 @@ pub const Engine = struct {
             try self.driver.setArg(self.k_f32_f16, 2, @as(i32, @intCast(a_elems)));
             try self.driver.launch(cl, self.k_f32_f16, (a_elems + 255) / 256, 1, 1, 256, 1, 1);
         }
-        try self.driver.setArg(self.k_deq_f16, 0, mat.ptr);
-        try self.driver.setArg(self.k_deq_f16, 1, w_f16);
-        try self.driver.setArg(self.k_deq_f16, 2, @as(i32, @intCast(@backingInt(mat.ggml_type))));
-        try self.driver.setArg(self.k_deq_f16, 3, @as(i32, @intCast(n)));
-        try self.driver.setArg(self.k_deq_f16, 4, @as(i32, @intCast(k)));
-        try self.driver.setArg(self.k_deq_f16, 5, mat.row_bytes);
-        try self.driver.launch(cl, self.k_deq_f16, (n + 15) / 16, k / 256, 1, 256, 1, 1);
+        if (mat.ggml_type == .iq3_xxs) {
+            try self.driver.setArg(self.k_deq_iq3xxs_f16, 0, mat.ptr);
+            try self.driver.setArg(self.k_deq_iq3xxs_f16, 1, w_f16);
+            try self.driver.setArg(self.k_deq_iq3xxs_f16, 2, self.model.iq_grids_dev);
+            try self.driver.setArg(self.k_deq_iq3xxs_f16, 3, @as(i32, @intCast(n)));
+            try self.driver.setArg(self.k_deq_iq3xxs_f16, 4, @as(i32, @intCast(k)));
+            try self.driver.setArg(self.k_deq_iq3xxs_f16, 5, mat.row_bytes);
+            try self.driver.launch(cl, self.k_deq_iq3xxs_f16, (n + 15) / 16, k / 256, 1, 256, 1, 1);
+        } else {
+            try self.driver.setArg(self.k_deq_f16, 0, mat.ptr);
+            try self.driver.setArg(self.k_deq_f16, 1, w_f16);
+            try self.driver.setArg(self.k_deq_f16, 2, @as(i32, @intCast(@backingInt(mat.ggml_type))));
+            try self.driver.setArg(self.k_deq_f16, 3, @as(i32, @intCast(n)));
+            try self.driver.setArg(self.k_deq_f16, 4, @as(i32, @intCast(k)));
+            try self.driver.setArg(self.k_deq_f16, 5, mat.row_bytes);
+            try self.driver.launch(cl, self.k_deq_f16, (n + 15) / 16, k / 256, 1, 256, 1, 1);
+        }
 
-        try self.driver.setArg(self.k_xmx_f16, 0, a_f16);
-        try self.driver.setArg(self.k_xmx_f16, 1, w_f16);
-        try self.driver.setArg(self.k_xmx_f16, 2, y_f32);
-        try self.driver.setArg(self.k_xmx_f16, 3, @as(i32, @intCast(m)));
-        try self.driver.setArg(self.k_xmx_f16, 4, @as(i32, @intCast(n)));
-        try self.driver.setArg(self.k_xmx_f16, 5, @as(i32, @intCast(k)));
-        try self.driver.launch(cl, self.k_xmx_f16, @intCast((m + 63) / 64), (n + 127) / 128, 1, 256, 1, 1);
+        if (n <= 64) {
+            try self.driver.setArg(self.k_xmx_f16_n64, 0, a_f16);
+            try self.driver.setArg(self.k_xmx_f16_n64, 1, w_f16);
+            try self.driver.setArg(self.k_xmx_f16_n64, 2, y_f32);
+            try self.driver.setArg(self.k_xmx_f16_n64, 3, @as(i32, @intCast(m)));
+            try self.driver.setArg(self.k_xmx_f16_n64, 4, @as(i32, @intCast(n)));
+            try self.driver.setArg(self.k_xmx_f16_n64, 5, @as(i32, @intCast(k)));
+            try self.driver.launch(cl, self.k_xmx_f16_n64, @intCast((m + 31) / 32), (n + 63) / 64, 1, 128, 1, 1);
+        } else {
+            try self.driver.setArg(self.k_xmx_f16, 0, a_f16);
+            try self.driver.setArg(self.k_xmx_f16, 1, w_f16);
+            try self.driver.setArg(self.k_xmx_f16, 2, y_f32);
+            try self.driver.setArg(self.k_xmx_f16, 3, @as(i32, @intCast(m)));
+            try self.driver.setArg(self.k_xmx_f16, 4, @as(i32, @intCast(n)));
+            try self.driver.setArg(self.k_xmx_f16, 5, @as(i32, @intCast(k)));
+            try self.driver.launch(cl, self.k_xmx_f16, @intCast((m + 63) / 64), (n + 127) / 128, 1, 256, 1, 1);
+        }
     }
 
     pub fn quantizeX(self: *Engine, cl: ze.ZeCommandListHandle, x_f32: [*]u8, xq_out: [*]u8, m: usize, k: usize) !void {
@@ -2156,17 +2220,18 @@ pub const Engine = struct {
         n_queries: usize,
         m: usize,
     ) !void {
-        try self.driver.setArg(self.k_armix, 0, blocks);
-        try self.driver.setArg(self.k_armix, 1, cur);
-        try self.driver.setArg(self.k_armix, 2, queries);
-        try self.driver.setArg(self.k_armix, 3, out);
+        const k = if (n_queries > 1) self.k_armix_multi else self.k_armix;
+        try self.driver.setArg(k, 0, blocks);
+        try self.driver.setArg(k, 1, cur);
+        try self.driver.setArg(k, 2, queries);
+        try self.driver.setArg(k, 3, out);
         const cc_ptr: usize = if (copy_cur) |p| @intFromPtr(p) else 0;
-        try self.driver.setArg(self.k_armix, 4, cc_ptr);
-        try self.driver.setArg(self.k_armix, 5, self.step_state);
-        try self.driver.setArg(self.k_armix, 6, @as(i32, @intCast(n_blocks)));
-        try self.driver.setArg(self.k_armix, 7, @as(i32, @intCast(block_stride)));
-        try self.driver.setArg(self.k_armix, 8, @as(i32, @intCast(n_queries)));
-        try self.driver.launch(cl, self.k_armix, @intCast(m), @intCast(n_queries), 1, 256, 1, 1);
+        try self.driver.setArg(k, 4, cc_ptr);
+        try self.driver.setArg(k, 5, self.step_state);
+        try self.driver.setArg(k, 6, @as(i32, @intCast(n_blocks)));
+        try self.driver.setArg(k, 7, @as(i32, @intCast(block_stride)));
+        try self.driver.setArg(k, 8, @as(i32, @intCast(n_queries)));
+        try self.driver.launch(cl, k, @intCast(m), if (n_queries > 1) @as(u32, 1) else @as(u32, @intCast(n_queries)), 1, 256, 1, 1);
     }
 
     fn launchRms(self: *Engine, cl: ze.ZeCommandListHandle, x: [*]u8, w: [*]u8, y: [*]u8, d: usize, m: usize, m_ovr: i32) !void {
@@ -2287,7 +2352,7 @@ pub const Engine = struct {
         const cl = self.driver.imm_compute;
         for (0..4) |_| {
             try self.enqueueMoePlan(cl, P, 0, mdl.N_EXP);
-            try self.launchGroupedMoe(cl, lw.gu_vram.?, lw.dn_vram.?, lw, max_ug, P, false, m < 6);
+            try self.launchGroupedMoe(cl, lw.gu_vram.?, lw.dn_vram.?, lw, lw.dn_scale, max_ug, P, false, m < 6);
             try self.reduceMoe(cl, m, mdl.TOPK);
         }
         try self.driver.syncImm();
@@ -2297,7 +2362,7 @@ pub const Engine = struct {
         const t0 = std.Io.Clock.awake.now(io);
         for (0..reps) |_| {
             try self.enqueueMoePlan(cl, P, 0, mdl.N_EXP);
-            try self.launchGroupedMoe(cl, lw.gu_vram.?, lw.dn_vram.?, lw, max_ug, P, false, m < 6);
+            try self.launchGroupedMoe(cl, lw.gu_vram.?, lw.dn_vram.?, lw, lw.dn_scale, max_ug, P, false, m < 6);
             try self.reduceMoe(cl, m, mdl.TOPK);
         }
         try self.driver.syncImm();
@@ -2317,7 +2382,7 @@ pub const Engine = struct {
         const g1 = std.Io.Clock.awake.now(io);
         for (0..reps) |_| {
             try self.enqueueMoePlan(cl, P, 0, mdl.N_EXP);
-            try self.launchMoeDn(cl, lw.dn_vram.?, lw, max_ug, m < 6);
+            try self.launchMoeDn(cl, lw.dn_vram.?, lw, lw.dn_scale, max_ug, m < 6);
         }
         try self.driver.syncImm();
         const g2 = std.Io.Clock.awake.now(io);
@@ -2392,15 +2457,26 @@ pub const Engine = struct {
 
                 try self.dispatchLinear(cl, lw.ctrl_down[j].?, self.b_cat, self.b_ctrl_gate, m, null, false);
 
-                const k_ca = if (m >= 16) self.k_ctrl_app_pre else self.k_ctrl_app;
-                try self.driver.setArg(k_ca, 0, inp);
-                try self.driver.setArg(k_ca, 1, msg);
-                try self.driver.setArg(k_ca, 2, self.b_ctrl_gate);
-                try self.driver.setArg(k_ca, 3, lw.ctrl_gain[j].?);
-                try self.driver.setArg(k_ca, 4, lw.ctrl_forget[j].?);
-                try self.driver.setArg(k_ca, 5, inp);
-                try self.driver.setArg(k_ca, 6, self.step_state);
-                try self.driver.launch(cl, k_ca, @intCast(if (m >= 16) (m + 15) / 16 else m), mdl.H / 16, 1, 256, 1, 1);
+                if (self.xmx_max_m > 0 and m >= 32) {
+                    try self.driver.setArg(self.k_xmx_ctrl_app, 0, inp);
+                    try self.driver.setArg(self.k_xmx_ctrl_app, 1, msg);
+                    try self.driver.setArg(self.k_xmx_ctrl_app, 2, self.b_ctrl_gate);
+                    try self.driver.setArg(self.k_xmx_ctrl_app, 3, lw.ctrl_gain[j].?);
+                    try self.driver.setArg(self.k_xmx_ctrl_app, 4, lw.ctrl_forget[j].?);
+                    try self.driver.setArg(self.k_xmx_ctrl_app, 5, inp);
+                    try self.driver.setArg(self.k_xmx_ctrl_app, 6, @as(i32, @intCast(m)));
+                    try self.driver.launch(cl, self.k_xmx_ctrl_app, @intCast((m + 63) / 64), mdl.H / 128, 1, 256, 1, 1);
+                } else {
+                    const k_ca = if (m >= 16) self.k_ctrl_app_pre else self.k_ctrl_app;
+                    try self.driver.setArg(k_ca, 0, inp);
+                    try self.driver.setArg(k_ca, 1, msg);
+                    try self.driver.setArg(k_ca, 2, self.b_ctrl_gate);
+                    try self.driver.setArg(k_ca, 3, lw.ctrl_gain[j].?);
+                    try self.driver.setArg(k_ca, 4, lw.ctrl_forget[j].?);
+                    try self.driver.setArg(k_ca, 5, inp);
+                    try self.driver.setArg(k_ca, 6, self.step_state);
+                    try self.driver.launch(cl, k_ca, @intCast(if (m >= 16) (m + 15) / 16 else m), mdl.H / 16, 1, 256, 1, 1);
+                }
 
                 if (fuse_qkv) {
                     try self.launchRmsQuant(cl, inp, norm_ptrs[j], inp, xqs[j], mdl.H, m);
@@ -2620,15 +2696,26 @@ pub const Engine = struct {
 
             try self.dispatchLinear(cl, lw.ctrl_down[3].?, self.b_cat, self.b_ctrl_gate, m, null, false);
 
-            const k_ca = if (m >= 16) self.k_ctrl_app_pre else self.k_ctrl_app;
-            try self.driver.setArg(k_ca, 0, self.b_mlp_in);
-            try self.driver.setArg(k_ca, 1, msg);
-            try self.driver.setArg(k_ca, 2, self.b_ctrl_gate);
-            try self.driver.setArg(k_ca, 3, lw.ctrl_gain[3].?);
-            try self.driver.setArg(k_ca, 4, lw.ctrl_forget[3].?);
-            try self.driver.setArg(k_ca, 5, self.b_mlp_in);
-            try self.driver.setArg(k_ca, 6, self.step_state);
-            try self.driver.launch(cl, k_ca, @intCast(if (m >= 16) (m + 15) / 16 else m), mdl.H / 16, 1, 256, 1, 1);
+            if (self.xmx_max_m > 0 and m >= 32) {
+                try self.driver.setArg(self.k_xmx_ctrl_app, 0, self.b_mlp_in);
+                try self.driver.setArg(self.k_xmx_ctrl_app, 1, msg);
+                try self.driver.setArg(self.k_xmx_ctrl_app, 2, self.b_ctrl_gate);
+                try self.driver.setArg(self.k_xmx_ctrl_app, 3, lw.ctrl_gain[3].?);
+                try self.driver.setArg(self.k_xmx_ctrl_app, 4, lw.ctrl_forget[3].?);
+                try self.driver.setArg(self.k_xmx_ctrl_app, 5, self.b_mlp_in);
+                try self.driver.setArg(self.k_xmx_ctrl_app, 6, @as(i32, @intCast(m)));
+                try self.driver.launch(cl, self.k_xmx_ctrl_app, @intCast((m + 63) / 64), mdl.H / 128, 1, 256, 1, 1);
+            } else {
+                const k_ca = if (m >= 16) self.k_ctrl_app_pre else self.k_ctrl_app;
+                try self.driver.setArg(k_ca, 0, self.b_mlp_in);
+                try self.driver.setArg(k_ca, 1, msg);
+                try self.driver.setArg(k_ca, 2, self.b_ctrl_gate);
+                try self.driver.setArg(k_ca, 3, lw.ctrl_gain[3].?);
+                try self.driver.setArg(k_ca, 4, lw.ctrl_forget[3].?);
+                try self.driver.setArg(k_ca, 5, self.b_mlp_in);
+                try self.driver.setArg(k_ca, 6, self.step_state);
+                try self.driver.launch(cl, k_ca, @intCast(if (m >= 16) (m + 15) / 16 else m), mdl.H / 16, 1, 256, 1, 1);
+            }
         }
         const ffn_quantized = m <= MAX_DECODE_M;
         if (ffn_quantized) {
@@ -3120,7 +3207,11 @@ pub const Engine = struct {
             try self.quantizeX(cl, self.b_moe_h, self.b_hq, 8, mdl.I);
             try self.driver.appendBarrier(cl);
 
-            const kdn = if (lw.dn_type == .q2_0) self.k_moe_dn_q2_0 else self.k_moe_dn_iq4nl;
+            const kdn = switch (lw.dn_type) {
+                .q2_0 => self.k_moe_dn_q2_0,
+                .nvfp4 => self.k_moe_dn_nvfp4,
+                else => self.k_moe_dn_iq4nl,
+            };
             try self.driver.setArg(kdn, 0, lw.dn_vram.?);
             try self.driver.setArg(kdn, 1, self.b_topk_idx);
             try self.driver.setArg(kdn, 2, self.b_topk_w);
@@ -3129,6 +3220,10 @@ pub const Engine = struct {
             try self.driver.setArg(kdn, 5, lw.dn_exp_bytes);
             try self.driver.setArg(kdn, 6, lw.dn_row_bytes);
             try self.driver.setArg(kdn, 7, @as(i32, 8));
+            if (lw.dn_type == .nvfp4) {
+                const sc_ptr: usize = if (lw.dn_scale) |p| @intFromPtr(p) else 0;
+                try self.driver.setArg(kdn, 8, sc_ptr);
+            }
             try self.driver.launch(cl, kdn, @intCast(keep), mdl.H / 4, 1, 64, 1, 1);
             try self.driver.appendBarrier(cl);
         } else {
@@ -3137,7 +3232,7 @@ pub const Engine = struct {
             try self.driver.appendBarrier(cl);
 
             try self.verifyMark(cl, .router_plan);
-            try self.launchGroupedMoe(cl, lw.gu_vram.?, lw.dn_vram.?, lw, max_ug, P, true, m < 6);
+            try self.launchGroupedMoe(cl, lw.gu_vram.?, lw.dn_vram.?, lw, lw.dn_scale, max_ug, P, true, m < 6);
         }
 
         try self.verifyMark(cl, .moe_dn);
@@ -3210,7 +3305,11 @@ pub const Engine = struct {
     }
 
     fn xmxMoeDnKernelFor(self: *const Engine, t: gguf.GgmlType) ze.ZeKernelHandle {
-        return if (t == .q2_0) self.k_xmx_moe_dn_q2_0 else self.k_xmx_moe_dn_iq4nl;
+        return switch (t) {
+            .q2_0 => self.k_xmx_moe_dn_q2_0,
+            .nvfp4 => self.k_xmx_moe_dn_nvfp4,
+            else => self.k_xmx_moe_dn_iq4nl,
+        };
     }
 
     fn prepareXmxMoeInput(self: *Engine, cl: ze.ZeCommandListHandle, m: usize) !void {
@@ -3228,6 +3327,7 @@ pub const Engine = struct {
         gu_ptr: [*]u8,
         dn_ptr: [*]u8,
         lw: *const mdl.LayerWeights,
+        dn_scale_ptr: ?[*]u8,
         max_ug: u32,
         m: usize,
     ) !void {
@@ -3259,6 +3359,10 @@ pub const Engine = struct {
         try self.driver.setArg(kdn, 8, self.b_n_uniq);
         try self.driver.setArg(kdn, 9, lw.dn_exp_bytes);
         try self.driver.setArg(kdn, 10, lw.dn_row_bytes | (@as(u64, @intFromBool(lw.dn_type.packedExpert())) << 63));
+        if (lw.dn_type.native() == .nvfp4) {
+            const sc_ptr: usize = if (dn_scale_ptr) |p| @intFromPtr(p) else 0;
+            try self.driver.setArg(kdn, 11, sc_ptr);
+        }
         try self.driver.launch(cl, kdn, max_ug, @as(u32, @intCast(mdl.H)) / 128, gz, 256, 1, 1);
     }
 
@@ -3298,12 +3402,15 @@ pub const Engine = struct {
         cl: ze.ZeCommandListHandle,
         dn_ptr: [*]u8,
         lw: *const mdl.LayerWeights,
+        dn_scale_ptr: ?[*]u8,
         max_ug: u32,
         micro: bool,
     ) !void {
         const kdn = switch (lw.dn_type) {
             .z_dn_q2_0 => self.k_moe_dn_grp_zeink_q2,
             .z_dn_iq4_nl => self.k_moe_dn_grp_zeink_iq4,
+            .z_dn_nvfp4 => self.k_moe_dn_grp_zeink_nvfp4,
+            .nvfp4 => self.k_moe_dn_grp_nvfp4,
             .q2_0 => if (micro) self.k_moe_dn_grp2_q2_0 else self.k_moe_dn_grp_q2_0,
             else => if (micro) self.k_moe_dn_grp2_iq4nl else self.k_moe_dn_grp_iq4nl,
         };
@@ -3319,6 +3426,10 @@ pub const Engine = struct {
         try self.driver.setArg(kdn, 8, self.b_n_uniq);
         try self.driver.setArg(kdn, 9, lw.dn_exp_bytes);
         try self.driver.setArg(kdn, 10, lw.dn_row_bytes);
+        if (lw.dn_type.native() == .nvfp4) {
+            const sc_ptr: usize = if (dn_scale_ptr) |p| @intFromPtr(p) else 0;
+            try self.driver.setArg(kdn, 11, sc_ptr);
+        }
         try self.driver.launch(cl, kdn, max_ug, @as(u32, @intCast(mdl.H)) / (lx_dn / 16), 1, lx_dn, 1, 1);
     }
 
@@ -3328,6 +3439,7 @@ pub const Engine = struct {
         gu_ptr: [*]u8,
         dn_ptr: [*]u8,
         lw: *const mdl.LayerWeights,
+        dn_scale_ptr: ?[*]u8,
         max_ug: u32,
         P: usize,
         ooo: bool,
@@ -3338,7 +3450,7 @@ pub const Engine = struct {
         try self.verifyMark(cl, .moe_gu);
         try self.quantizeX(cl, self.b_moe_h, self.b_hq, P, mdl.I);
         if (ooo) try self.driver.appendBarrier(cl);
-        try self.launchMoeDn(cl, dn_ptr, lw, max_ug, micro);
+        try self.launchMoeDn(cl, dn_ptr, lw, dn_scale_ptr, max_ug, micro);
         if (ooo) try self.driver.appendBarrier(cl);
     }
 
@@ -3382,7 +3494,7 @@ pub const Engine = struct {
             const max_ug: u32 = @intCast(@min(mdl.N_EXP, P));
             try self.enqueueMoePlan(cl, P, 0, mdl.N_EXP);
 
-            try self.launchGroupedMoeXmx(cl, lw.gu_vram.?, lw.dn_vram.?, lw, max_ug, m);
+            try self.launchGroupedMoeXmx(cl, lw.gu_vram.?, lw.dn_vram.?, lw, lw.dn_scale, max_ug, m);
         } else {
             if (!ffn_quantized) try self.quantizeX(cl, self.b_mlp_in, self.b_xq, m, mdl.H);
             if (m == 1 and !turbo and !lw.dn_type.packedExpert() and !lw.gu_type.packedExpert()) {
@@ -3400,7 +3512,11 @@ pub const Engine = struct {
 
                 try self.verifyMark(cl, .moe_gu);
                 try self.quantizeX(cl, self.b_moe_h, self.b_hq, 8, mdl.I);
-                const kdn = if (lw.dn_type == .q2_0) self.k_moe_dn_q2_0 else self.k_moe_dn_iq4nl;
+                const kdn = switch (lw.dn_type) {
+                    .q2_0 => self.k_moe_dn_q2_0,
+                    .nvfp4 => self.k_moe_dn_nvfp4,
+                    else => self.k_moe_dn_iq4nl,
+                };
                 try self.driver.setArg(kdn, 0, lw.dn_vram.?);
                 try self.driver.setArg(kdn, 1, self.b_topk_idx);
                 try self.driver.setArg(kdn, 2, self.b_topk_w);
@@ -3409,13 +3525,17 @@ pub const Engine = struct {
                 try self.driver.setArg(kdn, 5, lw.dn_exp_bytes);
                 try self.driver.setArg(kdn, 6, lw.dn_row_bytes);
                 try self.driver.setArg(kdn, 7, @as(i32, 8));
+                if (lw.dn_type == .nvfp4) {
+                    const sc_ptr: usize = if (lw.dn_scale) |p| @intFromPtr(p) else 0;
+                    try self.driver.setArg(kdn, 8, sc_ptr);
+                }
                 try self.driver.launch(cl, kdn, @intCast(keep), mdl.H / 4, 1, 64, 1, 1);
             } else {
                 const max_ug: u32 = @intCast(@min(mdl.N_EXP, P));
                 try self.enqueueMoePlan(cl, P, 0, mdl.N_EXP);
 
                 try self.verifyMark(cl, .router_plan);
-                try self.launchGroupedMoe(cl, lw.gu_vram.?, lw.dn_vram.?, lw, max_ug, P, false, m < 6);
+                try self.launchGroupedMoe(cl, lw.gu_vram.?, lw.dn_vram.?, lw, lw.dn_scale, max_ug, P, false, m < 6);
             }
         }
 
@@ -3441,6 +3561,7 @@ pub const Engine = struct {
                     self.d_stage_gu + first_exp * self.max_gu_eb,
                     self.d_stage_dn + first_exp * self.max_dn_eb,
                     lw,
+                    if (lw.dn_scale) |p| p + first_exp * 4 else null,
                     coda_stage_exps,
                     m,
                 );
@@ -3533,11 +3654,12 @@ pub const Engine = struct {
                         .out_base = n_cpu_pairs,
                         .count = 0,
                     };
+                    const exp_sc: f32 = if (lw.dn_scale_host) |sc| sc[e] else 1.0;
                     for (0..P) |pid| {
                         if (self.h_topk_idx[pid] == @as(i32, @intCast(e)) and job.count < cpu_pool.MAX_PAIRS_PER_GROUP) {
                             job.tok_ids[job.count] = @intCast(pid >> 3);
                             job.pair_ids[job.count] = @intCast(pid);
-                            job.weights[job.count] = self.h_topk_w[pid];
+                            job.weights[job.count] = self.h_topk_w[pid] * exp_sc;
                             job.count += 1;
                         }
                     }
@@ -3607,6 +3729,7 @@ pub const Engine = struct {
                     const e: i32 = @intCast(gpu_exps[goff + s]);
                     self.h_u_exp[s] = @intCast(s);
                     self.h_u_off[s] = @intCast(sp_cnt);
+                    if (lw.dn_scale_host) |sc| self.h_stage_dn_scale[s] = sc[@intCast(e)];
                     var c: usize = 0;
                     for (0..P) |pid| {
                         if (self.h_topk_idx[pid] == e) {
@@ -3624,7 +3747,11 @@ pub const Engine = struct {
                     try ze.checkZe(self.driver.f.zeCommandListAppendMemoryCopy(cl, self.b_u_cnt, self.h_u_cnt, batch_exps * 4, null, 0, null));
                     try ze.checkZe(self.driver.f.zeCommandListAppendMemoryCopy(cl, self.b_sorted_pids, self.h_sorted_pids, sp_cnt * 4, null, 0, null));
                     try ze.checkZe(self.driver.f.zeCommandListAppendMemoryCopy(cl, self.b_n_uniq, self.h_n_uniq, 4, null, 0, null));
-                    try self.launchGroupedMoe(cl, self.d_stage_gu, self.d_stage_dn, lw, @intCast(batch_exps), P, false, m < 6);
+                    const staged_sc: ?[*]u8 = if (lw.dn_scale_host != null) blk: {
+                        try ze.checkZe(self.driver.f.zeCommandListAppendMemoryCopy(cl, self.b_stage_dn_scale, self.h_stage_dn_scale, batch_exps * 4, null, 0, null));
+                        break :blk self.b_stage_dn_scale;
+                    } else null;
+                    try self.launchGroupedMoe(cl, self.d_stage_gu, self.d_stage_dn, lw, staged_sc, @intCast(batch_exps), P, false, m < 6);
                     if (goff + batch_exps < n_gpu_exps) try self.driver.syncImm();
                 }
                 goff += batch_exps;
@@ -3763,6 +3890,7 @@ pub const Engine = struct {
                     self.h_u_exp[hu_off + s] = @intCast(cur_buf * half_cap + s);
                     self.h_u_off[hu_off + s] = @intCast(sp_cnt);
                     self.h_u_cnt[hu_off + s] = @intCast(c);
+                    if (lw.dn_scale_host) |sc| self.h_stage_dn_scale[hu_off + s] = sc[e];
                     if (c > 0) {
                         @memcpy(self.h_sorted_pids[sp_off + sp_cnt .. sp_off + sp_cnt + c], all_sorted[eo .. eo + c]);
                         sp_cnt += c;
@@ -3776,11 +3904,15 @@ pub const Engine = struct {
                     try ze.checkZe(self.driver.f.zeCommandListAppendMemoryCopy(cl, self.b_u_cnt, self.h_u_cnt + hu_off, batch_exps * 4, null, 0, null));
                     try ze.checkZe(self.driver.f.zeCommandListAppendMemoryCopy(cl, self.b_sorted_pids, self.h_sorted_pids + sp_off, sp_cnt * 4, null, 0, null));
                     try ze.checkZe(self.driver.f.zeCommandListAppendMemoryCopy(cl, self.b_n_uniq, self.h_n_uniq + nu_off, 4, null, 0, null));
+                    const staged_sc: ?[*]u8 = if (lw.dn_scale_host != null) blk: {
+                        try ze.checkZe(self.driver.f.zeCommandListAppendMemoryCopy(cl, self.b_stage_dn_scale + cur_buf * half_cap * 4, self.h_stage_dn_scale + hu_off, batch_exps * 4, null, 0, null));
+                        break :blk self.b_stage_dn_scale;
+                    } else null;
 
                     if (use_xmx_moe) {
-                        try self.launchGroupedMoeXmx(cl, self.d_stage_gu, self.d_stage_dn, lw, @intCast(batch_exps), m);
+                        try self.launchGroupedMoeXmx(cl, self.d_stage_gu, self.d_stage_dn, lw, staged_sc, @intCast(batch_exps), m);
                     } else {
-                        try self.launchGroupedMoe(cl, self.d_stage_gu, self.d_stage_dn, lw, @intCast(batch_exps), P, false, false);
+                        try self.launchGroupedMoe(cl, self.d_stage_gu, self.d_stage_dn, lw, staged_sc, @intCast(batch_exps), P, false, false);
                     }
                     buf_busy[cur_buf] = true;
                 }
@@ -4791,9 +4923,9 @@ pub const Engine = struct {
             try d.setArg(prof_head, 2, self.b_logits);
             try d.setArg(prof_head, 3, @as(i32, mdl.VOCAB_UNPAD));
             try d.setArg(prof_head, 4, @as(i32, mdl.H));
-            try d.setArg(self.k_lin_q5k_head, 5, self.model.unembed.row_bytes);
-            try d.setArg(self.k_lin_q5k_head, 6, mdl.SOFTCAP);
-            try d.launch(cl, self.k_lin_q5k_head, (mdl.VOCAB_UNPAD + 31) / 32, 1, 1, 256, 1, 1);
+            try d.setArg(prof_head, 5, self.model.unembed.row_bytes);
+            try d.setArg(prof_head, 6, mdl.SOFTCAP);
+            try d.launch(cl, prof_head, (mdl.VOCAB_UNPAD + 31) / 32, 1, 1, 256, 1, 1);
             try d.setArg(self.k_topk128, 0, self.b_logits);
             try d.setArg(self.k_topk128, 1, self.b_cand_val);
             try d.setArg(self.k_topk128, 2, self.b_cand_idx);
@@ -4845,7 +4977,11 @@ pub const Engine = struct {
         t0 = std.Io.Clock.awake.now(io);
         for (0..10) |_| {
             try self.quantizeX(cl, self.b_moe_h, self.b_hq, 8, mdl.I);
-            const kdn = if (lw9.dn_type == .q2_0) self.k_moe_dn_q2_0 else self.k_moe_dn_iq4nl;
+            const kdn = switch (lw9.dn_type) {
+                .q2_0 => self.k_moe_dn_q2_0,
+                .nvfp4 => self.k_moe_dn_nvfp4,
+                else => self.k_moe_dn_iq4nl,
+            };
             try d.setArg(kdn, 0, lw9.dn_vram.?);
             try d.setArg(kdn, 1, self.b_topk_idx);
             try d.setArg(kdn, 2, self.b_topk_w);
@@ -4854,6 +4990,10 @@ pub const Engine = struct {
             try d.setArg(kdn, 5, lw9.dn_exp_bytes);
             try d.setArg(kdn, 6, lw9.dn_row_bytes);
             try d.setArg(kdn, 7, @as(i32, 8));
+            if (lw9.dn_type == .nvfp4) {
+                const sc_ptr: usize = if (lw9.dn_scale) |p| @intFromPtr(p) else 0;
+                try d.setArg(kdn, 8, sc_ptr);
+            }
             try d.launch(cl, kdn, 8, mdl.H / 4, 1, 64, 1, 1);
         }
         try d.syncImm();

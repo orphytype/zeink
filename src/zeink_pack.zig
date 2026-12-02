@@ -14,6 +14,10 @@ pub fn fieldOffset(t: gguf.GgmlType, row: usize, byte: usize) usize {
         if (byte < 48) return 1024 + 16 * row + byte - 32;
         return 1536 + 8 * row + byte - 48;
     }
+    if (t == .z_dn_nvfp4) {
+        if (byte < 4) return 4 * row + byte;
+        return 64 + 32 * row + byte - 4;
+    }
     if (byte < 2) return 2 * row + byte;
     switch (t) {
         .z_gu_iq2_s => {
@@ -66,6 +70,7 @@ fn typeFor(info: gguf.TensorInfo) gguf.GgmlType {
         return switch (info.ggml_type) {
             .q2_0 => .z_dn_q2_0,
             .iq4_nl => .z_dn_iq4_nl,
+            .nvfp4 => .z_dn_nvfp4,
             else => info.ggml_type,
         };
     }

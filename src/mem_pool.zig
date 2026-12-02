@@ -16,8 +16,8 @@ pub const HARD_HOST_CAP_BYTES: u64 = 12 * 1024 * 1024 * 1024; // 12.0 GiB pinned
 /// - Tier 2 Elastic Pool: up to 230 x 16 MiB under the 9,395 MiB allocation target.
 ///   between ONCE(1x) experts (9/12 in VRAM: L0..5, L18, L19, L23), 8 Global FP8 KV layers (7,710 toks/page),
 ///   Ephemeral Vision (24 pages = 384 MiB with Q8_0 ViT weights), and Ephemeral M=1024 Prefill Arena (borrowed & restored before decode!).
-pub const ELASTIC_PAGE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (7,710 FP8 KV tokens/page; halves ONCE rounding waste!)
-pub const ELASTIC_PAGE_COUNT: usize = 230;
+pub const ELASTIC_PAGE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (15,887 WHT-KV4 tokens/page; halves ONCE rounding waste!)
+pub const ELASTIC_PAGE_COUNT: usize = 306; // dynamically clamped to available VRAM below vram_cap_bytes
 const ELASTIC_VRAM_CAP_BYTES: u64 = 9395 * 1024 * 1024;
 pub const VISION_PAGE_COUNT: usize = 24; // 384 MiB: ~320 MiB Q8_0 ViT + scratch
 pub const PREFILL_STAGE_BYTES: usize = 350 * 1024 * 1024;

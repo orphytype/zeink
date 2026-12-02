@@ -28,6 +28,7 @@ pub const GgmlType = enum(u32) {
     iq2_s = 22,
     iq4_xs = 23,
     bf16 = 30,
+    nvfp4 = 40,
     q2_0 = 42,
     z_dn_q2_0 = 100,
     z_dn_iq4_nl = 101,
@@ -36,12 +37,14 @@ pub const GgmlType = enum(u32) {
     z_gu_iq2_xs = 104,
     z_gu_iq1_s = 105,
     z_gu_iq1_m = 106,
+    z_dn_nvfp4 = 107,
     _,
 
     pub fn native(self: GgmlType) GgmlType {
         return switch (self) {
             .z_dn_q2_0 => .q2_0,
             .z_dn_iq4_nl => .iq4_nl,
+            .z_dn_nvfp4 => .nvfp4,
             .z_gu_iq2_s => .iq2_s,
             .z_gu_iq2_xxs => .iq2_xxs,
             .z_gu_iq2_xs => .iq2_xs,
@@ -66,7 +69,7 @@ pub const GgmlType = enum(u32) {
         return switch (self.native()) {
             .f32, .f16, .bf16 => 1,
             .q8_0, .iq4_nl => 32,
-            .q2_0 => 64,
+            .q2_0, .nvfp4 => 64,
             .q4_k, .q5_k, .q6_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq1_s, .iq1_m, .iq3_s, .iq2_s, .iq4_xs => 256,
             else => 0,
         };
@@ -79,6 +82,7 @@ pub const GgmlType = enum(u32) {
             .q8_0 => 34,
             .iq4_nl => 18,
             .q2_0 => 18,
+            .nvfp4 => 36,
             .q4_k => 144,
             .q5_k => 176,
             .q6_k => 210,
