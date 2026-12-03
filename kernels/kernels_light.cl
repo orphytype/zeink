@@ -2249,6 +2249,7 @@ SG16 kernel void loopcd_snap_sg16(
 #define WHT_NKV 8
 #define WHT_HD 128
 #define WHT_NSUB 8
+#define WHT6_SPARSE_THRESHOLD 18432
 
 constant float LM2_VAL[4] = {
     -1.5104176f, -0.45278004f, 0.45278004f, 1.5104176f
@@ -2338,19 +2339,16 @@ SG16 kernel void qr_clip_tau_wht_sg16(
 
 // C. Global-layer DC-Centered Orthogonal WHT-KV4 Paged Store (1056 B/tok -> 15,887 tok/page!).
 // Grid: (m, INK_NKV, 1), Local: 128.
-inline __attribute__((always_inline)) void kv_store_wht_paged(
+inline __attribute__((always_inline)) float2 kv_store_wht_paged(
     global const float* k_in,
     global const float* v_in,
     global const ushort* k_dc_mean,
     global const StepState* st,
-    int global_idx,
+    int global_idx, int m, int kh,
     bool wht6,
     local float* sh, local float* wht_sh)
 {
-    int m = (int)get_group_id(0);
-    int kh = (int)get_group_id(1);
     int tid = (int)get_local_id(0);
-    if (m >= st->m) return;
 
     float kv = k_in[((ulong)m * INK_NKV + kh) * INK_HD + tid];
     float kss = wg_sum16(kv * kv, sh);
@@ -2417,6 +2415,7 @@ inline __attribute__((always_inline)) void kv_store_wht_paged(
         ((global ushort*)(tok_base + (wht6 ? WHT6_K_SCALE_OFFSET : 1024ul)))[kh] = ksc_u;
         ((global ushort*)(tok_base + (wht6 ? WHT6_V_SCALE_OFFSET : 1040ul)))[kh] = vsc_u;
     }
+    return wht6 ? (float2)(wht6_level(qk) * ksc, wht6_level(qv) * vsc) : (float2)(0.0f);
 }
 
 SG16 kernel void kv_store_wht4_paged_sg16(
@@ -2428,7 +2427,8 @@ SG16 kernel void kv_store_wht4_paged_sg16(
 {
     local float sh[8];
     local float wht_sh[128];
-    kv_store_wht_paged(k_in, v_in, k_dc_mean, st, global_idx, false, sh, wht_sh);
+    int row = (int)get_group_id(0);
+    if (row < st->m) kv_store_wht_paged(k_in, v_in, k_dc_mean, st, global_idx, row, (int)get_group_id(1), false, sh, wht_sh);
 }
 
 SG16 kernel void kv_store_wht6_paged_sg16(
@@ -2440,7 +2440,8 @@ SG16 kernel void kv_store_wht6_paged_sg16(
 {
     local float sh[8];
     local float wht_sh[128];
-    kv_store_wht_paged(k_in, v_in, k_dc_mean, st, global_idx, true, sh, wht_sh);
+    int row = (int)get_group_id(0);
+    if (row < st->m) kv_store_wht_paged(k_in, v_in, k_dc_mean, st, global_idx, row, (int)get_group_id(1), true, sh, wht_sh);
 }
 
 // D. Dense WHT-KV4 Batched Decode Attention (M=1..12 + tree verify; 2x less VRAM bandwidth than FP8!).
@@ -2800,80 +2801,29 @@ SG16 kernel void relpos_gqa_merge_decode_wht6(
     }
 }
 
-// F. Build compact KvPageWht2 (416 B) summaries for dirty 64-token pages from WHT-KV4 storage.
-// Grid: (INK_NKV, count, 1), Local: 128 (1 dim per thread).
-SG16 kernel void wht2_summarize_pages_sg16(
-    global const StepState* st,
-    global KvPageWht2* sum_buf,
-    int global_idx,
-    int static_total,
-    int tpp,
-    int dirty_start)
+inline void write_wht2_sketch(global KvPageWht2* dst, int sb, int tid, float sb_mean, local float* sh)
 {
-    local float sh[8];
-    int kv = (int)get_group_id(0);
-    int dyn_total = st->pos0 + st->m;
-    int total_tokens = dyn_total > static_total ? dyn_total : static_total;
-    int num_pages = (total_tokens + WHT_PAGE_TOKS - 1) / WHT_PAGE_TOKS;
-    if (num_pages > WHT_MAX_PAGES) num_pages = WHT_MAX_PAGES;
-    int page_idx = (dirty_start < 0)
-        ? (num_pages - 2 + (int)get_group_id(1))
-        : (dirty_start + (int)get_group_id(1));
-    if (page_idx < 0 || page_idx >= num_pages) return;
+    float tot_ss = wg_sum16(sb_mean * sb_mean, sh);
+    float rms = fmax(sqrt(tot_ss * (1.0f / 128.0f)), 1e-7f);
+    float u = sb_mean / rms;
+    uint q = (u >= -0.9815988f ? 1u : 0u) + (u >= 0.0f ? 1u : 0u) + (u >= 0.9815988f ? 1u : 0u);
+    uint w = q << ((tid & 15) * 2);
+    w |= intel_sub_group_shuffle_xor(w, 1);
+    w |= intel_sub_group_shuffle_xor(w, 2);
+    w |= intel_sub_group_shuffle_xor(w, 4);
+    w |= intel_sub_group_shuffle_xor(w, 8);
+    if ((tid & 15) == 0) dst->k_sk[sb][tid >> 4] = w;
+    if (tid == 0) dst->sc_sk[sb] = as_ushort((half)rms);
+}
 
-    int tid = (int)get_local_id(0); // dim 0..127
-    int lo = page_idx * WHT_PAGE_TOKS;
-    int hi = min(lo + WHT_PAGE_TOKS, total_tokens);
-    int eff_cnt = max(hi - lo, 1);
+inline void clear_wht2_sketch(global KvPageWht2* dst, int sb, int tid)
+{
+    if ((tid & 15) == 0) dst->k_sk[sb][tid >> 4] = 0u;
+    if (tid == 0) dst->sc_sk[sb] = 0;
+}
 
-    global KvPageWht2* dst = sum_buf + ((ulong)global_idx * WHT_MAX_PAGES + (ulong)page_idx) * WHT_NKV + (ulong)kv;
-    const int sb_len = WHT_PAGE_TOKS / WHT_NSUB; // 8 tokens per sub-block
-    const uint w_idx = (uint)(tid >> 3);
-    const uint nib_sh = (uint)((tid & 7) * 4);
-
-    float ksum = 0.0f;
-    for (int sb = 0; sb < WHT_NSUB; ++sb) {
-        int t0 = lo + sb * sb_len;
-        int t1 = min(t0 + sb_len, hi);
-        if (t1 > t0) {
-            float sbs = 0.0f;
-            for (int t = t0; t < t1; ++t) {
-                int pg = t / tpp;
-                int off = t - pg * tpp;
-                global const uchar* tok = (global const uchar*)st->kv_page_ptrs[global_idx][pg] + (ulong)off * GLOBAL_KV_TOK_BYTES;
-                uint kw = ((global const uint*)(tok + (ulong)kv * 64ul))[w_idx];
-                float ksc = (float)as_half(((global const ushort*)(tok + 1024ul))[kv]);
-                sbs += (float)((int)((kw >> nib_sh) & 0xFu) - 8) * ksc;
-            }
-            ksum += sbs;
-            float sb_mean = sbs / (float)(t1 - t0);
-            float tot_ss = wg_sum16(sb_mean * sb_mean, sh);
-            float rms = fmax(sqrt(tot_ss * (1.0f / 128.0f)), 1e-7f);
-            float u = sb_mean / rms;
-            uint q = (u >= -0.9815988f ? 1u : 0u) + (u >= 0.0f ? 1u : 0u) + (u >= 0.9815988f ? 1u : 0u);
-            uint w = q << ((tid & 15) * 2);
-            w |= intel_sub_group_shuffle_xor(w, 1);
-            w |= intel_sub_group_shuffle_xor(w, 2);
-            w |= intel_sub_group_shuffle_xor(w, 4);
-            w |= intel_sub_group_shuffle_xor(w, 8);
-            if ((tid & 15) == 0) dst->k_sk[sb][tid >> 4] = w;
-            if (tid == 0) dst->sc_sk[sb] = as_ushort((half)rms);
-        } else {
-            if ((tid & 15) == 0) dst->k_sk[sb][tid >> 4] = 0u;
-            if (tid == 0) dst->sc_sk[sb] = as_ushort((half)0.0f);
-        }
-    }
-
-    float vsum = 0.0f;
-    for (int t = lo; t < hi; ++t) {
-        int pg = t / tpp;
-        int off = t - pg * tpp;
-        global const uchar* tok = (global const uchar*)st->kv_page_ptrs[global_idx][pg] + (ulong)off * GLOBAL_KV_TOK_BYTES;
-        uint vw = ((global const uint*)(tok + 512ul + (ulong)kv * 64ul))[w_idx];
-        float vsc = (float)as_half(((global const ushort*)(tok + 1040ul))[kv]);
-        vsum += (float)((int)((vw >> nib_sh) & 0xFu) - 8) * vsc;
-    }
-
+inline void write_wht2_centroids(global KvPageWht2* dst, int tid, float ksum, float vsum, int eff_cnt, local float* sh)
+{
     float inv_c = 1.0f / (float)eff_cnt;
     float kmean = ksum * inv_c;
     float vmean = vsum * inv_c;
@@ -2908,6 +2858,134 @@ SG16 kernel void wht2_summarize_pages_sg16(
     }
 }
 
+// Fused producer for XMX prefill. The consumer must launch after the producer:
+// any attention workgroup can read the newly written KV rows. Only an unaligned
+// leading page reads earlier KV. New rows contribute from their quantized codes.
+SG16 kernel void kv_store_summarize_wht6_prefill_sg16(
+    global const float* k_in,
+    global const float* v_in,
+    global const ushort* k_dc_mean,
+    global const StepState* st,
+    int global_idx,
+    global KvPageWht2* sums)
+{
+    local float sh[8];
+    local float wht_sh[128];
+    int tid = (int)get_local_id(0);
+    int kv = (int)get_group_id(1);
+    int page = st->pos0 / WHT_PAGE_TOKS + (int)get_group_id(0);
+    int lo = page * WHT_PAGE_TOKS;
+    int hi = min(lo + WHT_PAGE_TOKS, st->pos0 + st->m);
+    int tpp = st->kv_tokens_per_page;
+    global KvPageWht2* dst = sums + ((ulong)global_idx * WHT_MAX_PAGES + page) * WHT_NKV + kv;
+
+    float ks = 0.0f, vs = 0.0f;
+    for (int sb = 0; sb < WHT_NSUB; ++sb) {
+        int begin = lo + sb * (WHT_PAGE_TOKS / WHT_NSUB);
+        int end = min(begin + WHT_PAGE_TOKS / WHT_NSUB, hi);
+        float sub_k = 0.0f;
+        #pragma unroll 1
+        for (int t = begin; t < end; ++t) {
+            float2 value;
+            if (t >= st->pos0) {
+                value = kv_store_wht_paged(k_in, v_in, k_dc_mean, st, global_idx, t - st->pos0, kv, true, sh, wht_sh);
+            } else {
+                global const uchar* token = (global const uchar*)st->kv_page_ptrs[global_idx][t / tpp] + (ulong)(t % tpp) * WHT6_TOKEN_BYTES;
+                global const uchar* k = token + (ulong)kv * WHT6_ROW_BYTES;
+                global const uchar* v = k + WHT6_V_OFFSET;
+                float ksc = (float)as_half(((global const ushort*)(token + WHT6_K_SCALE_OFFSET))[kv]);
+                float vsc = (float)as_half(((global const ushort*)(token + WHT6_V_SCALE_OFFSET))[kv]);
+                value = (float2)(
+                    wht6_unpack(((global const uint*)k)[tid >> 3], wht6_high(k, tid >> 3), tid & 7) * ksc,
+                    wht6_unpack(((global const uint*)v)[tid >> 3], wht6_high(v, tid >> 3), tid & 7) * vsc);
+            }
+            sub_k += value.x;
+            vs += value.y;
+        }
+        if (end > begin) {
+            ks += sub_k;
+            write_wht2_sketch(dst, sb, tid, sub_k / (float)(end - begin), sh);
+        } else {
+            clear_wht2_sketch(dst, sb, tid);
+        }
+    }
+    write_wht2_centroids(dst, tid, ks, vs, hi - lo, sh);
+}
+
+// F. Build compact KvPageWht2 (416 B) summaries for dirty 64-token pages from WHT-KV4 storage.
+// Grid: (INK_NKV, count, 1), Local: 128 (1 dim per thread).
+SG16 kernel void wht2_summarize_pages_sg16(
+    global const StepState* st,
+    global KvPageWht2* sum_buf,
+    int global_idx,
+    int static_total,
+    int tpp,
+    int dirty_start,
+    int wht6)
+{
+    local float sh[8];
+    const ulong token_bytes = wht6 ? WHT6_TOKEN_BYTES : GLOBAL_KV_TOK_BYTES;
+    const ulong head = (ulong)get_group_id(0) * (wht6 ? WHT6_ROW_BYTES : 64ul);
+    int kv = (int)get_group_id(0);
+    int dyn_total = st->pos0 + st->m;
+    int total_tokens = dirty_start < 0 ? dyn_total : static_total;
+    int num_pages = (total_tokens + WHT_PAGE_TOKS - 1) / WHT_PAGE_TOKS;
+    if (num_pages > WHT_MAX_PAGES) num_pages = WHT_MAX_PAGES;
+    int page_idx = (dirty_start < 0)
+        ? (num_pages - 2 + (int)get_group_id(1))
+        : (dirty_start + (int)get_group_id(1));
+    if (page_idx < 0 || page_idx >= num_pages) return;
+
+    int tid = (int)get_local_id(0); // dim 0..127
+    int lo = page_idx * WHT_PAGE_TOKS;
+    int hi = min(lo + WHT_PAGE_TOKS, total_tokens);
+    int eff_cnt = max(hi - lo, 1);
+
+    global KvPageWht2* dst = sum_buf + ((ulong)global_idx * WHT_MAX_PAGES + (ulong)page_idx) * WHT_NKV + (ulong)kv;
+    const int sb_len = WHT_PAGE_TOKS / WHT_NSUB; // 8 tokens per sub-block
+    const uint w_idx = (uint)(tid >> 3);
+    const uint nib_sh = (uint)((tid & 7) * 4);
+
+    float ksum = 0.0f;
+    for (int sb = 0; sb < WHT_NSUB; ++sb) {
+        int t0 = lo + sb * sb_len;
+        int t1 = min(t0 + sb_len, hi);
+        if (t1 > t0) {
+            float sbs = 0.0f;
+            for (int t = t0; t < t1; ++t) {
+                int pg = t / tpp;
+                int off = t - pg * tpp;
+                global const uchar* tok = (global const uchar*)st->kv_page_ptrs[global_idx][pg] + (ulong)off * token_bytes;
+                uint kw = ((global const uint*)(tok + head))[w_idx];
+                float ksc = (float)as_half(((global const ushort*)(tok + (wht6 ? WHT6_K_SCALE_OFFSET : 1024ul)))[kv]);
+                float k = wht6 ? wht6_unpack(kw, wht6_high(tok + head, w_idx), tid & 7)
+                               : (float)((int)((kw >> nib_sh) & 0xFu) - 8);
+                sbs += k * ksc;
+            }
+            ksum += sbs;
+            float sb_mean = sbs / (float)(t1 - t0);
+            write_wht2_sketch(dst, sb, tid, sb_mean, sh);
+        } else {
+            clear_wht2_sketch(dst, sb, tid);
+        }
+    }
+
+    float vsum = 0.0f;
+    for (int t = lo; t < hi; ++t) {
+        int pg = t / tpp;
+        int off = t - pg * tpp;
+        global const uchar* tok = (global const uchar*)st->kv_page_ptrs[global_idx][pg] + (ulong)off * token_bytes;
+        global const uchar* value = tok + (wht6 ? WHT6_V_OFFSET : 512ul) + head;
+        uint vw = ((global const uint*)value)[w_idx];
+        float vsc = (float)as_half(((global const ushort*)(tok + (wht6 ? WHT6_V_SCALE_OFFSET : 1040ul)))[kv]);
+        float v = wht6 ? wht6_unpack(vw, wht6_high(value, w_idx), tid & 7)
+                       : (float)((int)((vw >> nib_sh) & 0xFu) - 8);
+        vsum += v * vsc;
+    }
+
+    write_wht2_centroids(dst, tid, ksum, vsum, eff_cnt, sh);
+}
+
 // G1. Parallel WHT-2bit-sketch Far-Page Scorer across 128 WGs (8 KV heads x 16 chunks) with hoisted 4-row qh tiling!
 // Grid: (INK_NKV=8, 16, 1), Local: 128 (8 SG16s).
 SG16 kernel void wht2_score_pages_map_sg16(
@@ -2917,7 +2995,8 @@ SG16 kernel void wht2_score_pages_map_sg16(
     global float* page_scores,
     global const StepState* st,
     int global_idx,
-    int n_sel)
+    int n_sel,
+    int per_row)
 {
     local float q_slm[12 * 3][128];
     local float sink_slm[12 * 3];
@@ -2929,25 +3008,30 @@ SG16 kernel void wht2_score_pages_map_sg16(
     int sg = tid >> 4;
     int lane = tid & 15;
 
-    int total_tokens = st->pos0 + st->m;
+    int row = (int)get_group_id(2);
+    int total_tokens = per_row ? st->positions[row] + 1 : st->pos0 + st->m;
+    if (per_row && total_tokens <= WHT6_SPARSE_THRESHOLD) return;
+    global float* scores = page_scores + ((ulong)row * WHT_NKV + kv) * WHT_MAX_PAGES;
     int total_pages = (total_tokens + WHT_PAGE_TOKS - 1) / WHT_PAGE_TOKS;
     if (total_pages > WHT_MAX_PAGES) total_pages = WHT_MAX_PAGES;
-    int n_far = max(0, total_pages - 16);
-    if (n_far <= n_sel) return;
+    int n_far = per_row ? max(0, total_tokens - 1024) / WHT_PAGE_TOKS : max(0, total_pages - 16);
+    if (n_far <= n_sel + (per_row ? 4 : 0)) return;
 
-    int m_rows = st->m;
+    int m_rows = per_row ? 1 : st->m;
     int n_qh = m_rows * 3;
     for (int idx = tid; idx < n_qh * 128; idx += 128) {
         int qh = idx >> 7;
         int d = idx & 127;
         int r = qh / 3;
         int h = qh - r * 3;
+        r += row;
         int head = kv * 3 + h;
         q_slm[qh][d] = q_buf[((ulong)r * INK_NH + (ulong)head) * INK_HD + (ulong)d] * 0.08838834764831845f;
     }
     if (tid < n_qh) {
         int r = tid / 3;
         int h = tid - r * 3;
+        r += row;
         sink_slm[tid] = sinks_buf[(ulong)r * INK_NH + (ulong)(kv * 3 + h)];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -2958,7 +3042,7 @@ SG16 kernel void wht2_score_pages_map_sg16(
     int stride = n_chunks * 8;
     for (int p = chunk * 8 + sg; p < n_far; p += stride) {
         if (p < 4) {
-            if (lane == 0) page_scores[(ulong)kv * WHT_MAX_PAGES + (ulong)p] = 1e20f;
+            if (lane == 0) scores[p] = 1e20f;
             continue;
         }
         global const KvPageWht2* sm = sum_buf + ((ulong)global_idx * WHT_MAX_PAGES + (ulong)p) * WHT_NKV + (ulong)kv;
@@ -3003,7 +3087,7 @@ SG16 kernel void wht2_score_pages_map_sg16(
             }
         }
         float page_s = sub_group_reduce_max(best_s);
-        if (lane == 0) page_scores[(ulong)kv * WHT_MAX_PAGES + (ulong)p] = page_s;
+        if (lane == 0) scores[p] = page_s;
     }
 }
 
@@ -3102,6 +3186,313 @@ SG16 kernel void wht2_select_top128_sg16(
         selected[(ulong)kv * n_sel + tid] = (id < n_far) ? id : -1;
     }
 }
+
+// KV6 scores and masks are private to each row. Four anchor pages
+// never consume a scored slot.
+#define WHT6_TOP_PAGES 256
+#define WHT6_ANCHOR_PAGES 4
+
+SG16 kernel void wht2_select_top256_sg16(
+    global const float* page_scores,
+    global uint* ret_mask,
+    global const StepState* st)
+{
+    local ulong keys[4096];
+    local uint mask[WHT_MASK_WORDS];
+    int row = (int)get_group_id(2);
+    int kh = (int)get_group_id(0);
+    int t = (int)get_local_id(0);
+    int total = st->positions[row] + 1;
+    if (total <= WHT6_SPARSE_THRESHOLD) return;
+    int n_far = max(0, total - 1024) / WHT_PAGE_TOKS;
+    int n_scores = n_far - WHT6_ANCHOR_PAGES;
+    ulong query = (ulong)row * WHT_NKV + kh;
+    global const float* scores = page_scores + query * WHT_MAX_PAGES;
+    if (t < WHT_MASK_WORDS) mask[t] = 0;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int id = t + WHT6_ANCHOR_PAGES;
+    if (n_scores > WHT6_TOP_PAGES) {
+        int n = WHT6_TOP_PAGES;
+        while (n < n_scores) n <<= 1;
+        for (int i = t; i < n; i += WHT6_TOP_PAGES) {
+            uint page = i + WHT6_ANCHOR_PAGES;
+            keys[i] = i < n_scores
+                ? ((ulong)f32_to_ord_safe(scores[page]) << 32) | (ulong)(0xffffffffu - page)
+                : 0ul;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int size = 2; size <= n; size <<= 1) {
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                for (int pair = t; pair < n / 2; pair += WHT6_TOP_PAGES) {
+                    int i = (pair / stride) * (stride * 2) + pair % stride;
+                    int j = i + stride;
+                    ulong a = keys[i], b = keys[j];
+                    bool desc = (i & size) == 0;
+                    keys[i] = desc ? max(a, b) : min(a, b);
+                    keys[j] = desc ? min(a, b) : max(a, b);
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+        }
+        id = (int)(0xffffffffu - (uint)keys[t]);
+    }
+    if (id < n_far) atomic_or(&mask[id >> 5], 1u << (id & 31));
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (t < WHT_MASK_WORDS) ret_mask[query * WHT_MASK_WORDS + t] = mask[t] | (t == 0 ? 15u : 0u);
+}
+
+inline __attribute__((always_inline)) void wht6_sparse_accumulate(
+    const float q[3][8], float o[3][8], float mi[3], float li[3],
+    const float rl[3], const float fb[3], uint kw, uint vw, ushort kh, ushort vh,
+    float ksc, float vsc, float rel_v, bool far, bool centroid, float log_count,
+    local const float* levels)
+{
+    float kf[8], vf[8];
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        kf[u] = (centroid ? (float)((int)((kw >> (u * 4)) & 15u) - 8)
+                         : wht6_unpack_local(kw, kh, u, levels)) * ksc;
+        vf[u] = centroid ? (float)((int)((vw >> (u * 4)) & 15u) - 8)
+                         : wht6_unpack_local(vw, vh, u, levels);
+    }
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        float dot = 0.0f;
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) dot = fma(q[h][u], kf[u], dot);
+        float sc = sub_group_reduce_add(dot);
+        sc += far ? fb[h] : sub_group_reduce_add(rl[h] * rel_v);
+        if (centroid) sc += log_count;
+        float mn = fmax(mi[h], sc);
+        float corr = native_exp(mi[h] - mn);
+        float p = native_exp(sc - mn);
+        li[h] = li[h] * corr + p;
+        mi[h] = mn;
+        float pvs = p * vsc;
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) o[h][u] = fma(pvs, vf[u], o[h][u] * corr);
+    }
+}
+
+typedef struct {
+    uint k, v;
+    ushort kh, vh, ks, vs;
+} Wht6Lane;
+
+inline Wht6Lane wht6_sparse_load(global const ulong* pages, int tpp, int pos, int kv, int lane)
+{
+    global const uchar* token = (global const uchar*)pages[pos / tpp] + (ulong)(pos % tpp) * WHT6_TOKEN_BYTES;
+    global const uchar* k = token + (ulong)kv * WHT6_ROW_BYTES;
+    global const uchar* v = k + WHT6_V_OFFSET;
+    return (Wht6Lane){
+        ((global const uint*)k)[lane], ((global const uint*)v)[lane],
+        wht6_high(k, lane), wht6_high(v, lane),
+        ((global const ushort*)(token + WHT6_K_SCALE_OFFSET))[kv],
+        ((global const ushort*)(token + WHT6_V_SCALE_OFFSET))[kv]
+    };
+}
+
+SG16 kernel void relpos_gqa_wht6_sparse_decode_sg16(
+    global const float* q_buf,
+    global const float* r_buf,
+    global const float* rel_proj_pad,
+    global const float* sinks_buf,
+    global const StepState* st,
+    int global_idx,
+    int rel_extent,
+    global const uchar* staged_kv,
+    global const KvPageWht2* sum_buf,
+    global const uint* ret_mask,
+    global float* partials,
+    int row_stride,
+    int parts)
+{
+    local Wht6Lane kv_slm[8][16];
+    local ulong selected_slm[8];
+    local int tile_slm[8];
+    local float levels[32];
+    local float count_slm[8];
+    int kv = (int)get_group_id(0);
+    int tid = (int)get_local_id(0);
+    int sg = tid >> 4;
+    int lane = tid & 15;
+    int slices = ((int)get_local_size(0) >> 4) / row_stride;
+    int row0 = (int)get_group_id(2) * 8;
+    int row = row0 + sg % row_stride;
+    int part = (int)get_group_id(1) * slices + sg / row_stride;
+    bool shared = row_stride > 1;
+    bool tree = st->tree_active != 0;
+    const int wg_rows = shared ? min(8, st->m - row0) : 1;
+    int pos = st->positions[row < st->m ? row : row0];
+    bool active = row < st->m && pos + 1 > WHT6_SPARSE_THRESHOLD;
+    int max_pos = st->positions[row0 + wg_rows - 1];
+    if (tree && shared) {
+        for (int r = 0; r < wg_rows - 1; ++r) max_pos = max(max_pos, st->positions[row0 + r]);
+    }
+    // A workgroup covering only short rows already has dense partials.
+    if (max_pos + 1 <= WHT6_SPARSE_THRESHOLD) return;
+    int n_far = max(0, pos + 1 - 1024) / WHT_PAGE_TOKS;
+    int tpp = st->kv_tokens_per_page;
+    global const ulong* pages = staged_kv ? (global const ulong*)staged_kv : st->kv_page_ptrs[global_idx];
+    ulong query = (ulong)row * WHT_NKV + kv;
+
+    if (tid < 32) levels[tid] = wht6_levels[tid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float q[3][8], o[3][8], mi[3], li[3], rl[3], fb[3];
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        ulong qi = (ulong)(active ? row : row0) * INK_NH + kv * 3 + h;
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            q[h][u] = q_buf[qi * INK_HD + lane * 8 + u] * 0.08838834764831845f;
+            o[h][u] = 0.0f;
+        }
+        mi[h] = part == 0 ? sinks_buf[qi] : -1e30f;
+        li[h] = part == 0 ? 1.0f : 0.0f;
+        rl[h] = r_buf[qi * INK_DREL + lane];
+        fb[h] = sub_group_reduce_add(rl[h] * rel_proj_pad[(ulong)rel_extent * 16 + lane]);
+    }
+
+    global const KvPageWht2* summary = sum_buf + (ulong)global_idx * WHT_MAX_PAGES * WHT_NKV + kv;
+    global const uint* mask = ret_mask + query * WHT_MASK_WORDS;
+    // Partition both exact pages and centroids by page ID. This is invariant
+    // across batch widths and lets rows reuse a page even at different ranks.
+    ulong selected = 0ul;
+    if (active && lane == 0) {
+        for (int p = part, bit = 0; p < n_far; p += parts, ++bit) {
+            selected |= (ulong)((mask[p >> 5] >> (p & 31)) & 1u) << bit;
+        }
+    }
+    selected = intel_sub_group_shuffle(selected, 0);
+    ulong pending = selected;
+    ulong repeated = 0ul;
+    if (shared) {
+        if (lane == 0) selected_slm[sg] = selected;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        pending = 0ul;
+        for (int r = 0; r < wg_rows; ++r) {
+            ulong bits = selected_slm[r];
+            repeated |= pending & bits;
+            pending |= bits;
+        }
+    }
+    #pragma unroll 1
+    while (pending != 0ul) {
+        ulong bit = pending & (0ul - pending);
+        pending ^= bit;
+        int page = part + (63 - (int)clz(bit)) * parts;
+        int begin = page * WHT_PAGE_TOKS;
+        bool share_tile = (repeated & bit) != 0ul;
+        #pragma unroll 1
+        for (int base = begin; base < begin + WHT_PAGE_TOKS; base += 8) {
+            if (share_tile) {
+                kv_slm[sg][lane] = wht6_sparse_load(pages, tpp, base + sg, kv, lane);
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            if ((selected & bit) != 0ul) {
+                #pragma unroll 1
+                for (int j = 0; j < 8; ++j) {
+                    Wht6Lane x = share_tile ? kv_slm[j][lane] : wht6_sparse_load(pages, tpp, base + j, kv, lane);
+                    wht6_sparse_accumulate(q, o, mi, li, rl, fb, x.k, x.v, x.kh, x.vh,
+                        (float)as_half(x.ks), (float)as_half(x.vs), 0.0f, true, false, 0.0f, levels);
+                }
+            }
+            if (share_tile) barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+
+    // Whole far pages end at or before the local window. Keep the boundary
+    // fragment exact along with the full 1024-token local window.
+    const int local_per_part = 24;
+    int begin = n_far * WHT_PAGE_TOKS + part * local_per_part;
+    if (shared) {
+        if (lane == 0) tile_slm[sg] = active ? begin : -1;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    bool common = shared;
+    if (shared) {
+        for (int r = 1; r < wg_rows; ++r) common &= tile_slm[r] == tile_slm[0];
+    }
+    #pragma unroll 1
+    for (int offset = 0; offset < local_per_part; offset += 8) {
+        int base = begin + offset;
+        bool share_tile = common && tile_slm[0] >= 0 && (!tree || tile_slm[0] + offset + 7 < st->pos0);
+        if (share_tile) {
+            int t = tile_slm[0] + offset + sg;
+            if (t <= max_pos) kv_slm[sg][lane] = wht6_sparse_load(pages, tpp, t, kv, lane);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (active) {
+            #pragma unroll 1
+            for (int j = 0; j < 8; ++j) {
+                int t = base + j;
+                if (t > pos) break;
+                int stored = t;
+                if (tree && t >= st->pos0) {
+                    uint ancestors = st->tree_masks[row];
+                    if (ancestors != 0) {
+                        for (int depth = 0; depth < t - st->pos0; ++depth) ancestors &= ancestors - 1u;
+                        stored = st->pos0 + first_tree_row(ancestors);
+                    }
+                }
+                Wht6Lane x = share_tile ? kv_slm[j][lane] : wht6_sparse_load(pages, tpp, stored, kv, lane);
+                int dist = min(pos - t, rel_extent);
+                bool far = dist == rel_extent;
+                float bias = far ? 0.0f : rel_proj_pad[(ulong)dist * 16 + lane];
+                wht6_sparse_accumulate(q, o, mi, li, rl, fb, x.k, x.v, x.kh, x.vh,
+                    (float)as_half(x.ks), (float)as_half(x.vs), bias, far, false, 0.0f, levels);
+            }
+        }
+        if (share_tile) barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (shared) barrier(CLK_LOCAL_MEM_FENCE);
+    int far_max = max(0, max_pos + 1 - 1024) / WHT_PAGE_TOKS;
+    #pragma unroll 1
+    for (int base = part; base < far_max; base += shared ? parts * 8 : parts) {
+        int page = base + (shared ? sg * parts : 0);
+        if (page < far_max) {
+            global const KvPageWht2* sm = summary + (ulong)page * WHT_NKV;
+            Wht6Lane x = {sm->k_mean4[lane], sm->v_mean4[lane], 0, 0, sm->sc_kmean, sm->sc_vmean};
+            if (shared) {
+                kv_slm[sg][lane] = x;
+                if (lane == 0) count_slm[sg] = log((float)sm->count);
+            } else if (((mask[page >> 5] >> (page & 31)) & 1u) == 0u) {
+                wht6_sparse_accumulate(q, o, mi, li, rl, fb, x.k, x.v, 0, 0,
+                    (float)as_half(x.ks), (float)as_half(x.vs), 0.0f, true, true, log((float)sm->count), levels);
+            }
+        }
+        if (shared) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (active) {
+                #pragma unroll 1
+                for (int j = 0; j < 8; ++j) {
+                    int p = base + j * parts;
+                    if (p >= n_far) break;
+                    if (((mask[p >> 5] >> (p & 31)) & 1u) != 0u) continue;
+                    Wht6Lane x = kv_slm[j][lane];
+                    wht6_sparse_accumulate(q, o, mi, li, rl, fb, x.k, x.v, 0, 0,
+                        (float)as_half(x.ks), (float)as_half(x.vs), 0.0f, true, true, count_slm[j], levels);
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+
+    if (active) {
+        #pragma unroll
+        for (int h = 0; h < 3; ++h) {
+            int head = kv * 3 + h;
+            ulong idx = (((ulong)row * INK_NH + head) * parts + part) * (INK_HD + 2);
+            if (lane == 0) { partials[idx + INK_HD] = mi[h]; partials[idx + INK_HD + 1] = li[h]; }
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) partials[idx + lane * 8 + u] = o[h][u];
+        }
+    }
+}
+
 
 // H. 64-Way Split-K WHT-KV4 Sparse Global Decode Attention (zero idle SGs at M=1, 24x SLM reuse at M=2..12!):
 //   Pass 1: Top-K=128 retrieved far pages (8,192 sharp WHT-KV4 tokens!)

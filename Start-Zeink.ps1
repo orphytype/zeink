@@ -13,7 +13,7 @@ param(
     [int]$Ctx = 190000,
 
     [ValidateRange(0, 16384)]
-    [int]$VramCap = 9400,
+    [int]$VramCap = 0,
 
     [ValidateSet('Auto', 'Kv8', 'Kv6', 'Kv4')]
     [string]$KvMode = 'Auto',
@@ -26,6 +26,7 @@ param(
     [ValidateRange(256, 493000)]
     [int]$Depth = 16384,
 
+    [switch]$DenseKv,
     [switch]$NoDraft,
     [switch]$NoVision,
     [switch]$Rebuild,
@@ -56,14 +57,14 @@ Start-Zeink.ps1 - Launcher for zeink (Inkling-2-Mini on Intel Arc B580)
 
 Usage:
   .\Start-Zeink.ps1 [-Mode Serve|Debug|Turbo|Exact|Check|Bench|Pack] [-Model Ora|Iq2s|<path>]
-                    [-Port 8080] [-Ctx 190000] [-VramCap 9400] [-KvMode Auto|Kv8|Kv6|Kv4]
-                    [-ThinkScale 0.0] [-NoDraft] [-NoVision] [-Rebuild] [-LogFile <path>]
+                    [-Port 8080] [-Ctx 190000] [-VramCap 0 (auto, up to 8800 MiB)] [-KvMode Auto|Kv8|Kv6|Kv4]
+                    [-ThinkScale 0.0] [-DenseKv] [-NoDraft] [-NoVision] [-Rebuild] [-LogFile <path>]
                     [-DryRun] [extra args...]
 
 Modes:
   Serve    100% Exact Intelligence OpenAI server (default): Top-8 + WHT-KV6 + FP32 glue + DFlash 2
   Debug    Serve with --debug verbose trace (sampling/effort/cache), teeing to logs\zeink-debug.log
-  Turbo    Opt-in speed preset (--turbo): WS3P + L17-Coda 5.0 + WHT-KV4 + Sparse Top-128
+  Turbo    Opt-in speed preset (--turbo): WS3P + L17-Coda 5.0, with WHT-KV6 by default
   Exact    Explicit alias for exact Serve mode
   Check    Run GPU qualification suite (all, or pass spec | prefix | needle | fidelity | vision)
   Bench    Run GPU profiler / decode benchmark (use -Depth 40960|65536|128000, or pass --decode)
@@ -72,7 +73,7 @@ Modes:
 Examples:
   .\Start-Zeink.ps1                                   # Serve Ora-2.6bpw (Exact + WHT-KV6) on :8080
   .\Start-Zeink.ps1 -Mode Debug -Rebuild              # Rebuild & trace to logs\zeink-debug.log
-  .\Start-Zeink.ps1 -Mode Turbo                       # Serve with --turbo (WS3P + WHT-KV4 + Sparse)
+  .\Start-Zeink.ps1 -Mode Turbo                       # Serve with --turbo (WS3P + WHT-KV6 + Sparse)
   .\Start-Zeink.ps1 -Mode Check                       # Full GPU check (spec + prefix + needle)
   .\Start-Zeink.ps1 -Mode Bench -Depth 65536 --decode # 64K decode benchmark
   .\Start-Zeink.ps1 -Model Iq2s -NoVision             # Serve IQ2_S without vision projector
@@ -172,7 +173,7 @@ if (-not $NoVision -and ($Mode -in @('Serve', 'Debug', 'Turbo', 'Exact', 'Check'
 # Build zeink subcommand and flags.
 $zeinkArgs = @()
 $extra = @(if ($ExtraArgs) { $ExtraArgs })
-$effKv = if ($KvMode -ne 'Auto') { $KvMode } elseif ($Mode -eq 'Turbo') { 'Kv4' } else { 'Kv6' }
+$effKv = if ($KvMode -ne 'Auto') { $KvMode } else { 'Kv6' }
 
 switch ($Mode) {
     'Pack' {
@@ -235,6 +236,8 @@ switch ($Mode) {
     }
 }
 
+if ($DenseKv -and $Mode -ne 'Pack') { $zeinkArgs += '--dense-kv' }
+
 $resolvedLog = $null
 if (-not [string]::IsNullOrWhiteSpace($LogFile)) {
     $resolvedLog = if ([IO.Path]::IsPathRooted($LogFile)) { $LogFile } else { Join-Path $repo $LogFile }
@@ -263,7 +266,7 @@ Write-Host '  --------------------------------------------------------' -Foregro
 Write-Host "  Model     : $modelName"
 Write-Host "  Draft     : $draftName"
 Write-Host "  Vision    : $visionName"
-Write-Host "  VRAM Cap  : $(if ($VramCap -eq 0) { 'auto (9400 MiB)' } else { "$VramCap MiB" })"
+Write-Host "  VRAM Cap  : $(if ($VramCap -eq 0) { 'auto (up to 8800 MiB)' } else { "$VramCap MiB" })"
 if ($Mode -in @('Serve', 'Debug', 'Turbo', 'Exact')) {
     $thinkShown = if ($PSBoundParameters.ContainsKey('ThinkScale')) {
         $ThinkScale.ToString([Globalization.CultureInfo]::InvariantCulture)

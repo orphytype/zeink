@@ -189,6 +189,7 @@ const ZeFnTable = struct {
     zeCommandListAppendWriteGlobalTimestamp: *const fn (ZeCommandListHandle, *u64, ?ZeEventHandle, u32, ?[*]const ZeEventHandle) callconv(.c) ZeResult,
     zeCommandListAppendBarrier: *const fn (ZeCommandListHandle, ?ZeEventHandle, u32, ?[*]const ZeEventHandle) callconv(.c) ZeResult,
     zeCommandListAppendLaunchKernel: *const fn (ZeCommandListHandle, ZeKernelHandle, *const ZeGroupCount, ?ZeEventHandle, u32, ?[*]const ZeEventHandle) callconv(.c) ZeResult,
+    zeContextMakeMemoryResident: *const fn (ZeContextHandle, ZeDeviceHandle, *anyopaque, usize) callconv(.c) ZeResult,
     zeMemAllocDevice: *const fn (ZeContextHandle, *const ZeDeviceMemAllocDesc, usize, usize, ZeDeviceHandle, *?*anyopaque) callconv(.c) ZeResult,
     zeMemAllocHost: *const fn (ZeContextHandle, *const ZeHostMemAllocDesc, usize, usize, *?*anyopaque) callconv(.c) ZeResult,
     zeMemFree: *const fn (ZeContextHandle, *anyopaque) callconv(.c) ZeResult,
@@ -445,6 +446,10 @@ pub const ZeDriver = struct {
         var ptr: ?*anyopaque = null;
         try checkZe(self.f.zeMemAllocDevice(self.context, &desc, bytes, alignment, self.device, &ptr));
         return @ptrCast(ptr orelse return error.OutOfDeviceMemory);
+    }
+
+    pub fn makeMemoryResident(self: *ZeDriver, ptr: [*]u8, bytes: usize) !void {
+        try checkZe(self.f.zeContextMakeMemoryResident(self.context, self.device, ptr, bytes));
     }
 
     pub fn allocHost(self: *ZeDriver, bytes: usize, alignment: usize) ![*]u8 {

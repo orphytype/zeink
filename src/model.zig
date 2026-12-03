@@ -39,22 +39,9 @@ pub const DFLASH_RANK = 256;
 pub const DFLASH_TOPK = 16;
 pub const DFLASH_MASK = 200056;
 
-// Global KV residency: grow on demand up to 2 pages per global layer (8 layers)
-// in fast GDDR6 before older pages are staged to pinned host memory. Only one
-// page per layer is reserved at startup; the second is claimed lazily so 9/12
-// ONCE layers stay resident until the context crosses 16,384 tokens.
 pub const GLOBAL_KV_LAYERS: usize = 8;
 pub const GLOBAL_KV_DEVICE_PAGES: usize = 2;
 pub const GLOBAL_KV_VRAM_PAGES: usize = GLOBAL_KV_LAYERS * GLOBAL_KV_DEVICE_PAGES;
-
-pub fn kvReservePages(elastic_total: usize) usize {
-    if (elastic_total <= 16) return 0;
-    // Lazy growth: reserve one page per global layer at startup (16K tokens)
-    // so 9/12 ONCE layers stay resident. The second page per layer is claimed
-    // on demand by claimGlobalKvPage, evicting a cold ONCE layer only when the
-    // context actually crosses 16,384 tokens.
-    return @min(GLOBAL_KV_LAYERS, elastic_total / 4);
-}
 
 pub inline fn isSwaPhys(ip: usize) bool {
     return (ip % 6) != 5;
@@ -226,6 +213,7 @@ pub const Model = struct {
     elastic_pages_total: usize = 0,
     tier1_vram_mib: f64 = 0.0,
     once_resident_count: usize = 0,
+    kv_reserved_pages: usize = 0,
     once_vram_gen: u64 = 1,
     once_page_end: [mp.ELASTIC_PAGE_COUNT]usize = @splat(0),
 
@@ -262,7 +250,11 @@ pub const Model = struct {
             if (gguf.GgufFile.open(io, alloc, dp)) |df| {
                 try df.validateTypes();
                 self.draft_file = df;
+                const draft_start = self.tier1_allocs.items.len;
                 self.dflash = try self.uploadDflash(&self.draft_file.?);
+                for (self.tier1_allocs.items[draft_start..]) |weight| {
+                    try self.driver.makeMemoryResident(weight.ptr, weight.bytes);
+                }
             } else |err| switch (err) {
                 error.FileNotFound => std.debug.print("[zeink] Draft model missing at {s}\n", .{dp}),
                 else => return err,
@@ -275,8 +267,9 @@ pub const Model = struct {
 
     /// Claim the remaining budget after the selected drafter and engine have
     /// allocated their permanent buffers.
-    pub fn initElastic(self: *Model) !void {
+    pub fn initElastic(self: *Model, kv_pages: usize) !void {
         self.elastic_pages_total = try self.pool.initElasticPool(mp.ELASTIC_PAGE_COUNT);
+        self.kv_reserved_pages = @min(kv_pages, self.elastic_pages_total);
         try self.packOnceLayersElastic();
     }
 
@@ -530,6 +523,7 @@ pub const Model = struct {
         self.output_norm = try self.uploadTensorF32(gf, "output_norm.weight");
         self.output_res_q = try self.uploadTensorF32(gf, "output_res_query.weight");
         self.unembed = try self.uploadMat(gf, "output.weight");
+        try self.driver.makeMemoryResident(self.unembed.ptr, self.unembed.bytes);
 
         // 4. All 24 physical layers
         var name_buf: [128]u8 = undefined;
@@ -629,7 +623,9 @@ pub const Model = struct {
         }
     }
 
-    const once_order = [_]usize{ 0, 1, 3, 2, 4, 5, 18, 19, 23, 20, 22, 21 };
+    // Keep the compact Prelude layers first, then fit the smaller Coda
+    // layers before the large expert banks at 5, 18 and 19.
+    const once_order = [_]usize{ 0, 1, 3, 2, 4, 23, 20, 22, 5, 18, 19, 21 };
 
     fn packOnceLayersElastic(self: *Model) !void {
         for (once_order) |il| {
@@ -661,8 +657,7 @@ pub const Model = struct {
         const gu_aligned = std.mem.alignForward(usize, lw.gu_total_bytes, 64);
         const bytes = gu_aligned + lw.dn_total_bytes;
         const page_bytes = mp.ELASTIC_PAGE_BYTES;
-        const kv_reserve: usize = kvReservePages(self.elastic_pages_total);
-        for (kv_reserve..self.elastic_pages_total) |start| {
+        for (self.kv_reserved_pages..self.elastic_pages_total) |start| {
             const page = &self.pool.pages[start];
             const offset = switch (page.owner) {
                 .free => 0,

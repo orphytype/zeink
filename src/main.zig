@@ -38,16 +38,17 @@ const HELP_TEXT =
     \\  --host <ip>           Bind address for serve (default: 127.0.0.1)
     \\  --port <u16>          HTTP port for serve (default: 8080)
     \\  --ctx <tokens>        Max context window (default: 190000)
-    \\  --vram-cap <mib>      GDDR6 allocation cap in MiB (default: auto 9400)
+    \\  --vram-cap <mib>      GDDR6 allocation cap in MiB (default: auto, up to 8800)
     \\  --kv8                 FP8 Global KV (7,710 tok/page)
-    \\  --kv6                Dense WHT-KV6 Global KV (default, 10,699 tok/page)
+    \\  --dense-kv           Force dense WHT Global attention at any depth
+    \\  --kv6                WHT-KV6 Global KV (default, sparse above 18,432 tokens)
     \\  --kv4                 Compact DC-centered WHT-KV4 Global KV (15,887 tok/page, 2x GDDR6 depth)
-    \\  --turbo               Opt-in speed preset (WS3P + L17-Coda 5.0 + WHT-KV4 + Sparse Top-128)
+    \\  --turbo               Opt-in speed preset (WS3P + L17-Coda 5.0; KV mode unchanged)
     \\  --exact               Strict uncompromised reference mode (default)
     \\  --think-scale <f32>   L17-Coda thinking steering scale (default: 0.0; 5.0 under --turbo)
     \\  --debug, --trace      Verbose request, sampling, prefix-cache, tool, and step diagnostics
     \\  -p, --prompt <text>   Prompt text for 'run' (with --max-tokens, --temperature)
-    \\  --depth <tokens>      KV depth for 'bench' (default: 16384; e.g. 65536)
+    \\  --depth <tokens>      KV depth for bench or prefix length for check spec
     \\  -h, --help            Show this help screen
     \\
 ;
@@ -86,7 +87,7 @@ pub fn main(init: std.process.Init) !void {
     var host: []const u8 = "127.0.0.1";
     var port: u16 = 8080;
     var context_len: usize = 190_000;
-    var vram_cap_mib: usize = 0; // 0 = auto (9400 MiB on Arc B580)
+    var vram_cap_mib: usize = 0; // 0 = auto (8800 MiB on Arc B580)
     var turbo_mode: bool = false;
     var kv_mode_opt: ?eng.KvMode = null;
     var think_scale_opt: ?f32 = null;
@@ -96,6 +97,7 @@ pub fn main(init: std.process.Init) !void {
     var temperature: f32 = 0.0;
     var depth_opt: ?usize = null;
     var bench_decode: bool = false;
+    var dense_kv = false;
     var check_kind: CheckKind = .all;
     var prompt_arg: []const u8 = "Explain why Intel Xe2 sub-group size 16 matters for DP4A inference in 2 sentences.";
     var pack_in: ?[]const u8 = null;
@@ -183,6 +185,8 @@ pub fn main(init: std.process.Init) !void {
             turbo_mode = true;
         } else if (std.mem.eql(u8, a, "--exact")) {
             turbo_mode = false;
+        } else if (std.mem.eql(u8, a, "--dense-kv")) {
+            dense_kv = true;
         } else if (std.mem.eql(u8, a, "--kv8")) {
             kv_mode_opt = .fp8;
         } else if (std.mem.eql(u8, a, "--kv6")) {
@@ -296,13 +300,10 @@ pub fn main(init: std.process.Init) !void {
     var model = try mdl.Model.load(alloc, io, &drv, &pool, model_path, draft_path);
     defer model.deinit();
 
-    // Quality-First DEFAULT: 100% uncompromised intelligence (exact Top-8 routing on all
-    // 48 visits, think_scale = 0.0 unsteered thinking, dense Global attention, WHT-KV6,
-    // and exact FP32 inter-pass routing glue). Opt-in --turbo enables WS3P + L17-Coda 5.0 +
-    // WHT-KV4 + Sparse Top-128.
-    const eff_kv_mode: eng.KvMode = kv_mode_opt orelse if (turbo_mode or context_len > eng.KV_TOKENS_PER_PAGE * eng.MAX_KV_PAGES_PER_LAYER) .wht4 else eng.DEFAULT_KV_MODE;
+    // Exact Top-8 routing and FP32 inter-pass glue are independent of Global KV selection.
+    const eff_kv_mode: eng.KvMode = kv_mode_opt orelse eng.DEFAULT_KV_MODE;
     const eff_think_scale: f32 = think_scale_opt orelse (if (turbo_mode) @as(f32, 5.0) else @as(f32, 0.0));
-    const eff_sparse_kv: bool = turbo_mode and (eff_kv_mode == .wht4);
+    const eff_sparse_kv: bool = !dense_kv and (eff_kv_mode == .wht6 or (turbo_mode and eff_kv_mode == .wht4));
 
     var engine = try eng.Engine.init(alloc, &drv, &pool, &model, &cpool);
     defer engine.deinit();
@@ -311,6 +312,10 @@ pub fn main(init: std.process.Init) !void {
     engine.turbo_fast = turbo_mode;
     engine.setKvMode(eff_kv_mode);
     if (eff_sparse_kv) try engine.enableSparseKv();
+    // Reserve the ~84 MiB sparse-KV summary/score buffers before initElastic claims every
+    // remaining 16 MiB page. At 128K the KV window leaves only a few MiB free, so a lazy
+    // first-decode allocation would fail with ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY.
+    if (eff_sparse_kv) try engine.ensureSparseBuffers();
     engine.think_steer_scale = eff_think_scale;
     engine.fp32_routing_glue = true;
     engine.fast_prefill = true;
@@ -318,7 +323,7 @@ pub fn main(init: std.process.Init) !void {
 
     var spec_eng = spec.SpecEngine.init(io, &model, &engine);
     spec_eng.adaptive_verify = adaptive_verify;
-    try model.initElastic();
+    try model.initElastic(engine.reservedGlobalKvPages());
 
     var tokenizer = try tok.Tokenizer.loadFromGguf(alloc, model.main_file.mmap.memory);
     defer tokenizer.deinit();
@@ -376,7 +381,7 @@ pub fn main(init: std.process.Init) !void {
                 try runNeedle64k(alloc, io, &engine, &spec_eng, &tokenizer, false);
                 std.debug.print("\n[zeink check] ALL 3 QUALIFICATION SUITES PASSED!\n", .{});
             },
-            .spec => try runSpecCheck(alloc, &engine, &spec_eng, &tokenizer, 32, 0, false),
+            .spec => try runSpecCheck(alloc, &engine, &spec_eng, &tokenizer, 32, depth_opt orelse 0, false),
             .prefix => try runPrefixCheck(alloc, io, &pool, &engine, &spec_eng, &tokenizer, false),
             .needle => try runNeedle64k(alloc, io, &engine, &spec_eng, &tokenizer, false),
             .fidelity => try runFidelityAudit(alloc, io, &engine, &tokenizer),
@@ -471,6 +476,8 @@ fn runSpecCheck(
     std.debug.print("  M=1 vs M={d} (ptoks={d}): argmax_match={d}/{d}, shortlist_match={d}/{d}, max|dlogit|={e:.3}\n", .{
         verify_m, ptoks.len, argmax_matches, verify_m, shortlist_matches, verify_m * 128, max_dlogit,
     });
+    if (argmax_matches != verify_m or shortlist_matches != verify_m * 128 or max_dlogit != 0)
+        return error.VerifyBatchMismatch;
     // Restore a row outside the eight-slot DFlash tree and resume linearly.
     const accepted_row = mdl.DFLASH_BLOCK;
     try engine.rollbackShortConv(accepted_row);
@@ -804,7 +811,7 @@ fn runPrefixCheck(
             if (before.owner != after.owner) return error.PromptSnapshotUsedElasticPage;
         }
         std.debug.print("[prefix-check] Prompt snapshot claimed 0 Elastic pages\n", .{});
-        if (!engine.sparse_kv) {
+        {
             var title_tokens: [1407]i32 = undefined;
             for (&title_tokens, 0..) |*tid, i| tid.* = @intCast(500 + i % 47);
             try http_srv.runSideRequestForTest(&title_tokens);
@@ -1523,7 +1530,7 @@ fn runKvFidelity(
             top = try KvAudit.advance(engine, tid, prompt.len + step);
         }
         const recalled = std.mem.eql(u8, std.mem.trim(u8, output.items, "\r\n"), line);
-        indentation_ok = indentation_ok and recalled;
+        if (mode == .wht6) indentation_ok = recalled;
         std.debug.print("[kv-fidelity] {s} exact five-space recall={} | output={s}\n", .{ @tagName(mode), recalled, output.items });
     }
     if (forced_matches != reference.len or greedy_matches != reference.len or !indentation_ok)

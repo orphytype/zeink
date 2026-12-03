@@ -754,7 +754,7 @@ pub const HttpServer = struct {
     }
 
     fn shouldIsolateSideRequest(self: *const HttpServer, prep: *const Prepared, max_tokens: usize) bool {
-        if (!self.live_valid or self.engine.sparse_kv or prep.tools_declared or prep.forced_tool != null or prep.spans.len != 0)
+        if (!self.live_valid or prep.tools_declared or prep.forced_tool != null or prep.spans.len != 0)
             return false;
         if (max_tokens > 128 or prep.tokens.len > 2048) return false;
         const cached = self.cache.cached_tokens.items;

@@ -1,14 +1,11 @@
 const std = @import("std");
 const ze = @import("ze_driver.zig");
 
-/// Hard WDDM zero-spill ceiling for Intel Arc B580 12GB on Windows 11 (~1.8 GiB reserved by DWM/OS).
-pub const HARD_VRAM_CAP_BYTES: u64 = 9400 * 1024 * 1024; // legacy conservative cap (tests / fallback)
-/// WDDM reserve kept out of the Level Zero total (~2.4 GiB for Windows 11 DWM + desktop apps on Arc B580 12GB).
+/// Leave headroom for WDDM and other desktop GPU allocations on Arc B580.
+pub const AUTO_VRAM_CAP_MIB: u64 = 8800;
+pub const DEFAULT_VRAM_CAP_MIB: u64 = AUTO_VRAM_CAP_MIB;
+pub const HARD_VRAM_CAP_BYTES: u64 = DEFAULT_VRAM_CAP_MIB * 1024 * 1024;
 pub const WDDM_RESERVE_MIB: u64 = 2400;
-/// Rock-solid B580 WDDM ceiling: guarantees zero Windows WDDM eviction of the 233-302 MiB LM head even after
-/// 64K prefill touches all Elastic pages, while keeping 12/12 ONCE layers + ~111K-127K WHT-KV4 tokens in GDDR6!
-pub const AUTO_VRAM_CAP_MIB: u64 = 9400;
-pub const DEFAULT_VRAM_CAP_MIB: u64 = 9400;
 pub const HARD_HOST_CAP_BYTES: u64 = 12 * 1024 * 1024 * 1024; // 12.0 GiB pinned Host-USM + active mmap cap
 
 /// Two-tier elastic page geometry:
@@ -18,7 +15,6 @@ pub const HARD_HOST_CAP_BYTES: u64 = 12 * 1024 * 1024 * 1024; // 12.0 GiB pinned
 ///   Ephemeral Vision (24 pages = 384 MiB with Q8_0 ViT weights), and Ephemeral M=1024 Prefill Arena (borrowed & restored before decode!).
 pub const ELASTIC_PAGE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (15,887 WHT-KV4 tokens/page; halves ONCE rounding waste!)
 pub const ELASTIC_PAGE_COUNT: usize = 306; // dynamically clamped to available VRAM below vram_cap_bytes
-const ELASTIC_VRAM_CAP_BYTES: u64 = 9395 * 1024 * 1024;
 pub const VISION_PAGE_COUNT: usize = 24; // 384 MiB: ~320 MiB Q8_0 ViT + scratch
 pub const PREFILL_STAGE_BYTES: usize = 350 * 1024 * 1024;
 
@@ -41,8 +37,7 @@ pub const ElasticPage = struct {
 
 pub const MemPool = struct {
     driver: *ze.ZeDriver,
-    /// Runtime WDDM allocation ceiling. main.zig raises this from 9,400 MiB to
-    /// the real B580 budget (~10,650 MiB) unless the user pins it with --vram-cap.
+    /// Runtime GPU commitment ceiling, configurable with --vram-cap.
     vram_cap_bytes: u64 = HARD_VRAM_CAP_BYTES,
     vram_used: std.atomic.Value(u64) = .init(0),
     host_pinned_used: std.atomic.Value(u64) = .init(0),
@@ -83,7 +78,7 @@ pub const MemPool = struct {
     pub fn autoVramCapMiB(driver: *const ze.ZeDriver) usize {
         const total_mib: u64 = driver.vram_total_bytes / (1024 * 1024);
         const budget = total_mib -| WDDM_RESERVE_MIB;
-        return @intCast(@max(AUTO_VRAM_CAP_MIB, @min(budget, AUTO_VRAM_CAP_MIB)));
+        return @intCast(if (total_mib == 0) AUTO_VRAM_CAP_MIB else @min(budget, AUTO_VRAM_CAP_MIB));
     }
 
     pub fn setVramCapMiB(self: *MemPool, mib: usize) void {
@@ -115,7 +110,7 @@ pub const MemPool = struct {
         _ = self.mmap_used.fetchSub(bytes, .acq_rel);
     }
 
-    /// Allocate device VRAM with atomic 9,400 MiB WDDM hard-cap enforcement.
+    /// Allocate device VRAM with atomic cap enforcement.
     pub fn allocDevice(self: *MemPool, bytes: usize, alignment: usize) ![*]u8 {
         const aligned = std.mem.alignForward(usize, @max(bytes, 64), @max(alignment, 64));
         const prev = self.vram_used.fetchAdd(aligned, .acq_rel);

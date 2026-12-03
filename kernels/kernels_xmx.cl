@@ -1076,6 +1076,8 @@ SG16 kernel void xmx_paged_wht4_flash_attn_relpos_sg16(
         out_f32, M, K_len, pos0, global_idx, rel_extent, false, K_slm, V_slm, 0);
 }
 
+// The paged producer writes KV6 rows and summaries in a preceding dispatch.
+// This grid can then read any newly populated page without a cross-workgroup barrier.
 SG16 kernel void xmx_paged_wht6_flash_attn_relpos_sg16(
     global const half* Q_f16,
     global const float* R_f32,
