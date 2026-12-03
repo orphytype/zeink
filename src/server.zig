@@ -266,8 +266,6 @@ pub const HttpServer = struct {
     cache_loopcd: bool = false,
     use_loopcd: bool,
     context_length: usize = DEFAULT_CONTEXT,
-    max_thinking_tokens: ?usize = null,
-    think_temp: ?f32 = null,
     debug_trace: bool = false,
     dump_requests_dir: ?[]const u8 = null,
     dump_request_seq: u64 = 0,
@@ -755,6 +753,28 @@ pub const HttpServer = struct {
         return matched;
     }
 
+    fn shouldIsolateSideRequest(self: *const HttpServer, prep: *const Prepared, max_tokens: usize) bool {
+        if (!self.live_valid or self.engine.sparse_kv or prep.tools_declared or prep.forced_tool != null or prep.spans.len != 0)
+            return false;
+        if (max_tokens > 128 or prep.tokens.len > 2048) return false;
+        const cached = self.cache.cached_tokens.items;
+        if (cached.len != self.engine.cur_seq_len) return false;
+        const rows = prep.tokens.len + max_tokens + eng.MAX_DECODE_M;
+        if (rows > cached.len / 2) return false;
+        if (std.mem.startsWith(i32, prep.tokens, cached)) return false;
+        return self.snapshots.findBestMatch(prep.tokens, prep.loopcd orelse self.use_loopcd) == null;
+    }
+
+    fn prefillSideRequest(self: *HttpServer, prep: *const Prepared, top: *eng.Top128Result, progress: ?eng.PrefillProgress) !usize {
+        if (progress) |p| try p.notify(p.context);
+        try self.engine.resetSideRequest();
+        var opts = self.forwardOpts(prep);
+        opts.prefill_progress = progress;
+        if (self.debug_trace) std.debug.print("[trace] cache=isolated-side-request prompt={d} tok\n", .{prep.tokens.len});
+        try self.engine.prefill(prep.tokens, 0, opts, top);
+        return 0;
+    }
+
     fn handlePrefill(self: *HttpServer, req: *std.http.Server.Request, body: []const u8, disconnected: *const std.atomic.Value(bool)) !void {
         const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, body, .{}) catch
             return self.respondError(req, .bad_request, "invalid_json", "The request body is not valid JSON.");
@@ -805,45 +825,6 @@ pub const HttpServer = struct {
         try self.respondJson(req, resp);
     }
 
-    /// Commit the native end-of-thinking tokens into the live KV slot when the
-    /// reasoning budget is exhausted. This keeps the prefix append-only: the
-    /// next tool result simply extends this slot instead of forcing a reset.
-    fn forceCloseThinking(
-        self: *HttpServer,
-        alloc: std.mem.Allocator,
-        history: *std.ArrayList(i32),
-        verify_pos: ?usize,
-        markers: []const i32,
-        opts: eng.ForwardOpts,
-    ) !eng.Top128Result {
-        try self.trimVerifiedPrefix(history.items.len, verify_pos);
-        const committed = self.engine.cur_seq_len;
-        if (committed > history.items.len or history.items.len - committed > 1)
-            return error.InvalidPrefixState;
-        const draft_ready = opts.record_draft and self.engine.canDraftDflash(committed);
-
-        var tids: [4]i32 = undefined;
-        const pending = history.items[committed..];
-        const input = tids[0 .. pending.len + markers.len];
-        @memcpy(input[0..pending.len], pending);
-        @memcpy(input[pending.len..], markers);
-        try history.ensureUnusedCapacity(alloc, markers.len);
-
-        var top: [1]eng.Top128Result = undefined;
-        var iopts = opts;
-        iopts.all_logits = false;
-        iopts.save_ring = false;
-        // Use the regular one-row decode path for the injected tokens. Each
-        // forward also records DFlash taps and advances its KV context.
-        for (input, committed..) |tid, pos| {
-            iopts.compute_logits = pos == committed + input.len - 1;
-            try self.engine.forward(&.{tid}, &.{@intCast(pos)}, iopts, if (iopts.compute_logits) &top else null);
-        }
-        history.appendSliceAssumeCapacity(markers);
-        if (draft_ready and !self.engine.canDraftDflash(history.items.len)) return error.InvalidDflashContext;
-        return top[0];
-    }
-
     fn dumpRequestBody(self: *HttpServer, body: []const u8, prefill_only: bool) void {
         const dir = self.dump_requests_dir orelse return;
         self.dump_request_seq += 1;
@@ -879,7 +860,6 @@ pub const HttpServer = struct {
         const alloc = arena.allocator();
         const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{}) catch
             return self.respondError(req, .bad_request, "invalid_json", "The request body is not valid JSON.");
-        const thinking_cap = thinkingTokenCap(root, self.max_thinking_tokens);
         var stops: [4][]const u8 = undefined;
         const options = api.ChatOptions.parse(root, &stops) catch |err|
             return self.respondError(req, .bad_request, "invalid_request", @errorName(err));
@@ -937,12 +917,33 @@ pub const HttpServer = struct {
             return self.requestError(req, event_writer, .bad_request, "context_length_exceeded", "The prompt leaves no room for completion tokens.");
         }
         const hard_ctx_rem = self.context_length - prompt_toks.len;
-        var max_tokens = @min(options.max_tokens, hard_ctx_rem);
-        const post_think_floor: usize = if (options.max_tokens_explicit) max_tokens else 131072;
+        const max_tokens = @min(options.max_tokens, hard_ctx_rem);
+
+        var side_state: eng.Engine.SideRequestState = .{};
+        defer side_state.deinit(self.engine);
+        const isolated = self.shouldIsolateSideRequest(&prep, max_tokens);
+        if (isolated) {
+            const rows = prompt_toks.len + max_tokens + eng.MAX_DECODE_M;
+            self.engine.saveSideRequestState(rows, &side_state) catch |err| {
+                heartbeat.stop();
+                return self.inferenceError(req, event_writer, err);
+            };
+        }
+        defer if (isolated) {
+            self.engine.restoreSideRequestState(&side_state) catch |err| {
+                self.live_valid = false;
+                self.cache.invalidate();
+                self.snapshots.invalidateAll();
+                std.debug.print("[zeink] side request state restore failed: {s}\n", .{@errorName(err)});
+            };
+        };
 
         const t_prefill0 = Io.Clock.awake.now(self.io);
         var first_top: eng.Top128Result = .{};
-        const prefilled = self.prefillPrompt(&prep, true, &first_top, progress.callback());
+        const prefilled = if (isolated)
+            self.prefillSideRequest(&prep, &first_top, progress.callback())
+        else
+            self.prefillPrompt(&prep, true, &first_top, progress.callback());
         heartbeat.stop();
         progress.writer = event_writer;
         progress.last = Io.Clock.awake.now(self.io);
@@ -952,8 +953,10 @@ pub const HttpServer = struct {
             switch (err) {
                 error.ClientDisconnected, error.WriteFailed => return err,
                 else => {
-                    self.live_valid = false;
-                    self.cache.invalidate();
+                    if (!isolated) {
+                        self.live_valid = false;
+                        self.cache.invalidate();
+                    }
                     return self.inferenceError(req, progress.writer, err);
                 },
             }
@@ -970,13 +973,13 @@ pub const HttpServer = struct {
         var decode_mutated = false;
         var decode_completed = false;
         var verify_pos: ?usize = null;
-        defer if (decode_completed and valid_prefix) {
+        defer if (!isolated and decode_completed and valid_prefix) {
             self.retainPrefix(history.items, verify_pos, if (self.engine.cur_seq_len == prompt_toks.len) first_top else null, prompt_toks.len) catch |err| {
                 self.live_valid = false;
                 self.cache.invalidate();
                 std.debug.print("[zeink] prefix cache unavailable: {s}\n", .{@errorName(err)});
             };
-        } else if (decode_mutated) {
+        } else if (!isolated and decode_mutated) {
             // Aborted or errored mid-decode: never leave a half-rewound live state marked valid.
             // Clean pre-decode snapshots remain intact for exact restore on the next turn.
             self.live_valid = false;
@@ -988,7 +991,6 @@ pub const HttpServer = struct {
         var utf8_pending = try std.ArrayList(u8).initCapacity(alloc, 64);
         var piece = try std.ArrayList(u8).initCapacity(alloc, 64);
         var hit_stop = false;
-        var exhausted = false;
         if (self.debug_trace) {
             std.debug.print(
                 "[trace] req#{d} bytes={d} stream={} tools={} prompt={d} matched={d} max_tok={d} | sampling: T={d:.2} top_p={d:.2} top_k={d} effort={s} penalties(ignored)=freq:{d:.2},pres:{d:.2}\n",
@@ -1019,7 +1021,6 @@ pub const HttpServer = struct {
 
         const Phase = enum { idle, thinking, text, tool };
         var phase: Phase = if (prep.forced_tool != null) .tool else .idle;
-        const think_temp = if (options.temperature >= 0.6) self.think_temp orelse options.temperature else options.temperature;
         const enter_thinking = [_]i32{self.tokenizer.think_start_id};
         const leave_thinking = [_]i32{
             self.tokenizer.end_message_id,
@@ -1028,17 +1029,9 @@ pub const HttpServer = struct {
             self.tokenizer.tool_json_id,
             self.tokenizer.tool_text_id,
         };
-        const tools_declared = prep.tools_declared or prep.forced_tool != null;
-        const closing = [_]i32{ self.tokenizer.end_message_id, self.tokenizer.message_model_id, self.tokenizer.content_text_id };
-        const closing_markers = closing[0..if (tools_declared) @as(usize, 2) else 3];
-        var thinking_closed = thinking_cap == 0;
-        const no_thinking: spec.SpecEngine.SamplingConstraints = .{ .excluded_token = self.tokenizer.think_start_id };
-        var sampled_top = first_top;
-        if (thinking_closed or phase == .thinking) no_thinking.filter(&sampled_top);
-        var next_tok = spec.SpecEngine.sampleTop128(&sampled_top, if (phase == .thinking) think_temp else options.temperature, options.top_p, options.top_k, rng);
+        var next_tok = spec.SpecEngine.sampleTop128(&first_top, options.temperature, options.top_p, options.top_k, rng);
 
         var thinking_tokens: usize = 0;
-        var thinking_block_tokens: usize = 0;
         var text_block_tokens: usize = 0;
         var tool_block_tokens: usize = 0;
         var aborted_tool_loop = false;
@@ -1055,47 +1048,8 @@ pub const HttpServer = struct {
                 .tool => .tool,
             });
             try progress.poll();
-            const hit_think_loop = (phase == .thinking and hasRepetitionLoop(history.items, thinking_block_tokens, false));
-            if (hit_think_loop) std.debug.print("\n[zeink] caught repetitive thinking loop at {d} tok — closing <think> early!\n", .{thinking_tokens});
-            const thinking_remaining = if (hit_think_loop) @as(usize, 0) else thinking_cap -| thinking_tokens;
-            // Cap runaway reasoning without abandoning the live KV prefix.
-            if (phase == .thinking and thinking_remaining == 0) {
-                max_tokens = @min(hard_ctx_rem, @max(max_tokens, post_think_floor));
-                if (max_tokens - gen_count.* < closing_markers.len) {
-                    exhausted = true;
-                    break;
-                }
-                decode_mutated = true;
-                valid_prefix = false;
-                self.live_valid = false;
-                self.cache.invalidate();
-                var top = self.forceCloseThinking(alloc, &history, verify_pos, closing_markers, decode_opts) catch |err|
-                    return self.inferenceError(req, event_writer, err);
-                gen_count.* += closing_markers.len;
-                // Keep the official PEG parser synchronized with injected markers.
-                if (utf8_pending.items.len > 0) {
-                    const flushed = try validUtf8(alloc, utf8_pending.items);
-                    utf8_pending.clearRetainingCapacity();
-                    try chat_stream.feed(-1, false, flushed, false);
-                    try emitStreamDiffs(alloc, &chat_stream, event_writer, reply, options, reasoning_field, &content_buf, &content_sent, &hit_stop);
-                }
-                for (closing_markers) |mtid| {
-                    const tag = self.tokenizer.tokens[@intCast(mtid)];
-                    try chat_stream.feed(mtid, true, tag, false);
-                    try emitStreamDiffs(alloc, &chat_stream, event_writer, reply, options, reasoning_field, &content_buf, &content_sent, &hit_stop);
-                }
-                no_thinking.filter(&top);
-                next_tok = spec.SpecEngine.sampleTop128(&top, options.temperature, options.top_p, options.top_k, rng);
-                thinking_closed = true;
-                valid_prefix = true;
-                verify_pos = null;
-                first_sample = true;
-                phase = if (closing_markers.len > 0 and closing_markers[closing_markers.len - 1] == self.tokenizer.content_text_id) .text else .idle;
-                continue :generation;
-            }
             var emitted: [eng.MAX_DECODE_M]i32 = undefined;
-            const remaining = max_tokens - gen_count.*;
-            const limit = if (phase == .thinking) @min(remaining, thinking_remaining) else remaining;
+            const limit = max_tokens - gen_count.*;
             const n = if (first_sample) first: {
                 first_sample = false;
                 emitted[0] = next_tok;
@@ -1103,20 +1057,20 @@ pub const HttpServer = struct {
             } else step: {
                 decode_mutated = true;
                 valid_prefix = false;
-                self.live_valid = false;
-                self.cache.invalidate();
+                if (!isolated) {
+                    self.live_valid = false;
+                    self.cache.invalidate();
+                }
                 const pos = history.items.len - 1;
                 const in_thinking = phase == .thinking;
                 var step_opts = decode_opts;
                 step_opts.in_thinking = in_thinking;
-                const temp = if (in_thinking) think_temp else options.temperature;
                 const constraints: spec.SpecEngine.SamplingConstraints = .{
-                    .boundaries = if (in_thinking) &leave_thinking else if (thinking_closed) &.{} else &enter_thinking,
-                    .excluded_token = if (in_thinking or thinking_closed) no_thinking.excluded_token else null,
+                    .boundaries = if (in_thinking) &leave_thinking else &enter_thinking,
                 };
                 const drafted_before = self.spec_eng.total_drafted;
                 const accepted_before = self.spec_eng.total_accepted;
-                const count = self.spec_eng.stepSpeculative(next_tok, pos, step_opts, temp, options.top_p, options.top_k, rng, limit, constraints, &emitted) catch |err|
+                const count = self.spec_eng.stepSpeculative(next_tok, pos, step_opts, options.temperature, options.top_p, options.top_k, rng, limit, constraints, &emitted) catch |err|
                     return self.inferenceError(req, progress.writer, err);
                 if (in_thinking) {
                     thinking_drafted += self.spec_eng.total_drafted - drafted_before;
@@ -1151,7 +1105,6 @@ pub const HttpServer = struct {
                     if (hit_stop) break :generation;
 
                     if (tid == self.tokenizer.think_start_id) {
-                        if (phase != .thinking) thinking_block_tokens = 0;
                         phase = .thinking;
                     } else if (tid == self.tokenizer.content_text_id) {
                         phase = .text;
@@ -1184,13 +1137,7 @@ pub const HttpServer = struct {
                 }
 
                 switch (phase) {
-                    .thinking => {
-                        thinking_tokens += 1;
-                        thinking_block_tokens += 1;
-                        if (thinking_tokens == thinking_cap or hasRepetitionLoop(history.items, thinking_block_tokens, false)) {
-                            continue :generation;
-                        }
-                    },
+                    .thinking => thinking_tokens += 1,
                     .text, .idle => {
                         text_block_tokens += 1;
                         if (hasRepetitionLoop(history.items, text_block_tokens, false)) {
@@ -1247,25 +1194,23 @@ pub const HttpServer = struct {
             const delta_tps = if (delta_toks > 0) @as(f64, @floatFromInt(delta_toks)) / prefill_s else 0.0;
             const vc = self.spec_eng.verify_width_counts;
             std.debug.print("[zeink] prompt={d} delta={d} cached={d} in {d:.2}s ({d:.1} tok/s) | decode={d} tok in {d:.2}s ({d:.1} tok/s) | spec={d}/{d} ({d:.1}%) M1/4/6/8={d}/{d}/{d}/{d} | thinking={d} ({d}/{d}) | ONCE={d}/12\n", .{
-                prompt_toks.len, delta_toks, matched, prefill_s, delta_tps,
-                gen_count.*, dt, @as(f64, @floatFromInt(gen_count.*)) / dt,
-                accepted, drafted, acc_pct,
-                vc[1], vc[4], vc[6], vc[8],
-                thinking_tokens, thinking_accepted, thinking_drafted,
-                self.engine.model.once_resident_count,
+                prompt_toks.len, delta_toks,        matched,                                   prefill_s,                             delta_tps,
+                gen_count.*,     dt,                @as(f64, @floatFromInt(gen_count.*)) / dt, accepted,                              drafted,
+                acc_pct,         vc[1],             vc[4],                                     vc[6],                                 vc[8],
+                thinking_tokens, thinking_accepted, thinking_drafted,                          self.engine.model.once_resident_count,
             });
             if (self.debug_trace) {
                 std.debug.print("[trace] req#{d} DFlash2={d} ema_acc={d:.2} hot={d}/{d} host_kv_pages={d} snap_max={d} vram={d:.1} MiB\n", .{
-                    self.completion_count, self.spec_eng.dflash_calls, self.spec_eng.ema_accepted,
-                    self.engine.hot_expert_hits - hot_hits_start, self.engine.hot_expert_misses - hot_misses_start,
-                    self.engine.kv_tail_pages_used, self.snapshots.maxSnapshotTokens(), self.pool.vramAllocatedMiB(),
+                    self.completion_count,                        self.spec_eng.dflash_calls,                       self.spec_eng.ema_accepted,
+                    self.engine.hot_expert_hits - hot_hits_start, self.engine.hot_expert_misses - hot_misses_start, self.engine.kv_tail_pages_used,
+                    self.snapshots.maxSnapshotTokens(),           self.pool.vramAllocatedMiB(),
                 });
             }
         }
 
         const finish: []const u8 = if (valid_tool_count > 0 and !has_incomplete_tool)
             "tool_calls"
-        else if (has_incomplete_tool or (!hit_stop and (exhausted or gen_count.* >= max_tokens)))
+        else if (has_incomplete_tool or (!hit_stop and gen_count.* >= max_tokens))
             "length"
         else
             "stop";
@@ -1342,6 +1287,27 @@ pub const HttpServer = struct {
         try self.retainPrefix(history, null, null, prompt_len);
     }
 
+    pub fn runSideRequestForTest(self: *HttpServer, tokens: []const i32) !void {
+        const prep: Prepared = .{
+            .tokens = @constCast(tokens),
+            .spans = &.{},
+            .embeds = &.{},
+            .embed_owned = &.{},
+            .forced_tool = null,
+        };
+        const budget = 1;
+        if (!self.shouldIsolateSideRequest(&prep, budget)) return error.SideRequestNotIsolated;
+        var state: eng.Engine.SideRequestState = .{};
+        defer state.deinit(self.engine);
+        try self.engine.saveSideRequestState(tokens.len + budget + eng.MAX_DECODE_M, &state);
+        errdefer self.engine.restoreSideRequestState(&state) catch {};
+        var top: eng.Top128Result = .{};
+        _ = try self.prefillSideRequest(&prep, &top, null);
+        const opts = self.forwardOpts(&prep);
+        try self.engine.forward(&.{top.idx[0]}, &.{@intCast(tokens.len)}, opts, null);
+        try self.engine.restoreSideRequestState(&state);
+    }
+
     pub fn invalidateLiveForTest(self: *HttpServer) void {
         self.live_valid = false;
         self.cache.invalidate();
@@ -1391,13 +1357,13 @@ fn isValidJsonObject(alloc: std.mem.Allocator, raw: []const u8) bool {
     return parsed.value == .object;
 }
 
-// Strict verbatim periodic repetition breaker for thinking, text, and tool JSON.
+// Strict verbatim periodic repetition breaker for text and tool JSON.
 // Structured code / HTML / CSS / JS lookup tables naturally share long boilerplates
 // with varying indices/colors/seeds (e.g. `makeTexture(1..11, ...)`). Therefore we
 // NEVER fire on near-similar patterns or 2x repeats — ONLY on exact verbatim
 // consecutive periodic cycles covering a large minimum token span:
-//   - Short periods (P = 2..63):  >= 4x exact verbatim repeats AND P * K >= min_span (256 text/think, 320 tool)
-//   - Long periods  (P = 64..384): >= 3x exact verbatim repeats AND P * K >= min_span (256 text/think, 320 tool)
+//   - Short periods (P = 2..63):  >= 4x exact verbatim repeats AND P * K >= min_span (256 text, 320 tool)
+//   - Long periods  (P = 64..384): >= 3x exact verbatim repeats AND P * K >= min_span (256 text, 320 tool)
 pub fn hasRepetitionLoop(hist: []const i32, block_toks: usize, is_tool: bool) bool {
     const min_span: usize = if (is_tool) 320 else 256;
     const n = @min(hist.len, block_toks);
@@ -1486,42 +1452,6 @@ test "repetition breaker: zero false positives on JS makeTexture(1..11) table; c
     try std.testing.expect(isValidJsonObject(alloc, "{\"path\":\"index.html\",\"content\":\"ok\"}"));
     try std.testing.expect(!isValidJsonObject(alloc, "{\"path\":\"index.html\",\"content\":\"9: { top: makeTexture(9, 'top', '#bfe3f2"));
     try std.testing.expect(!isValidJsonObject(alloc, ""));
-}
-
-fn thinkingTokenCap(root: std.json.Value, override: ?usize) usize {
-    // Unshackled reasoning: default 32768-token thinking budget; only a true
-    // repetition loop (hasThinkingLoop) cuts early. --max-thinking-tokens
-    // (override) or explicit "none" still applies. Massive ceiling is 65536.
-    const DEFAULT_CAP: usize = 32768;
-    const HARD_CAP: usize = 65536;
-    if (root != .object) return @min(override orelse DEFAULT_CAP, HARD_CAP);
-    const v = root.object.get("reasoning_effort") orelse .null;
-    var cap: usize = switch (v) {
-        .string => |s| cap: {
-            if (std.mem.eql(u8, s, "none")) break :cap 0;
-            if (std.mem.eql(u8, s, "minimal") or std.mem.eql(u8, s, "low")) break :cap 8192;
-            // "medium", "high", "xhigh", "max", and anything else -> full 32768
-            break :cap DEFAULT_CAP;
-        },
-        .integer => |i| if (i == 0) 0 else DEFAULT_CAP,
-        .float => |f| if (f <= 0) 0 else DEFAULT_CAP,
-        else => DEFAULT_CAP,
-    };
-    if (cap != 0) {
-        // An explicit CLI override caps thinking; default keeps 32768.
-        cap = @min(cap, override orelse cap);
-        // Anthropic-style explicit thinking.budget_tokens is honored cleanly,
-        // clamped only at 65536 (and by an explicit override), never a small cap.
-        const thinking = root.object.get("thinking") orelse .null;
-        if (thinking == .object) {
-            const budget = thinking.object.get("budget_tokens") orelse .null;
-            if (budget == .integer and budget.integer >= 0) {
-                const b: usize = @intCast(budget.integer);
-                cap = @min(@min(b, HARD_CAP), override orelse HARD_CAP);
-            }
-        }
-    }
-    return @min(cap, HARD_CAP);
 }
 
 fn secondsSince(io: Io, start: Io.Timestamp) f64 {
@@ -1838,31 +1768,6 @@ test "image embeddings are cached by BLAKE3 and produce stable prefix IDs" {
     try std.testing.expectEqual(@as(usize, 5), warm.matchPrefix(&turn2));
     turn2[2] = ImageEmbeddingCache.pseudoTokenId(other);
     try std.testing.expectEqual(@as(usize, 0), warm.matchPrefix(&turn2));
-}
-
-test "thinking budgets clamp high effort and bridge budgets" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    const cases = [_]struct { json: []const u8, override: ?usize, expected: usize }{
-        .{ .json = "{}", .override = null, .expected = 32768 },
-        .{ .json = "{\"reasoning_effort\":\"none\"}", .override = null, .expected = 0 },
-        .{ .json = "{\"reasoning_effort\":\"minimal\"}", .override = null, .expected = 8192 },
-        .{ .json = "{\"reasoning_effort\":\"low\"}", .override = null, .expected = 8192 },
-        .{ .json = "{\"reasoning_effort\":\"medium\"}", .override = null, .expected = 32768 },
-        .{ .json = "{\"reasoning_effort\":\"high\"}", .override = null, .expected = 32768 },
-        .{ .json = "{\"reasoning_effort\":\"xhigh\"}", .override = null, .expected = 32768 },
-        .{ .json = "{\"reasoning_effort\":\"max\"}", .override = null, .expected = 32768 },
-        .{ .json = "{\"reasoning_effort\":\"high\",\"thinking\":{\"budget_tokens\":31999}}", .override = null, .expected = 31999 },
-        .{ .json = "{\"thinking\":{\"budget_tokens\":70000}}", .override = null, .expected = 65536 },
-        .{ .json = "{\"thinking\":{\"budget_tokens\":200}}", .override = null, .expected = 200 },
-        .{ .json = "{\"reasoning_effort\":1}", .override = 9200, .expected = 9200 },
-        .{ .json = "{\"thinking\":{\"budget_tokens\":200}}", .override = 400, .expected = 200 },
-    };
-    for (cases) |case| {
-        const root = try std.json.parseFromSliceLeaky(std.json.Value, alloc, case.json, .{});
-        try std.testing.expectEqual(case.expected, thinkingTokenCap(root, case.override));
-    }
 }
 
 test "4-slot prompt snapshot ring enforces exact match, invalidation, and ring eviction" {

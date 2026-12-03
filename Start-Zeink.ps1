@@ -15,7 +15,7 @@ param(
     [ValidateRange(0, 16384)]
     [int]$VramCap = 9400,
 
-    [ValidateSet('Auto', 'Kv8', 'Kv4')]
+    [ValidateSet('Auto', 'Kv8', 'Kv6', 'Kv4')]
     [string]$KvMode = 'Auto',
 
     [ValidateRange(0.0, 20.0)]
@@ -56,21 +56,21 @@ Start-Zeink.ps1 - Launcher for zeink (Inkling-2-Mini on Intel Arc B580)
 
 Usage:
   .\Start-Zeink.ps1 [-Mode Serve|Debug|Turbo|Exact|Check|Bench|Pack] [-Model Ora|Iq2s|<path>]
-                    [-Port 8080] [-Ctx 190000] [-VramCap 9400] [-KvMode Auto|Kv8|Kv4]
+                    [-Port 8080] [-Ctx 190000] [-VramCap 9400] [-KvMode Auto|Kv8|Kv6|Kv4]
                     [-ThinkScale 0.0] [-NoDraft] [-NoVision] [-Rebuild] [-LogFile <path>]
                     [-DryRun] [extra args...]
 
 Modes:
-  Serve    100% Exact Intelligence OpenAI server (default): Top-8 + FP8 KV8 + FP32 glue + DFlash 2
+  Serve    100% Exact Intelligence OpenAI server (default): Top-8 + WHT-KV6 + FP32 glue + DFlash 2
   Debug    Serve with --debug verbose trace (sampling/effort/cache), teeing to logs\zeink-debug.log
   Turbo    Opt-in speed preset (--turbo): WS3P + L17-Coda 5.0 + WHT-KV4 + Sparse Top-128
   Exact    Explicit alias for exact Serve mode
   Check    Run GPU qualification suite (all, or pass spec | prefix | needle | fidelity | vision)
-  Bench    Run GPU profiler / decode benchmark (use -Depth 16384|65536, or pass --decode)
+  Bench    Run GPU profiler / decode benchmark (use -Depth 40960|65536|128000, or pass --decode)
   Pack     Pack a .gguf model into 64B-aligned .zeink (-Model <in.gguf> [out.zeink])
 
 Examples:
-  .\Start-Zeink.ps1                                   # Serve Ora-2.6bpw (Exact + FP8 KV8) on :8080
+  .\Start-Zeink.ps1                                   # Serve Ora-2.6bpw (Exact + WHT-KV6) on :8080
   .\Start-Zeink.ps1 -Mode Debug -Rebuild              # Rebuild & trace to logs\zeink-debug.log
   .\Start-Zeink.ps1 -Mode Turbo                       # Serve with --turbo (WS3P + WHT-KV4 + Sparse)
   .\Start-Zeink.ps1 -Mode Check                       # Full GPU check (spec + prefix + needle)
@@ -172,7 +172,7 @@ if (-not $NoVision -and ($Mode -in @('Serve', 'Debug', 'Turbo', 'Exact', 'Check'
 # Build zeink subcommand and flags.
 $zeinkArgs = @()
 $extra = @(if ($ExtraArgs) { $ExtraArgs })
-$effKv = if ($KvMode -ne 'Auto') { $KvMode } elseif ($Mode -eq 'Turbo') { 'Kv4' } else { 'Kv8' }
+$effKv = if ($KvMode -ne 'Auto') { $KvMode } elseif ($Mode -eq 'Turbo') { 'Kv4' } else { 'Kv6' }
 
 switch ($Mode) {
     'Pack' {
@@ -199,7 +199,7 @@ switch ($Mode) {
         }
         if ($modelPath) { $zeinkArgs += @('--model', $modelPath) }
         if ($VramCap -gt 0) { $zeinkArgs += @('--vram-cap', "$VramCap") }
-        if ($KvMode -eq 'Kv4') { $zeinkArgs += '--kv4' } elseif ($KvMode -eq 'Kv8') { $zeinkArgs += '--kv8' }
+        if ($KvMode -ne 'Auto') { $zeinkArgs += ('--' + $KvMode.ToLowerInvariant()) }
         if ($NoDraft -or -not $draftPath) { $zeinkArgs += @('--draft', 'none') } else { $zeinkArgs += @('--draft', $draftPath) }
         if ($NoVision -or -not $mmprojPath) { $zeinkArgs += @('--mmproj', 'none') } else { $zeinkArgs += @('--mmproj', $mmprojPath) }
         if ($extra.Count -gt 0) { $zeinkArgs += $extra }
@@ -208,7 +208,7 @@ switch ($Mode) {
         $zeinkArgs += @('bench', '--depth', "$Depth")
         if ($modelPath) { $zeinkArgs += @('--model', $modelPath) }
         if ($VramCap -gt 0) { $zeinkArgs += @('--vram-cap', "$VramCap") }
-        if ($KvMode -eq 'Kv4') { $zeinkArgs += '--kv4' } elseif ($KvMode -eq 'Kv8') { $zeinkArgs += '--kv8' }
+        if ($KvMode -ne 'Auto') { $zeinkArgs += ('--' + $KvMode.ToLowerInvariant()) }
         if ($NoDraft -or -not $draftPath) { $zeinkArgs += @('--draft', 'none') } else { $zeinkArgs += @('--draft', $draftPath) }
         if ($extra.Count -gt 0) { $zeinkArgs += $extra }
     }
@@ -227,7 +227,7 @@ switch ($Mode) {
                 $zeinkArgs += @('--think-scale', $ThinkScale.ToString([Globalization.CultureInfo]::InvariantCulture))
             }
         }
-        if ($KvMode -eq 'Kv4') { $zeinkArgs += '--kv4' } elseif ($KvMode -eq 'Kv8') { $zeinkArgs += '--kv8' }
+        if ($KvMode -ne 'Auto') { $zeinkArgs += ('--' + $KvMode.ToLowerInvariant()) }
         if ($Mode -eq 'Debug') { $zeinkArgs += '--debug' }
         if ($NoDraft -or -not $draftPath) { $zeinkArgs += @('--draft', 'none') } else { $zeinkArgs += @('--draft', $draftPath) }
         if ($NoVision -or -not $mmprojPath) { $zeinkArgs += @('--mmproj', 'none') } else { $zeinkArgs += @('--mmproj', $mmprojPath) }

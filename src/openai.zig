@@ -6,7 +6,6 @@ pub const model_id = "inkling-2-mini";
 
 pub const ChatOptions = struct {
     max_tokens: usize = 131072,
-    max_tokens_explicit: bool = false,
     temperature: f32 = 1.0,
     top_p: f32 = 0.95,
     top_k: u32 = 64,
@@ -38,7 +37,6 @@ pub const ChatOptions = struct {
             if (v != .null) {
                 if (v != .integer or v.integer <= 0) return error.InvalidTokenLimit;
                 options.max_tokens = @intCast(v.integer);
-                options.max_tokens_explicit = true;
             }
         }
         options.stream = try boolean(obj.get("stream"), false);

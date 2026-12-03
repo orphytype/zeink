@@ -23,6 +23,7 @@ pub fn build(b: *std.Build) void {
     // Compile lightweight kernels (norms, ShortConv4, RelPos, router, FP8 KV, Top-128, LoopCD, DFlash 2, ViT)
     // with default 128-GRF mode for maximum thread occupancy on Xe2.
     const light_cmd = b.addSystemCommand(&.{ ocloc_path, "compile", "-file" });
+    light_cmd.addFileInput(b.path("kernels/wht6.cl"));
     light_cmd.addFileArg(b.path("kernels/kernels_light.cl"));
     light_cmd.addArgs(&.{ "-device", device, "-out_dir" });
     const light_dir = light_cmd.addOutputDirectoryArg("genisa_light");
@@ -31,7 +32,11 @@ pub fn build(b: *std.Build) void {
         "kernels_light",
         "-output_no_suffix",
         "-options",
-        "-cl-std=CL3.0 -cl-mad-enable",
+    });
+    light_cmd.addDirectoryArg2(b.path("kernels"), .{
+        .prefix = "-cl-std=CL3.0 -cl-mad-enable -I \"",
+        .suffix = "\"",
+        .make_absolute = true,
     });
 
     // Compile DP4A linear & grouped MoE kernels in 128-GRF mode -> 2x Xe2 hardware threads/EU!
@@ -49,6 +54,7 @@ pub fn build(b: *std.Build) void {
 
     // Compile register-rich Xe2 XMX DPAS GEMM & FlashAttention kernels ONLY with 256-GRF mode.
     const xmx_cmd = b.addSystemCommand(&.{ ocloc_path, "compile", "-file" });
+    xmx_cmd.addFileInput(b.path("kernels/wht6.cl"));
     xmx_cmd.addFileArg(b.path("kernels/kernels_xmx.cl"));
     xmx_cmd.addArgs(&.{ "-device", device, "-out_dir" });
     const xmx_dir = xmx_cmd.addOutputDirectoryArg("genisa_xmx");
@@ -57,7 +63,11 @@ pub fn build(b: *std.Build) void {
         "kernels_xmx",
         "-output_no_suffix",
         "-options",
-        "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
+    });
+    xmx_cmd.addDirectoryArg2(b.path("kernels"), .{
+        .prefix = "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread -I \"",
+        .suffix = "\"",
+        .make_absolute = true,
     });
 
     const root_mod = b.createModule(.{

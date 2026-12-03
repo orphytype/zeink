@@ -3,7 +3,7 @@
 zeink runs Thinking Machines Lab's Inkling-2-Mini, a roughly 26B-parameter looped MoE, on a 12 GB Intel Arc B580. The engine uses Zig 0.17.1, the Intel Level Zero C ABI, and native GenISA kernels compiled offline with `ocloc` for `bmg_g21`. Decode uses SG16 DP4A, while prefill uses Xe2 XMX DPAS. The executable needs no Python, CMake, or llama.cpp at runtime. [Inkling-2-Mini model card](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
 
 - **.zeink** packs all 48 MoE expert tensors (Ora-2.6bpw `IQ2_XXS`/`NVFP4` or `IQ2_S`) at their original byte sizes and preserves native GGUF dense projections. The engine reads the GGUF v3 container directly.
-- **Quality-First Default (`zeink serve` / `zeink run` / `Start-Zeink.ps1`)** runs 100% uncompromised intelligence out of the box: full native `top-8` expert routing on all 48 visits (`WS3P` OFF), unsteered native `<|content_thinking|>` (`--think-scale 0.0`), full exact Global attention (no sparse page dropping), lossless-indentation **FP8 (`--kv8`)** Global KV (`2,176 B/tok` -> `7,710` tok/16 MiB Elastic page, ~54K zero-spill in GDDR6 on `Ora-2.6bpw.zeink` inside the 9,400 MiB VRAM cap with seamless Host-USM staging up to 493K tokens), exact **FP32 inter-pass loop routing glue** (`ctrl_down`, `ctrl_apply`, `wsink`, `wk_dyn`, `wv_dyn`), native DFlash 2 block-diffusion drafting with adaptive verify width & exact Leviathan rejection sampling, and clean native sampling defaults (`temperature = 1.0, top_p = 0.95, top_k = 64`, ignoring destructive OpenAI client penalty defaults). Pass **`--turbo`** (`-Mode Turbo`) to opt into `WS3P + L17-Coda (5.0) + WHT-KV4 + Sparse Top-128`, or **`--kv4`** for compact DC-centered `WHT-KV4` (`1,056 B/tok` -> `15,887` tok/page, ~95K–111K zero-spill in GDDR6).
+- **Exact mode** is the default for `zeink serve`, `zeink run`, and `Start-Zeink.ps1`. It uses native top-8 expert routing on all 48 visits, FP32 inter-pass routing glue, dense WHT-KV6 Global attention, and `--think-scale 0.0`. DFlash 2 uses adaptive verify width and Leviathan rejection sampling. Use `--kv8` for FP8 or `--kv4` for denser 4-bit packing. `--turbo` opts into WS3P, L17-Coda steering, and sparse WHT-KV4 attention.
 - **Lossless BF16 Vision and Serving** auto-discovers `mmproj-Inkling-2-Mini-BF16.gguf` (falling back to `F16` / `Q8_0`), streams all 140 2D BF16 ViT + projector weights natively with zero lossy CPU re-quantization inside the borrowed 384 MiB Elastic Arena, supports BLAKE3-keyed multimodal prefix caching, a 6-slot strict in-memory `PromptState` snapshot ring (abort-safe and `0.000e0` bit-exact across stripped-`<think>` multi-turn rewinds), and an OpenAI-compatible `/v1/chat/completions` endpoint. Prompts, `reasoning_effort` (`low`/`medium`/`high`/numeric, top-level or nested `reasoning.effort` / `chat_template_kwargs`, defaulting to `high`), and streaming tool-call deltas are driven directly by vendored official `llama.cpp` (`b12855`) C++17 Jinja + Inkling PEG parser + `common_chat_msg_diff` compiled straight into `zeink.exe` via `zig c++` against the verbatim `tokenizer.chat_template` loaded from the GGUF/`.zeink` metadata. Zed, OpenCode, and Cline can use the local endpoint.
 
 ## Arc B580 measurements
@@ -53,9 +53,9 @@ The packer requires a new output filename. For an upgrade, pack to a new file an
 
 | Switch | Effect |
 |---|---|
-| `-Mode <mode>` | `Serve` (default: 100% Exact + FP8 KV8), `Debug` (`--debug` + `logs\zeink-debug.log`), `Turbo` (`--turbo`), `Exact`, `Check`, `Bench`, `Pack` |
+| `-Mode <mode>` | `Serve` (default: Exact + WHT-KV6), `Debug` (`--debug` + `logs\zeink-debug.log`), `Turbo` (`--turbo`), `Exact`, `Check`, `Bench`, `Pack` |
 | `-Model <spec>` | `Ora` (default), `Iq2s`, or explicit `.zeink` / `.gguf` path |
-| `-KvMode <mode>` | `Auto` (`Kv8` in Serve/Debug/Exact, `Kv4` in Turbo), `Kv8` (`--kv8`), or `Kv4` (`--kv4`) |
+| `-KvMode <mode>` | `Auto` (`Kv6` in Serve/Debug/Exact, `Kv4` in Turbo), `Kv8`, `Kv6`, or `Kv4` |
 | `-ThinkScale <f>` | Override L17-Coda thinking steering scale (`0.0` default; `5.0` in `-Mode Turbo`) |
 | `-NoDraft` / `-NoVision` | Skip the DFlash 2 drafter / `mmproj` projector |
 | `-Ctx <n>` / `-VramCap <mib>` | Context length (default `190000`) and GDDR6 cap (default `9400`) |
@@ -84,7 +84,7 @@ Explicit CLI paths take precedence. Set `ZEINK_MODELS_DIR` to choose a default d
 
 The launcher exports `NEOReadDebugKeys=1`, `OverrideMaxMemAllocSize=4294967295`, and `ZE_FLAT_DEVICE_HIERARCHY=FLAT` before starting `zeink.exe` so Level Zero can make large flat device allocations.
 
-**Verification status (Intel Arc B580, `Ora-2.6bpw.zeink`, ReleaseFast, default Exact + FP8 KV8 + FP32 routing glue):**
+**FP8 baseline at 2934c30 (Intel Arc B580, `Ora-2.6bpw.zeink`, ReleaseFast, default Exact + FP8 KV8 + FP32 routing glue):**
 - `zig build test`: **6/6 steps passed** (all Xe2 XMX INT8/DP4A/SWA kernel parity tests, `reasoning_effort` forwarding tests, sampling/penalty sanitization tests, adaptive DFlash 2 budget tests, and PNG QA tests).
 - `zeink check all`:
   - `spec`: **32/32 exact token matches**, `M=1 vs M=12` **`max|dlogit| = 0.000e0`** (1536/1536 shortlist exactness), 74.3% DFlash 2 accept, tree rollback **`0.000e0`**.
@@ -95,6 +95,18 @@ The launcher exports `NEOReadDebugKeys=1`, `OverrideMaxMemAllocSize=4294967295`,
   - **2(c) Phase 3 XMX INT8 DPAS vs FP32-activation reference (`32` generated tokens)**: **32/32 teacher-forced top-1 matches** and **32/32 exact free-running token matches** (`avg_mean|dlogit| = 0.264`).
 - `zeink check vision`: lossless BF16 `mmproj-Inkling-2-Mini-BF16.gguf` (422 tensors: 140 BF16 + 282 F32) encodes 800×600 -> 300 tokens in **438.4 ms** (`non_finite=0`, `ONCE=12/12`) and accurately names all four colored corner shapes.
 - `tools/chat_template_parity.py`: **1,269/1,269 bytes** exact parity, **34/34** `<|...|>` tags single control IDs `>= 200000`.
+
+### WHT-KV6 Benchmarks on Arc B580
+
+Ora-2.6bpw with DFlash 2, ReleaseFast, a 10,000 MiB cap, and 192 generated tokens per case. Each cell lists the thinking and code workloads in that order.
+
+| Prompt tokens | Prefill tok/s | Decode tok/s | Draft ms | Verify ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 40,960 | 630.8 / 625.9 | 35.8 / 40.6 | 7.70 / 29.77 | 73.72 / 101.50 |
+| 65,536 | 553.4 / 551.4 | 18.3 / 32.2 | 31.35 / 30.88 | 122.04 / 133.26 |
+| 128,000 | 415.3 / 375.2 | 10.6 / 12.2 | 30.12 / 33.02 | 289.48 / 348.03 |
+
+Every case reported ONCE 12/12 and zero Host-USM KV pages. The isolated LM head took about 1 ms in the fast runs and 25–31 ms under memory pressure. The default cap is 9,400 MiB because the 10,000 MiB allocation did not keep long-context draft latency in the 7–8 ms range.
 
 ### Official `llama.cpp` (`b12855`) Chat Template & Inkling PEG Streaming Parser
 
@@ -117,7 +129,7 @@ Four checks pin the behavior:
 
 | Command / Flag | Purpose |
 |---|---|
-| `zeink [serve]` | Start OpenAI-compatible HTTP server (default: Exact Top-8 + FP8 KV8 + FP32 glue) |
+| `zeink [serve]` | Start OpenAI-compatible HTTP server (default: Exact Top-8 + WHT-KV6 + FP32 glue) |
 | `zeink run -p "<prompt>"` | One-shot CLI generation (`--max-tokens`, `--temperature`) |
 | `zeink pack <in.gguf> [out.zeink]` | Pack GGUF into 64B-aligned `.zeink` |
 | `zeink check [all\|spec\|prefix\|needle\|fidelity\|vision]` | Run GPU qualification / fidelity / BF16 vision suites |
@@ -126,7 +138,9 @@ Four checks pin the behavior:
 | `--draft <path\|none>` | Select or disable the DFlash 2 drafter |
 | `--mmproj <path\|none>` | Select or disable the vision projector (auto: `BF16` -> `F16` -> `Q8_0`) |
 | `--host <addr>`, `--port <n>`, `--ctx <n>` | Configure HTTP listener and context limit (default `190000`) |
-| `--kv8` / `--kv4` | Lossless-indentation FP8 Global KV (default) vs compact WHT-KV4 (2x GDDR6 depth) |
+| `--kv8` | FP8 Global KV |
+| `--kv6` | Default dense WHT-KV6 Global KV (1,568 bytes per token per Global visit) |
+| `--kv4` | Compact WHT-KV4 Global KV |
 | `--turbo` / `--exact` | Opt-in speed preset (`WS3P + L17-Coda 5.0 + WHT-KV4 + Sparse Top-128`) vs exact default |
 | `--think-scale <f>` | Override thinking-only L17-Coda steering scale (`0.0` default; `5.0` under `--turbo`) |
 | `--debug` / `--trace` | Verbose request, sampling/effort, prefix-cache, tool, and step diagnostics |
@@ -177,10 +191,14 @@ Portions of the long-context KV compression, sparse retrieval, stage-differentia
 
 ## Opt-in `--turbo` Preset (`WHT-KV4` + `WHT-2bit-sketch` + `WS3P` + `L17-Coda`) & Strict 6-Slot Snapshots
 
-100% Exact Intelligence (`top-8` routing on all 48 visits, `think_scale = 0.0`, dense FP8 `--kv8` Global KV, exact FP32 inter-pass loop routing glue) is **ON by default** for `zeink serve`, `zeink run`, and `Start-Zeink.ps1`. Pass `--turbo` (or `-Mode Turbo`) to opt into the speed preset below. Native agent sampling defaults are `temperature = 1.0, top_p = 0.95, top_k = 64` when omitted by clients, and `LoopCD` is OFF by default.
+100% Exact Intelligence (`top-8` routing on all 48 visits, `think_scale = 0.0`, dense WHT-KV6 Global KV, exact FP32 inter-pass loop routing glue) is **ON by default** for `zeink serve`, `zeink run`, and `Start-Zeink.ps1`. Pass `--turbo` (or `-Mode Turbo`) to opt into the speed preset below. Native agent sampling defaults are `temperature = 1.0, top_p = 0.95, top_k = 64` when omitted by clients, and `LoopCD` is OFF by default.
 
 ### 1. DC-Centered `WHT-KV4` + `WHT-2bit-sketch` + Background Centroids (`--sparse-kv`, default ON under `--fast`)
-All 8 Global KV layers store orthogonal Rademacher + Walsh-Hadamard rotated, DC-centered 4-bit KV (`1,056 B/tok`, 16-byte aligned -> `15,887` tokens per 16 MiB Elastic page, doubling GDDR6 capacity to ~64K–79K tokens with zero PCIe spill!). Per-head key DC means (`16 KiB`) are calibrated once at `pos0 = 0` over the first 256 tokens with exact attention-sink adjustment (`eff_sink = sink - dot(q, mu)`). Compact `KvPageWht2` summaries (`416 B/head/page`: 8 sub-block WHT-2bit Lloyd-Max sketches + WHT-4bit K/V centroids) score far pages in WHT space, selecting pinned early anchors + Top-128 far pages (`8,192` sharp far tokens) + `1,024` local window tokens + background centroids for unselected far pages in 32-way split-K decode.
+With `--kv6`, the eight Global visits store 6-bit Walsh-Hadamard-transformed K and V with per-head FP16 scales. Each 16 MiB Elastic page holds 10,699 tokens per Global visit. A 128,000-token prefix needs 96 Elastic pages, plus room for generation and temporary work. KV6 uses dense split-K decode and the XMX prefill path. On the Ora-2.6bpw model, the 9,400 MiB default cap provides about 75,000 resident KV tokens. Set `-VramCap 10000` or `--vram-cap 10000` to provision Global KV space for a 128,000-token prefix.
+
+The chat template sets reasoning effort for HTTP and one-shot generation. The completion token limit and remaining context determine the generation budget for both reasoning and the answer.
+
+Turbo stores orthogonal Rademacher + Walsh-Hadamard rotated, DC-centered 4-bit KV in the eight Global visits (`1,056 B/tok`, 16-byte aligned -> `15,887` tokens per 16 MiB Elastic page, doubling GDDR6 capacity to ~64K–79K tokens with zero PCIe spill!). Per-head key DC means (`16 KiB`) are calibrated once at `pos0 = 0` over the first 256 tokens with exact attention-sink adjustment (`eff_sink = sink - dot(q, mu)`). Compact `KvPageWht2` summaries (`416 B/head/page`: 8 sub-block WHT-2bit Lloyd-Max sketches + WHT-4bit K/V centroids) score far pages in WHT space, selecting pinned early anchors + Top-128 far pages (`8,192` sharp far tokens) + `1,024` local window tokens + background centroids for unselected far pages in 32-way split-K decode.
 
 ### 2. `WS3P` Stage-Differential Batch-Invariant MoE Routing (`--ws3p` / `--turbo-fast`, default ON under `--fast`)
 `router_topk8_sg16` keeps all 3 recurrent core passes intact and applies per-token batch-invariant stage routing `[m85, tk2, m70, m75, m85]` (Prelude `0..5` mass `0.85` min-3; Core Pass-0 `6..17` `top-2`; Core Pass-1 `18..29` mass `0.70` min-2; Core Pass-2 `30..41` mass `0.75` min-2; Coda `42..47` mass `0.85` min-3) with decoupled geometric renormalization (`damp = 50%`), preserving `M=1 == M=12` bit-exactness (`0.000e0`).

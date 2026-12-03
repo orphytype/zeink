@@ -15,10 +15,12 @@ const SWA_SLOTS: usize = mdl.SWA_WIN + MAX_DECODE_M; // INK_SWA_SLOTS in kernels
 pub const SWA_KV_TOK_BYTES: usize = 2176; // SWA 1024-tok FP8 ring (8 K * 136B + 8 V * 136B)
 pub const KV_TOK_BYTES_FP8: usize = 2176; // Global FP8 (--kv8): 8 K * 136B + 8 V * 136B (near-FP16 exact indentation!)
 pub const KV_TOK_BYTES_WHT4: usize = 1056; // Global WHT-KV4 (--kv4): 8 K * 64B + 8 V * 64B + 16B K scales + 16B V scales
+pub const KV_TOK_BYTES_WHT6: usize = 2 * mdl.NKV * (96 + @sizeOf(f16));
+pub const KV_TOKENS_PER_PAGE_WHT6: usize = mp.ELASTIC_PAGE_BYTES / KV_TOK_BYTES_WHT6;
 pub const KV_TOKENS_PER_PAGE_FP8: usize = mp.ELASTIC_PAGE_BYTES / KV_TOK_BYTES_FP8; // 7,710 tokens / 16 MiB page
 pub const KV_TOKENS_PER_PAGE_WHT4: usize = mp.ELASTIC_PAGE_BYTES / KV_TOK_BYTES_WHT4; // 15,887 tokens / 16 MiB page
-pub const KV_TOK_BYTES: usize = KV_TOK_BYTES_FP8; // default Global KV byte stride (--kv8)
-pub const KV_TOKENS_PER_PAGE: usize = KV_TOKENS_PER_PAGE_FP8; // default Global KV tokens / 16 MiB page
+pub const KV_TOK_BYTES: usize = KV_TOK_BYTES_WHT6;
+pub const KV_TOKENS_PER_PAGE: usize = KV_TOKENS_PER_PAGE_WHT6;
 pub const MAX_KV_PAGES_PER_LAYER: usize = 64; // 493,440 tok (FP8) / 1,016,768 tok (WHT-KV4)
 pub const WHT_PAGE_TOKS: usize = 64;
 pub const WHT_MAX_PAGES: usize = 3125; // 200K sparse summary capacity
@@ -83,7 +85,8 @@ pub const Top128Result = struct {
 };
 
 pub const RoutingMode = enum { exact, turbo };
-pub const KvMode = enum(u8) { fp8 = 0, wht4 = 1 };
+pub const KvMode = enum(u8) { fp8 = 0, wht4 = 1, wht6 = 2 };
+pub const DEFAULT_KV_MODE: KvMode = .wht6;
 
 /// A contiguous run of image embedding rows starting at absolute token position
 /// `pos`. `embeds` holds `n_tokens * mdl.H` f32 values.
@@ -204,9 +207,11 @@ pub const Engine = struct {
     k_compute_dc_mean: ze.ZeKernelHandle = undefined,
     k_kv_store: ze.ZeKernelHandle = undefined,
     k_kv_store_wht4: ze.ZeKernelHandle = undefined,
+    k_kv_store_wht6: ze.ZeKernelHandle = undefined,
     k_attn_dec: ze.ZeKernelHandle = undefined,
     k_attn_gqa: ze.ZeKernelHandle = undefined,
     k_attn_gqa_wht4: ze.ZeKernelHandle = undefined,
+    k_attn_gqa_wht6: ze.ZeKernelHandle = undefined,
     k_attn_swa: ze.ZeKernelHandle = undefined,
     k_attn_gqa_sparse: ze.ZeKernelHandle = undefined,
     k_quest_map: ze.ZeKernelHandle = undefined,
@@ -227,9 +232,8 @@ pub const Engine = struct {
     b_page_scores: ?[*]u8 = null,
     b_selected_blocks: ?[*]u8 = null,
     b_ret_mask: ?[*]u8 = null,
-    /// Global KV precision mode: `.fp8` (--kv8 default, 7,710 tok/page, lossless indentation)
-    /// or `.wht4` (--kv4 / --turbo, 15,887 tok/page, 2x GDDR6 capacity + sparse retrieval).
-    kv_mode: KvMode = .fp8,
+    /// Global KV precision mode. SWA always uses FP8.
+    kv_mode: KvMode = DEFAULT_KV_MODE,
     /// Sparse WHT-2bit-sketch + background centroid Global attention (kv_mode == .wht4, kv_len > 9216).
     sparse_kv: bool = false,
     /// Keep inter-pass loop routing glue (ctrl_down, ctrl_apply, wsink, wk_dyn, wv_dyn) in exact FP32
@@ -239,6 +243,7 @@ pub const Engine = struct {
     audit_f32act_dense: bool = false,
     k_attn_merge: ze.ZeKernelHandle = undefined,
     k_attn_merge_wht: ze.ZeKernelHandle = undefined,
+    k_attn_merge_wht6: ze.ZeKernelHandle = undefined,
     decode_partials: [*]u8 = undefined,
     split_decode: bool = false,
     graph_parts: u32 = 0,
@@ -334,6 +339,7 @@ pub const Engine = struct {
     k_xmx_fa: ze.ZeKernelHandle = undefined,
     k_xmx_paged_fa: ze.ZeKernelHandle = undefined,
     k_xmx_paged_wht4_fa: ze.ZeKernelHandle = undefined,
+    k_xmx_paged_wht6_fa: ze.ZeKernelHandle = undefined,
     k_xmx_moe_gu_iq3s: ze.ZeKernelHandle = undefined,
     k_xmx_moe_gu_iq3xxs: ze.ZeKernelHandle = undefined,
     k_xmx_moe_gu_iq2xxs: ze.ZeKernelHandle = undefined,
@@ -686,29 +692,30 @@ pub const Engine = struct {
         self.dev_allocs.deinit(self.alloc);
 
         const ks = [_]ze.ZeKernelHandle{
-            self.k_embed,              self.k_armix,             self.k_armix_multi,       self.k_ctrl_cat,          self.k_ctrl_app,
-            self.k_ctrl_app_pre,       self.k_rms,               self.k_add,               self.k_sc_dec,            self.k_sc_pre,
-            self.k_sc_res,             self.k_qr,                self.k_qr_wht,            self.k_compute_dc_mean,   self.k_kv_store,
-            self.k_kv_store_wht4,      self.k_attn_dec,          self.k_attn_gqa,          self.k_attn_gqa_wht4,     self.k_attn_swa,
-            self.k_attn_gqa_sparse,    self.k_quest_select,      self.k_kv_bounds_update,  self.k_steer_l17,         self.k_attn_merge,
-            self.k_attn_merge_wht,     self.k_router,            self.k_moe_red,           self.k_moe_scat,          self.k_softcap,
-            self.k_topk128,            self.k_loopcd,            self.k_loopcd_snap,       self.k_f32_f16,           self.k_unpack_kv,
-            self.k_quant,              self.k_rms_quant,         self.k_lin_f32,           self.k_lin_bf16,          self.k_lin_f16,
-            self.k_lin_f32_sn,         self.k_lin_bf16_sn,       self.k_ref_f32act,        self.k_lin_q4k_m1,        self.k_lin_q5k_m1,
-            self.k_lin_q5k_head,       self.k_lin_q5k_head_m4,
-            self.k_lin_q6k_m1,         self.k_lin_q8_0_m1,       self.k_lin_q8_0_m8,       self.k_lin_iq4xs_m1,      self.k_deq_f16,
-            self.k_lin_qk_m2,          self.k_lin_qk_m4,         self.k_lin_qk_m8,         self.k_lin_qk_m12,        self.k_lin_dp4a,
-            self.k_unemb128,           self.k_unemb128_iq4xs,    self.k_lin_iq4xs_head,    self.k_lin_iq4xs_head_m4, self.k_lin_iq4xs_head_m12,
-            self.k_moe_gu_iq3s,        self.k_moe_gu_iq3xxs,     self.k_moe_gu_iq2xxs,     self.k_moe_gu_iq2xs,      self.k_moe_gu_iq2s,
-            self.k_moe_gu_iq1s,        self.k_moe_gu_iq1m,       self.k_moe_dn_iq4nl,      self.k_moe_dn_q2_0,       self.k_moe_plan,
-            self.k_moe_gu_grp_iq3s,    self.k_moe_gu_grp_iq3xxs, self.k_moe_gu_grp_iq2xxs, self.k_moe_gu_grp_iq2xs,  self.k_moe_gu_grp_iq2s,
-            self.k_moe_gu_grp_iq1s,    self.k_moe_gu_grp_iq1m,   self.k_moe_dn_grp_iq4nl,  self.k_moe_dn_grp_q2_0,   self.k_moe_gu_grp2_iq3s,
-            self.k_moe_gu_grp2_iq3xxs, self.k_moe_gu_grp2_iq2xxs, self.k_moe_gu_grp2_iq2xs, self.k_moe_gu_grp2_iq2s, self.k_moe_gu_grp2_iq1s,
-            self.k_moe_gu_grp2_iq1m,   self.k_moe_dn_grp2_iq4nl, self.k_moe_dn_grp2_q2_0,  self.k_moe_gu_grp,        self.k_moe_dn_grp,
-            self.k_moe_gu_sub,         self.k_moe_dn_sub,        self.k_xmx_f16,           self.k_xmx_f16_n64,       self.k_xmx_ctrl_app,
-            self.k_xmx_gemm,           self.k_xmx_fa,            self.k_xmx_paged_fa,      self.k_xmx_paged_wht4_fa, self.k_xmx_moe_gu_iq3s,
-            self.k_xmx_moe_gu_iq3xxs,  self.k_xmx_moe_gu_iq2xxs, self.k_xmx_moe_gu_iq2xs,  self.k_xmx_moe_gu_iq2s,   self.k_xmx_moe_gu_iq1s,
-            self.k_xmx_moe_gu_iq1m,    self.k_xmx_moe_dn_iq4nl,  self.k_xmx_moe_dn_q2_0,
+            self.k_embed,             self.k_armix,              self.k_armix_multi,        self.k_ctrl_cat,           self.k_ctrl_app,
+            self.k_ctrl_app_pre,      self.k_rms,                self.k_add,                self.k_sc_dec,             self.k_sc_pre,
+            self.k_sc_res,            self.k_qr,                 self.k_qr_wht,             self.k_compute_dc_mean,    self.k_kv_store,
+            self.k_kv_store_wht4,     self.k_attn_dec,           self.k_attn_gqa,           self.k_attn_gqa_wht4,      self.k_attn_swa,
+            self.k_attn_gqa_sparse,   self.k_quest_select,       self.k_kv_bounds_update,   self.k_steer_l17,          self.k_attn_merge,
+            self.k_attn_merge_wht,    self.k_router,             self.k_moe_red,            self.k_moe_scat,           self.k_softcap,
+            self.k_topk128,           self.k_loopcd,             self.k_loopcd_snap,        self.k_f32_f16,            self.k_unpack_kv,
+            self.k_quant,             self.k_rms_quant,          self.k_lin_f32,            self.k_lin_bf16,           self.k_lin_f16,
+            self.k_lin_f32_sn,        self.k_lin_bf16_sn,        self.k_ref_f32act,         self.k_lin_q4k_m1,         self.k_lin_q5k_m1,
+            self.k_lin_q5k_head,      self.k_lin_q5k_head_m4,    self.k_lin_q6k_m1,         self.k_lin_q8_0_m1,        self.k_lin_q8_0_m8,
+            self.k_lin_iq4xs_m1,      self.k_deq_f16,            self.k_lin_qk_m2,          self.k_lin_qk_m4,          self.k_lin_qk_m8,
+            self.k_lin_qk_m12,        self.k_lin_dp4a,           self.k_unemb128,           self.k_unemb128_iq4xs,     self.k_lin_iq4xs_head,
+            self.k_lin_iq4xs_head_m4, self.k_lin_iq4xs_head_m12, self.k_moe_gu_iq3s,        self.k_moe_gu_iq3xxs,      self.k_moe_gu_iq2xxs,
+            self.k_moe_gu_iq2xs,      self.k_moe_gu_iq2s,        self.k_moe_gu_iq1s,        self.k_moe_gu_iq1m,        self.k_moe_dn_iq4nl,
+            self.k_moe_dn_q2_0,       self.k_moe_plan,           self.k_moe_gu_grp_iq3s,    self.k_moe_gu_grp_iq3xxs,  self.k_moe_gu_grp_iq2xxs,
+            self.k_moe_gu_grp_iq2xs,  self.k_moe_gu_grp_iq2s,    self.k_moe_gu_grp_iq1s,    self.k_moe_gu_grp_iq1m,    self.k_moe_dn_grp_iq4nl,
+            self.k_moe_dn_grp_q2_0,   self.k_moe_gu_grp2_iq3s,   self.k_moe_gu_grp2_iq3xxs, self.k_moe_gu_grp2_iq2xxs, self.k_moe_gu_grp2_iq2xs,
+            self.k_moe_gu_grp2_iq2s,  self.k_moe_gu_grp2_iq1s,   self.k_moe_gu_grp2_iq1m,   self.k_moe_dn_grp2_iq4nl,  self.k_moe_dn_grp2_q2_0,
+            self.k_moe_gu_grp,        self.k_moe_dn_grp,         self.k_moe_gu_sub,         self.k_moe_dn_sub,         self.k_xmx_f16,
+            self.k_xmx_f16_n64,       self.k_xmx_ctrl_app,       self.k_xmx_gemm,           self.k_xmx_fa,             self.k_xmx_paged_fa,
+            self.k_xmx_paged_wht4_fa, self.k_xmx_moe_gu_iq3s,    self.k_xmx_moe_gu_iq3xxs,  self.k_xmx_moe_gu_iq2xxs,  self.k_xmx_moe_gu_iq2xs,
+            self.k_xmx_moe_gu_iq2s,   self.k_xmx_moe_gu_iq1s,    self.k_xmx_moe_gu_iq1m,    self.k_xmx_moe_dn_iq4nl,   self.k_xmx_moe_dn_q2_0,
+
+            self.k_kv_store_wht6,     self.k_attn_gqa_wht6,      self.k_xmx_paged_wht6_fa,  self.k_attn_merge_wht6,
         };
         for (ks) |k| self.driver.destroyKernel(k);
         self.driver.destroyKernel(self.k_moe_gu_grp_zeink_iq2xxs);
@@ -771,9 +778,11 @@ pub const Engine = struct {
         self.k_compute_dc_mean = try self.driver.createKernel(ml, "compute_k_dc_mean_sg16");
         self.k_kv_store = try self.driver.createKernel(ml, "kv_store_fp8_paged_sg16");
         self.k_kv_store_wht4 = try self.driver.createKernel(ml, "kv_store_wht4_paged_sg16");
+        self.k_kv_store_wht6 = try self.driver.createKernel(ml, "kv_store_wht6_paged_sg16");
         self.k_attn_dec = try self.driver.createKernel(ml, "relpos_sink_gqa_fp8_decode_sg16");
         self.k_attn_gqa = try self.driver.createKernel(ml, "relpos_gqa_batched_decode_sg16");
         self.k_attn_gqa_wht4 = try self.driver.createKernel(ml, "relpos_gqa_wht4_decode_sg16");
+        self.k_attn_gqa_wht6 = try self.driver.createKernel(ml, "relpos_gqa_wht6_decode_sg16");
         self.k_attn_swa = try self.driver.createKernel(ml, "relpos_swa_batched_decode_sg16");
         self.k_attn_gqa_sparse = try self.driver.createKernel(ml, "relpos_gqa_wht4_sparse_decode_sg16");
         self.k_quest_map = try self.driver.createKernel(ml, "wht2_score_pages_map_sg16");
@@ -782,6 +791,7 @@ pub const Engine = struct {
         self.k_steer_l17 = try self.driver.createKernel(ml, "steer_l17_coda_sg16");
         self.k_attn_merge = try self.driver.createKernel(ml, "relpos_gqa_merge_decode");
         self.k_attn_merge_wht = try self.driver.createKernel(ml, "relpos_gqa_merge_decode_wht");
+        self.k_attn_merge_wht6 = try self.driver.createKernel(ml, "relpos_gqa_merge_decode_wht6");
         self.k_router = try self.driver.createKernel(ml, "router_topk8_sg16");
         self.k_moe_red = try self.driver.createKernel(ml, "moe_reduce8_sg16");
         self.k_moe_scat = try self.driver.createKernel(ml, "moe_scatter_cpu_sg16");
@@ -875,6 +885,7 @@ pub const Engine = struct {
         self.k_xmx_fa = try self.driver.createKernel(mx, "xmx_fp16_flash_attn_relpos_sg16");
         self.k_xmx_paged_fa = try self.driver.createKernel(mx, "xmx_paged_fp8_flash_attn_relpos_sg16");
         self.k_xmx_paged_wht4_fa = try self.driver.createKernel(mx, "xmx_paged_wht4_flash_attn_relpos_sg16");
+        self.k_xmx_paged_wht6_fa = try self.driver.createKernel(mx, "xmx_paged_wht6_flash_attn_relpos_sg16");
         // INT8 prefill MoE experiment removed: its XMX_MOE_LOAD_I8 lane layout was
         // incorrect (4/32 spec match, 1e30 logit divergence) and it measured slower
         // than the FP16 XMX path on B580. FP16 is the only prefill MoE path.
@@ -960,7 +971,7 @@ pub const Engine = struct {
         comptime std.debug.assert(l17_bytes.len == mdl.H * 4);
         try self.driver.copySync(self.d_think_steer_l17, l17_bytes.ptr, l17_bytes.len);
         // WHT-2bit-sketch summary buffers (~81.3 MiB) are allocated lazily via
-        // ensureSparseBuffers() ONLY when sparse_kv is enabled (reclaims +5 Elastic pages in default KV8 mode!).
+        // Allocate these buffers only when sparse KV is enabled.
         self.b_wo_raw = try self.allocDev(MD * mdl.H * 4);
         self.b_wo = try self.allocDev(MD * mdl.H * 4);
         self.b_mlp_in = try self.allocDev(MD * mdl.H * 4);
@@ -1335,6 +1346,11 @@ pub const Engine = struct {
     }
 
     pub fn resetState(self: *Engine) !void {
+        try self.resetSequence();
+        self.resetGlobalKvPlacement();
+    }
+
+    fn resetSequence(self: *Engine) !void {
         self.kv_bounds_verified_blk = @splat(0);
         self.cur_seq_len = 0;
         self.dflash_context_start = 0;
@@ -1344,7 +1360,6 @@ pub const Engine = struct {
         self.calibrating_dc_mean = false;
         self.step_state.use_dc_mean = 0;
         try self.driver.fillZero(self.driver.imm_compute, self.d_k_dc_mean, mdl.GLOBAL_KV_LAYERS * mdl.NKV * mdl.HD * 2);
-        self.resetGlobalKvPlacement();
         for (0..mdl.N_VISITS) |v| {
             try self.driver.fillZero(self.driver.imm_compute, self.sc_hist_k[v], 3 * 1024 * 4);
             try self.driver.fillZero(self.driver.imm_compute, self.sc_hist_v[v], 3 * 1024 * 4);
@@ -1449,8 +1464,9 @@ pub const Engine = struct {
             self.prompt_state = (try self.pool.allocHostPinned(bytes, 4096))[0..bytes];
         }
         if (dst.data.len != bytes) {
+            const data = try alloc.alloc(u8, bytes);
             if (dst.data.len > 0) alloc.free(dst.data);
-            dst.data = try alloc.alloc(u8, bytes);
+            dst.data = data;
         }
         try self.transferPromptStateBuffer(self.prompt_state.?, false);
         @memcpy(dst.data, self.prompt_state.?[0..bytes]);
@@ -1480,6 +1496,54 @@ pub const Engine = struct {
         self.clampKvBounds(src.seq_len);
     }
 
+    pub const SideRequestState = struct {
+        prompt: PromptStateSnapshot = .{},
+        kv: []u8 = &.{},
+
+        pub fn deinit(self: *SideRequestState, engine: *Engine) void {
+            self.prompt.deinit(engine.alloc);
+            if (self.kv.len != 0) engine.pool.freeHostPinned(self.kv.ptr, self.kv.len);
+            self.kv = &.{};
+        }
+    };
+
+    // The side request writes within page zero in each Global layer. Keep the
+    // main sequence's page placement and back up only the rows it can overwrite.
+    pub fn saveSideRequestState(self: *Engine, max_rows: usize, state: *SideRequestState) !void {
+        std.debug.assert(max_rows <= self.kvTokensPerPage() and max_rows <= self.cur_seq_len);
+        std.debug.assert(!self.sparse_kv);
+        try self.savePromptSnapshot(self.alloc, &state.prompt);
+        const row_bytes = max_rows * self.kvTokBytes();
+        const bytes = row_bytes * mdl.GLOBAL_KV_LAYERS;
+        state.kv = (try self.pool.allocHostPinned(bytes, 4096))[0..bytes];
+        try self.transferSideRequestKv(state.kv, false);
+    }
+
+    pub fn resetSideRequest(self: *Engine) !void {
+        try self.resetSequence();
+    }
+
+    pub fn restoreSideRequestState(self: *Engine, state: *const SideRequestState) !void {
+        try self.transferSideRequestKv(state.kv, true);
+        try self.restorePromptSnapshot(&state.prompt);
+    }
+
+    fn transferSideRequestKv(self: *Engine, kv: []u8, restore: bool) !void {
+        const cl = self.driver.imm_compute;
+        const bytes = kv.len / mdl.GLOBAL_KV_LAYERS;
+        errdefer self.driver.syncImm() catch {};
+        for (0..mdl.GLOBAL_KV_LAYERS) |g| {
+            const row0 = self.globalKvRow(g, 0);
+            const host = kv.ptr + g * bytes;
+            if (restore) {
+                try self.d2d(cl, row0, host, bytes);
+            } else {
+                try self.d2d(cl, host, row0, bytes);
+            }
+        }
+        try self.driver.syncImm();
+    }
+
     /// Copy the mutable state needed to resume a prompt. Global KV is append-only
     /// and its prefix remains in place until a different prompt overwrites it.
     pub fn transferPromptState(self: *Engine, restore: bool) !void {
@@ -1506,6 +1570,7 @@ pub const Engine = struct {
         return switch (self.kv_mode) {
             .fp8 => KV_TOK_BYTES_FP8,
             .wht4 => KV_TOK_BYTES_WHT4,
+            .wht6 => KV_TOK_BYTES_WHT6,
         };
     }
 
@@ -1513,6 +1578,7 @@ pub const Engine = struct {
         return switch (self.kv_mode) {
             .fp8 => KV_TOKENS_PER_PAGE_FP8,
             .wht4 => KV_TOKENS_PER_PAGE_WHT4,
+            .wht6 => KV_TOKENS_PER_PAGE_WHT6,
         };
     }
 
@@ -1568,7 +1634,7 @@ pub const Engine = struct {
         return null;
     }
 
-    /// Ensure Global FP8 KV page tables cover `max_pos` across all 8 Global layers.
+    /// Ensure Global KV page tables cover `max_pos` across all 8 Global layers.
     /// Tier 2 leaves a contiguous region available for prefill and uses pinned host memory for the tail.
     pub fn ensureGlobalKvCapacity(self: *Engine, max_pos: usize) !void {
         const tpp = self.kvTokensPerPage();
@@ -1626,9 +1692,8 @@ pub const Engine = struct {
 
     fn prepareDecodeKvStage(self: *Engine, tokens: usize) void {
         const active_pages = (tokens - 1) / self.kvTokensPerPage() + 1;
-        if (self.decode_kv_active_pages == active_pages) return;
+        if (self.kv_tail_pages_used == 0 or self.decode_kv_active_pages == active_pages) return;
         self.clearDecodeElastic();
-        if (self.kv_tail_pages_used == 0) return;
         var max_host_pages: usize = 0;
         for (self.kv_page_is_vram) |device_pages| {
             var host_pages: usize = 0;
@@ -2266,8 +2331,8 @@ pub const Engine = struct {
         }
         const parts = decodeParts(kv_len);
         const use_batched = m <= MAX_DECODE_M;
-        if (!lw.is_swa and use_batched and self.kv_mode == .wht4) {
-            // Global layers in WHT-KV4 mode (1,056 B/tok -> 2x GDDR6 capacity!).
+        if (!lw.is_swa and use_batched and self.kv_mode != .fp8) {
+            // WHT-KV6 and dense WHT-KV4 share the split-K reduction.
             // Bypass sparse overhead completely for kv_len <= 9216 (1024 local + 8192 far = 100% dense!).
             const use_sparse = self.sparse_kv and kv_len > 9216 and self.step_state.tree_active == 0;
             if (use_sparse) {
@@ -2329,7 +2394,7 @@ pub const Engine = struct {
                 try self.driver.launch(cl, merge, @intCast(m), mdl.NH, 1, mdl.HD, 1, 1);
                 return;
             }
-            const kw = self.k_attn_gqa_wht4;
+            const kw = if (self.kv_mode == .wht6) self.k_attn_gqa_wht6 else self.k_attn_gqa_wht4;
             const row_stride: usize = if (m == 1) 1 else 8;
             const lx: u32 = if (m == 1) 64 else 128;
             const slices: usize = (lx / 16) / row_stride;
@@ -2348,13 +2413,13 @@ pub const Engine = struct {
             try self.driver.launch(cl, kw, mdl.NKV, wg_parts, if (m > 8) 2 else 1, lx, 1, 1);
             try self.driver.appendBarrier(cl);
 
-            const merge = self.k_attn_merge_wht;
+            const merge = if (self.kv_mode == .wht6) self.k_attn_merge_wht6 else self.k_attn_merge_wht;
             try self.driver.setArg(merge, 0, self.decode_partials);
             try self.driver.setArg(merge, 1, self.b_gate_attn);
             try self.driver.setArg(merge, 2, self.b_attn_out);
             try self.driver.setArg(merge, 3, @as(i32, @intCast(parts)));
             try self.driver.setArg(merge, 4, layer);
-            try self.driver.launch(cl, merge, @intCast(m), mdl.NH, 1, mdl.HD, 1, 1);
+            try self.driver.launch(cl, merge, @intCast(m), mdl.NH, 1, if (self.kv_mode == .wht6) 16 else mdl.HD, 1, 1);
             return;
         }
         const use_partials = parts > 1 and m <= MAX_DECODE_M;
@@ -2374,12 +2439,13 @@ pub const Engine = struct {
         try self.driver.setArg(k, 12, staged);
         try self.driver.setArg(k, 13, if (use_partials) @intFromPtr(self.decode_partials) else @as(usize, 0));
         if (use_batched) {
-            const row_stride: usize = if (m <= 1) 1 else if (m <= 2) 2 else if (m <= 4) 4 else 8;
-            const slices: usize = 8 / row_stride;
+            const row_stride: usize = if (m == 1) 1 else 8;
+            const lx: u32 = if (m == 1) 64 else 128;
+            const slices: usize = (lx / 16) / row_stride;
             const wg_parts: u32 = @intCast((parts + slices - 1) / slices);
             try self.driver.setArg(k, 14, @as(i32, @intCast(row_stride)));
             try self.driver.setArg(k, 15, @as(i32, @intCast(parts)));
-            try self.driver.launch(cl, k, mdl.NKV, wg_parts, if (m > 8) 2 else 1, 128, 1, 1);
+            try self.driver.launch(cl, k, mdl.NKV, wg_parts, if (m > 8) 2 else 1, lx, 1, 1);
         } else {
             try self.driver.launch(cl, k, @intCast(m), mdl.NH, if (use_partials) parts else 1, 256, 1, 1);
         }
@@ -2513,7 +2579,10 @@ pub const Engine = struct {
         for (self.model.layers, 0..) |lw, li| {
             if (!lw.gu_type.packedExpert() or lw.gu_vram == null or lw.dn_vram == null) continue;
             var dup = false;
-            for (seen[0..n]) |s| if (s.gu == lw.gu_type and s.dn == lw.dn_type) { dup = true; break; };
+            for (seen[0..n]) |s| if (s.gu == lw.gu_type and s.dn == lw.dn_type) {
+                dup = true;
+                break;
+            };
             if (dup) continue;
             seen[n] = .{ .gu = lw.gu_type, .dn = lw.dn_type };
             n += 1;
@@ -2560,7 +2629,7 @@ pub const Engine = struct {
         const per_us = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / @as(f64, @floatFromInt(reps)) / 1000.0;
         const gb_s = @as(f64, @floatFromInt(bytes)) / (per_us * 1e-6) / 1e9;
         std.debug.print("[bench-moe] M={d} layer={d} codecs={s}/{s} nu={d} max_ug={d} bytes/visit={d:.2} MB | {d:.3} ms/visit = {d:.1} GB/s\n", .{
-            m, li, @tagName(lw.gu_type), @tagName(lw.dn_type), nu, max_ug,
+            m,                                          li,              @tagName(lw.gu_type), @tagName(lw.dn_type), nu, max_ug,
             @as(f64, @floatFromInt(bytes)) / 1048576.0, per_us / 1000.0, gb_s,
         });
         const g0 = std.Io.Clock.awake.now(io);
@@ -2729,7 +2798,7 @@ pub const Engine = struct {
         const end_pos = pos0 + m;
 
         if (!lw.is_swa) {
-            if (self.kv_mode == .wht4) {
+            if (self.kv_mode != .fp8) {
                 // One-shot per-head clipped key DC mean calibration over first 256 tokens at pos0 == 0.
                 if (self.calibrating_dc_mean) {
                     try self.driver.setArg(self.k_compute_dc_mean, 0, self.b_k);
@@ -2749,13 +2818,14 @@ pub const Engine = struct {
                 try self.driver.setArg(self.k_qr_wht, 7, g_idx);
                 try self.driver.launch(cl, self.k_qr_wht, @intCast(m), mdl.NH, 1, mdl.HD, 1, 1);
 
-                // Global DC-centered WHT-KV4 paged store (1,056 B/tok -> 15,887 tok/page!)
-                try self.driver.setArg(self.k_kv_store_wht4, 0, self.b_k);
-                try self.driver.setArg(self.k_kv_store_wht4, 1, self.b_v);
-                try self.driver.setArg(self.k_kv_store_wht4, 2, self.d_k_dc_mean);
-                try self.driver.setArg(self.k_kv_store_wht4, 3, self.step_state);
-                try self.driver.setArg(self.k_kv_store_wht4, 4, g_idx);
-                try self.driver.launch(cl, self.k_kv_store_wht4, @intCast(m), mdl.NKV, 1, mdl.HD, 1, 1);
+                // Global DC-centered WHT paged store.
+                const store_wht = if (self.kv_mode == .wht6) self.k_kv_store_wht6 else self.k_kv_store_wht4;
+                try self.driver.setArg(store_wht, 0, self.b_k);
+                try self.driver.setArg(store_wht, 1, self.b_v);
+                try self.driver.setArg(store_wht, 2, self.d_k_dc_mean);
+                try self.driver.setArg(store_wht, 3, self.step_state);
+                try self.driver.setArg(store_wht, 4, g_idx);
+                try self.driver.launch(cl, store_wht, @intCast(m), mdl.NKV, 1, mdl.HD, 1, 1);
 
                 // Keep WHT-2bit-sketch + WHT-4bit centroid page summaries up to date incrementally.
                 if (self.sparse_kv) try self.launchKvBoundsUpdate(cl, g_idx, end_pos, false);
@@ -2813,8 +2883,9 @@ pub const Engine = struct {
             if (!lw.is_swa) {
                 const pages = try self.stagePagedPrefillKv(cl, @intCast(g_idx), end_pos);
                 const tpp: i32 = @intCast(self.kvTokensPerPage());
-                if (self.kv_mode == .wht4) {
-                    const kw = self.k_xmx_paged_wht4_fa;
+                if (self.kv_mode != .fp8) {
+                    const wht6 = self.kv_mode == .wht6;
+                    const kw = if (wht6) self.k_xmx_paged_wht6_fa else self.k_xmx_paged_wht4_fa;
                     try self.driver.setArg(kw, 0, self.d_q_f16);
                     try self.driver.setArg(kw, 1, self.b_r);
                     try self.driver.setArg(kw, 2, lw.rel_pad);
@@ -2828,7 +2899,7 @@ pub const Engine = struct {
                     try self.driver.setArg(kw, 10, @as(i32, @intCast(pos0)));
                     try self.driver.setArg(kw, 11, g_idx);
                     try self.driver.setArg(kw, 12, @as(i32, mdl.REL_EXTENT));
-                    try self.driver.launch(cl, kw, @intCast((m + 31) / 32), mdl.NH, 1, 64, 1, 1);
+                    try self.driver.launch(cl, kw, @intCast((m + 31) / 32), if (wht6) mdl.NKV else mdl.NH, 1, if (wht6) 192 else 64, 1, 1);
                 } else {
                     const kp = self.k_xmx_paged_fa;
                     try self.driver.setArg(kp, 0, self.d_q_f16);
@@ -3295,7 +3366,7 @@ pub const Engine = struct {
         const g_idx = mdl.globalIndexForVisit(visit);
         try self.launchSconv(cl, self.b_k_raw, lw.sc_k, if (lw.is_swa) null else self.b_kd_taps, self.sc_hist_k[visit], self.sc_ring_k[visit], self.b_k, 1024, !lw.is_swa, m, false);
         try self.launchSconv(cl, self.b_v_raw, lw.sc_v, if (lw.is_swa) null else self.b_vd_taps, self.sc_hist_v[visit], self.sc_ring_v[visit], self.b_v, 1024, !lw.is_swa, m, false);
-        if (!lw.is_swa and self.kv_mode == .wht4) {
+        if (!lw.is_swa and self.kv_mode != .fp8) {
             try self.driver.setArg(self.k_qr_wht, 0, self.b_q);
             try self.driver.setArg(self.k_qr_wht, 1, lw.q_clip);
             try self.driver.setArg(self.k_qr_wht, 2, self.b_r);
@@ -3319,13 +3390,14 @@ pub const Engine = struct {
         try self.verifyMark(cl, .shortconv);
         // KV Store -> WHT-2bit page summary tail update -> Attention -> QuantX -> Wo -> SConv(Wo)
         const swa_ptr: usize = if (self.swa_kv[visit]) |p| @intFromPtr(p) else 0;
-        if (!lw.is_swa and self.kv_mode == .wht4) {
-            try self.driver.setArg(self.k_kv_store_wht4, 0, self.b_k);
-            try self.driver.setArg(self.k_kv_store_wht4, 1, self.b_v);
-            try self.driver.setArg(self.k_kv_store_wht4, 2, self.d_k_dc_mean);
-            try self.driver.setArg(self.k_kv_store_wht4, 3, self.step_state);
-            try self.driver.setArg(self.k_kv_store_wht4, 4, g_idx);
-            try self.driver.launch(cl, self.k_kv_store_wht4, @intCast(m), mdl.NKV, 1, mdl.HD, 1, 1);
+        if (!lw.is_swa and self.kv_mode != .fp8) {
+            const store_wht = if (self.kv_mode == .wht6) self.k_kv_store_wht6 else self.k_kv_store_wht4;
+            try self.driver.setArg(store_wht, 0, self.b_k);
+            try self.driver.setArg(store_wht, 1, self.b_v);
+            try self.driver.setArg(store_wht, 2, self.d_k_dc_mean);
+            try self.driver.setArg(store_wht, 3, self.step_state);
+            try self.driver.setArg(store_wht, 4, g_idx);
+            try self.driver.launch(cl, store_wht, @intCast(m), mdl.NKV, 1, mdl.HD, 1, 1);
             try self.driver.appendBarrier(cl);
             if (self.sparse_kv) try self.launchKvBoundsUpdate(cl, g_idx, 0, true);
         } else {
@@ -4392,13 +4464,13 @@ pub const Engine = struct {
             self.releaseCodaPipeline(false) catch {};
         }
         const is_prefill = m > MAX_DECODE_M;
-        const calibrate_dc = (self.kv_mode == .wht4) and is_prefill and positions[0] == 0 and m >= 256 and !self.dc_mean_calibrated;
+        const calibrate_dc = (self.kv_mode != .fp8) and is_prefill and positions[0] == 0 and m >= 256 and !self.dc_mean_calibrated;
         self.calibrating_dc_mean = calibrate_dc;
         if (calibrate_dc) {
             self.dc_mean_calibrated = true;
             self.step_state.use_dc_mean = 1;
         } else {
-            self.step_state.use_dc_mean = @intFromBool(self.kv_mode == .wht4 and self.dc_mean_calibrated);
+            self.step_state.use_dc_mean = @intFromBool(self.kv_mode != .fp8 and self.dc_mean_calibrated);
         }
         defer self.calibrating_dc_mean = false;
 
@@ -4407,7 +4479,7 @@ pub const Engine = struct {
             const swa_parts = swaParts(@min(qpos + 1, mdl.SWA_WIN));
             const global_parts = decodeParts(qpos + 1);
             const sparse_active: u32 = if (self.kv_mode == .wht4 and self.sparse_kv and (qpos + 1) > 9216 and opts.tree_masks == null) 1 else 0;
-            const kv_bit: u32 = @as(u32, @intFromEnum(self.kv_mode)) << 20;
+            const kv_bit: u32 = @as(u32, @backingInt(self.kv_mode)) << 20;
             const audit_bit: u32 = @as(u32, @intFromBool(self.audit_f32act_dense)) << 22;
             // Encode kv_mode + audit + sparse + both layer kinds so graph capture sees any grid/kernel change.
             self.active_parts = audit_bit | kv_bit | (sparse_active << 16) | (swa_parts << 8) | global_parts;
@@ -5025,7 +5097,7 @@ pub const Engine = struct {
             try d.setArg(attention, 4, self.dflashKvPlane(i, true));
             try d.setArg(attention, 5, attended);
             try d.setArg(attention, 6, self.step_state);
-            try d.launch(cl, attention, m, mdl.DFLASH_HEADS, 1, 128, 1, 1);
+            try d.launch(cl, attention, m, mdl.DFLASH_HEADS / 2, 1, 128, 1, 1);
             try self.launchDflashLinear(cl, layer.wo, attended, self.b_mlp_in, false);
             try self.launchDflashConv(cl, self.b_mlp_in, self.b_cat, layer.attn_conv_base, self.b_h_out, 1);
             try self.launchDflashAddRms(cl, layer.ffn_norm, self.b_res);
@@ -5098,12 +5170,8 @@ pub const Engine = struct {
     }
     /// DFlash 2 draft breakdown: total, the 200K head, and the raw weight bytes
     /// the five dense layers must stream, so the arithmetic ceiling is visible.
-    pub fn benchDflash(self: *Engine, io: std.Io, reps: usize) !void {
-        if (!self.model.hasDraft()) return error.DraftUnavailable;
-        self.step_state.m = mdl.DFLASH_BLOCK;
-        self.step_state.pos0 = 2048;
-        self.step_state.tok_ids[0] = 100;
-        @memset(self.step_state.tok_ids[1..mdl.DFLASH_BLOCK], mdl.DFLASH_MASK);
+    pub fn benchDflash(self: *Engine, io: std.Io, anchor: i32, pos: usize, reps: usize) !void {
+        if (!self.canDraftDflash(pos)) return error.InvalidDflashContext;
         var wbytes: u64 = 0;
         const d = &self.model.dflash.?;
         for (d.layers) |layer| {
@@ -5118,15 +5186,11 @@ pub const Engine = struct {
         const xq_stride = mdl.H / 32 * 40;
         const reps_u: u32 = @intCast(reps);
         for (0..4) |_| {
-            self.dflash_context_end = 2048;
-            self.dflash_context_start = 0;
-            try self.runDflashBlock(100, 2048);
+            try self.runDflashBlock(anchor, pos);
         }
         const t0 = std.Io.Clock.awake.now(io);
         for (0..reps) |_| {
-            self.dflash_context_end = 2048;
-            self.dflash_context_start = 0;
-            try self.runDflashBlock(100, 2048);
+            try self.runDflashBlock(anchor, pos);
         }
         try self.driver.syncImm();
         const t1 = std.Io.Clock.awake.now(io);
@@ -5144,14 +5208,12 @@ pub const Engine = struct {
         const head_ms = @as(f64, @floatFromInt(t1.durationTo(t2).nanoseconds)) / 1e6 / @as(f64, @floatFromInt(reps_u));
         const head_bytes = @as(f64, @floatFromInt(mdl.VOCAB_UNPAD)) * @as(f64, @floatFromInt(self.model.unembed.row_bytes));
         const layers_bytes = @as(f64, @floatFromInt(wbytes)) - head_bytes;
-        std.debug.print("[bench-dflash] total {d:.3} ms | 200K head {d:.3} ms ({d:.1} GB/s) | 5 layers {d:.3} ms | dense weights {d:.0} MB -> {d:.1} GB/s effective (446 peak)\n", .{
-            per, head_ms, head_bytes / (head_ms * 1e-3) / 1e9, per - head_ms,
-            layers_bytes / 1048576.0, layers_bytes / ((per - head_ms) * 1e-3) / 1e9,
+        std.debug.print("[bench-dflash] depth={d} standalone {d:.3} ms | isolated 200K head {d:.3} ms ({d:.1} GB/s) | dense weights {d:.0} MiB\n", .{
+            pos, per, head_ms, head_bytes / (head_ms * 1e-3) / 1e9, layers_bytes / 1048576.0,
         });
     }
 
     /// DFlash 2 draft breakdown: total, the 200K head, and the raw weight bytes
-
     /// Detailed per-phase & per-op GPU latency profiler for M=1 decode, M=6 verify, and M=64 prefill.
     pub fn runProfile(self: *Engine, io: std.Io) !void {
         for (self.model.layers) |lw| {
@@ -5672,9 +5734,10 @@ pub const Engine = struct {
             },
         );
         std.debug.print(
-            "  VRAM Audit: Total={d:.1}/9400 MiB | Tier1={d:.1} MiB | Elastic={d}x16={d:.1} MiB (free={d} pages={d:.0} MiB) | EngineScratch={d:.1} MiB\n",
+            "  VRAM Audit: Total={d:.1}/{d} MiB | Tier1={d:.1} MiB | Elastic={d}x16={d:.1} MiB (free={d} pages={d:.0} MiB) | EngineScratch={d:.1} MiB\n",
             .{
                 self.pool.vramAllocatedMiB(),
+                self.pool.vramCapMiB(),
                 self.model.tier1_vram_mib,
                 self.model.elastic_pages_total,
                 @as(f64, @floatFromInt(self.model.elastic_pages_total * mp.ELASTIC_PAGE_BYTES)) / (1024.0 * 1024.0),

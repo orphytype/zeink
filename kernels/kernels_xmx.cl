@@ -857,32 +857,11 @@ inline float rademacher_sign_xmx(uint slot, uint g, uint d) {
     return (h & 1u) ? -1.0f : 1.0f;
 }
 
-inline void wht128_sg16_reg8(float* x, int lane) {
-    #pragma unroll
-    for (int b = 0; b < 8; ++b) {
-        float v = x[b];
-        float o;
-        o = intel_sub_group_shuffle_xor(v, 1); v = (lane & 1) ? (o - v) : (v + o);
-        o = intel_sub_group_shuffle_xor(v, 2); v = (lane & 2) ? (o - v) : (v + o);
-        o = intel_sub_group_shuffle_xor(v, 4); v = (lane & 4) ? (o - v) : (v + o);
-        o = intel_sub_group_shuffle_xor(v, 8); v = (lane & 8) ? (o - v) : (v + o);
-        x[b] = v;
-    }
-    float a0 = x[0] + x[1], a1 = x[0] - x[1], a2 = x[2] + x[3], a3 = x[2] - x[3];
-    float a4 = x[4] + x[5], a5 = x[4] - x[5], a6 = x[6] + x[7], a7 = x[6] - x[7];
-    float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
-    float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
-    const float inv_s128 = 0.08838834764831845f;
-    x[0] = (b0 + b4) * inv_s128; x[4] = (b0 - b4) * inv_s128;
-    x[1] = (b1 + b5) * inv_s128; x[5] = (b1 - b5) * inv_s128;
-    x[2] = (b2 + b6) * inv_s128; x[6] = (b2 - b6) * inv_s128;
-    x[3] = (b3 + b7) * inv_s128; x[7] = (b3 - b7) * inv_s128;
-}
+#include "wht6.cl"
 
-// Xe2 XMX FP16 DPAS Paged WHT-KV4 Flash Attention for Global layers (all context lengths 0..1M).
-// Unpacks 1056 B/tok WHT-KV4 nibbles directly into SLM (4x less KV read traffic than FP16, 2x less than FP8),
-// runs exact DPAS Q_rot*K_rot^T and P*V_rot in WHT space, then applies ONE zero-SLM register inverse WHT-128 + D + gate!
-SG16 kernel void xmx_paged_wht4_flash_attn_relpos_sg16(
+// Paged XMX FlashAttention in WHT space. A KV6 workgroup shares each
+// dequantized tile across all three query heads belonging to one KV head.
+inline __attribute__((always_inline)) void xmx_paged_wht_flash_attn_relpos(
     global const half* Q_f16,
     global const float* R_f32,
     global const float* rel_pad,
@@ -891,18 +870,25 @@ SG16 kernel void xmx_paged_wht4_flash_attn_relpos_sg16(
     global const ulong* pages,
     int tokens_per_page,
     global float* out_f32,
-    int M, int K_len, int pos0, int global_idx, int rel_extent)
+    int M, int K_len, int pos0, int global_idx, int rel_extent,
+    bool wht6,
+    local short (*K_slm)[130], local short (*V_slm)[130],
+    local float* levels)
 {
-    local short K_slm[16][130] __attribute__((aligned(4)));
-    local short V_slm[16][130];
-
     int q_wg = (int)get_group_id(0) * 32;
-    int head = (int)get_group_id(1);
-    int kh = head / 3;
     int tid = (int)get_local_id(0);
-    int sg = tid >> 4;
+    int group_head = (int)get_group_id(1);
+    int head = wht6 ? group_head * 3 + tid / 64 : group_head;
+    int kh = wht6 ? group_head : head / 3;
+    ulong head_offset = (ulong)kh * (wht6 ? WHT6_ROW_BYTES : 64ul);
+    ulong value_offset = wht6 ? WHT6_V_OFFSET : 512ul;
+    int sg = (tid & 63) >> 4;
     int lane = tid & 15;
     int q0 = q_wg + sg * 8;
+    if (wht6) {
+        if (tid < 32) levels[tid] = wht6_levels[tid];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
 
     short8 q_reg[8];
     #pragma unroll
@@ -954,32 +940,37 @@ SG16 kernel void xmx_paged_wht4_flash_attn_relpos_sg16(
     int d_base = qtr * 32;       // 0, 32, 64, 96
 
     for (int k0 = 0; k0 < k_end; k0 += 16) {
-        int gk = k0 + k_l;
-        if (gk < k_end) {
-            int page = gk / tokens_per_page;
-            int slot = gk - page * tokens_per_page;
-            global const uchar* tok = (global const uchar*)pages[page] + (ulong)slot * 1056ul;
-            uint4 kw4 = ((global const uint4*)(tok + (ulong)kh * 64ul))[qtr];
-            uint4 vw4 = ((global const uint4*)(tok + 512ul + (ulong)kh * 64ul))[qtr];
-            float ks = (float)as_half(((global const ushort*)(tok + 1024ul))[kh]);
-            float vs = (float)as_half(((global const ushort*)(tok + 1040ul))[kh]);
-            uint kw[4] = { kw4.x, kw4.y, kw4.z, kw4.w };
-            uint vw[4] = { vw4.x, vw4.y, vw4.z, vw4.w };
-            #pragma unroll
-            for (int wi = 0; wi < 4; ++wi) {
-                uint ku = kw[wi], vu = vw[wi];
-                int dc = d_base + wi * 8;
+        if (!wht6 || tid < 64) {
+            int gk = k0 + k_l;
+            if (gk < k_end) {
+                int page = gk / tokens_per_page;
+                int slot = gk - page * tokens_per_page;
+                global const uchar* tok = (global const uchar*)pages[page] + (ulong)slot * (wht6 ? WHT6_TOKEN_BYTES : 1056ul);
+                uint4 kw4 = ((global const uint4*)(tok + head_offset))[qtr];
+                uint4 vw4 = ((global const uint4*)(tok + value_offset + head_offset))[qtr];
+                float ks = (float)as_half(((global const ushort*)(tok + (wht6 ? WHT6_K_SCALE_OFFSET : 1024ul)))[kh]);
+                float vs = (float)as_half(((global const ushort*)(tok + (wht6 ? WHT6_V_SCALE_OFFSET : 1040ul)))[kh]);
+                uint kw[4] = { kw4.x, kw4.y, kw4.z, kw4.w };
+                uint vw[4] = { vw4.x, vw4.y, vw4.z, vw4.w };
+                ushort4 khi4 = wht6 ? ((global const ushort4*)(tok + head_offset + 64ul))[qtr] : (ushort4)(0);
+                ushort4 vhi4 = wht6 ? ((global const ushort4*)(tok + value_offset + head_offset + 64ul))[qtr] : (ushort4)(0);
                 #pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    K_slm[k_l][dc + c] = as_short((half)((float)((int)((ku >> (c * 4)) & 0xFu) - 8) * ks));
-                    V_slm[k_l][dc + c] = as_short((half)((float)((int)((vu >> (c * 4)) & 0xFu) - 8) * vs));
+                for (int wi = 0; wi < 4; ++wi) {
+                    uint ku = kw[wi], vu = vw[wi];
+                    uint khi = khi4[wi], vhi = vhi4[wi];
+                    int dc = d_base + wi * 8;
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        K_slm[k_l][dc + c] = as_short((half)((wht6 ? wht6_unpack_local(ku, khi, c, levels) : (float)((int)((ku >> (c * 4)) & 0xFu) - 8)) * ks));
+                        V_slm[k_l][dc + c] = as_short((half)((wht6 ? wht6_unpack_local(vu, vhi, c, levels) : (float)((int)((vu >> (c * 4)) & 0xFu) - 8)) * vs));
+                    }
                 }
-            }
-        } else {
-            #pragma unroll
-            for (int u = 0; u < 32; ++u) {
-                K_slm[k_l][d_base + u] = 0;
-                V_slm[k_l][d_base + u] = 0;
+            } else {
+                #pragma unroll
+                for (int u = 0; u < 32; ++u) {
+                    K_slm[k_l][d_base + u] = 0;
+                    V_slm[k_l][d_base + u] = 0;
+                }
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -1066,6 +1057,41 @@ SG16 kernel void xmx_paged_wht4_flash_attn_relpos_sg16(
             out_f32[idx] = unrot / (1.0f + exp(-gate_f32[idx]));
         }
     }
+}
+
+SG16 kernel void xmx_paged_wht4_flash_attn_relpos_sg16(
+    global const half* Q_f16,
+    global const float* R_f32,
+    global const float* rel_pad,
+    global const float* sinks_f32,
+    global const float* gate_f32,
+    global const ulong* pages,
+    int tokens_per_page,
+    global float* out_f32,
+    int M, int K_len, int pos0, int global_idx, int rel_extent)
+{
+    local short K_slm[16][130] __attribute__((aligned(4)));
+    local short V_slm[16][130];
+    xmx_paged_wht_flash_attn_relpos(Q_f16, R_f32, rel_pad, sinks_f32, gate_f32, pages, tokens_per_page,
+        out_f32, M, K_len, pos0, global_idx, rel_extent, false, K_slm, V_slm, 0);
+}
+
+SG16 kernel void xmx_paged_wht6_flash_attn_relpos_sg16(
+    global const half* Q_f16,
+    global const float* R_f32,
+    global const float* rel_pad,
+    global const float* sinks_f32,
+    global const float* gate_f32,
+    global const ulong* pages,
+    int tokens_per_page,
+    global float* out_f32,
+    int M, int K_len, int pos0, int global_idx, int rel_extent)
+{
+    local short K_slm[16][130] __attribute__((aligned(4)));
+    local short V_slm[16][130];
+    local float levels[32];
+    xmx_paged_wht_flash_attn_relpos(Q_f16, R_f32, rel_pad, sinks_f32, gate_f32, pages, tokens_per_page,
+        out_f32, M, K_len, pos0, global_idx, rel_extent, true, K_slm, V_slm, levels);
 }
 
 // ============================================================================
