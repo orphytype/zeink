@@ -24,12 +24,12 @@ IQ2_S, Windows, ReleaseFast. Decode medians are from three samples at T=0.7 with
 
 ### Flagship: `Inkling-2-Mini-IQ2S-AntiLoop-v3.zeink`
 
-Built by splicing only the official AntiLoop v3 adapter (1.0x) into the 120 attention tensors of `Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink`: `mean_rel_delta = 0.1685%`, `max = 0.2776%`, and every byte outside the spliced ranges (all 48 packed MoE expert tensors, routers, embeddings, LM head, ShortConv4, norms, metadata) is bit-for-bit identical. Under the 8,800 MiB cap it loads with `Tier1 = 5,086 MiB`, `ONCE = 8/12`, 100 free Elastic pages (12 per Global layer -> ~128,388 zero-spill WHT-KV6 tokens) and a resident LM head; the KV reserve is satisfied before optional experts, so ONCE stays at 8/12 rather than evicting 128K KV.
+Built by splicing only the official AntiLoop v3 adapter (1.0x) into the 120 attention tensors of `Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink`: `mean_rel_delta = 0.1685%`, `max = 0.2776%`, and every byte outside the spliced ranges (all 48 packed MoE expert tensors, routers, embeddings, LM head, ShortConv4, norms, metadata) is bit-for-bit identical. Under the 8,800 MiB cap it loads with `Tier1 = 5,086 MiB` and a resident LM head. ONCE experts are packed eagerly into every free Elastic page (`ONCE = 12/12`, `cold = 0` at startup) and KV demotes one ONCE layer at a time inside `ensureGlobalKvCapacity` as context actually grows, instead of reserving 96 pages up front: 16K decode runs at `ONCE = 12/12` (50.6 / 77.4 tok/s think / code vs 33.5 / 64.0 at 8/12), 40K at `11/12`, and 128K demotes to `7/12` with `host_kv_pages = 0` at the same 8,793.7 MiB allocation.
 
 | Depth | Prefill tok/s | Decode tok/s (think / code) |
 | ---: | ---: | ---: |
-| 16,384 | 612 | 33.5 / 64.0 |
-| 40,960 | 611 | - |
+| 16,384 | 612 | 50.6 / 77.4 |
+| 40,960 | 611 | 41.5 / 71.2 |
 | 65,536 | 503 | - |
 
 The IQ2_S attention mix (IQ4_XS, Q4_K, Q5_K, Q6_K) keeps the dense GEMMs on DP4A, so prefill is below the XMX path of the Ora model; the MoE buckets are unchanged (`moe_gu` 2.98 ms, `moe_dn` 2.22 ms at M=1, 16K).

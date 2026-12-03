@@ -1635,10 +1635,16 @@ pub const Engine = struct {
     }
 
     fn claimGlobalKvPage(self: *Engine, tag: u32) ?usize {
-        // Take any genuinely free page (ONCE layers are never evicted for KV).
-        // The dynamic window limits how many VRAM pages KV owns; hot experts
-        // are cleared before prefill, so they cannot conflict with these pages.
-        return self.model.acquireFreeElasticPage(.global_kv, tag, 0, @max(self.model.kv_reserved_pages, self.kvDevicePageLimit()));
+        // Take any genuinely free page first. When ONCE experts were placed
+        // eagerly into the KV reserve (ONCE 11/12 or 12/12 at low context),
+        // demote one ONCE layer at a time as KV actually grows. The 8,800 MiB
+        // cap is untouched: demotion only moves pages between owners.
+        const limit = @max(self.model.kv_reserved_pages, self.kvDevicePageLimit());
+        if (self.model.acquireFreeElasticPage(.global_kv, tag, 0, limit)) |p| return p;
+        while (self.model.evictOneOnceLayerForElastic()) {
+            if (self.model.acquireFreeElasticPage(.global_kv, tag, 0, limit)) |p| return p;
+        }
+        return null;
     }
 
     fn recycleGlobalKvPage(self: *Engine, g: usize, new_page: usize, tag: u32) !?usize {

@@ -213,6 +213,9 @@ pub const Model = struct {
     elastic_pages_total: usize = 0,
     tier1_vram_mib: f64 = 0.0,
     once_resident_count: usize = 0,
+    /// Lowest Elastic page index a ONCE layer may occupy. 0 lets ONCE use the
+    /// KV reserve too; KV demotes ONCE layers on demand instead of reserving.
+    once_pack_floor: usize = 0,
     kv_reserved_pages: usize = 0,
     once_vram_gen: u64 = 1,
     once_page_end: [mp.ELASTIC_PAGE_COUNT]usize = @splat(0),
@@ -657,7 +660,7 @@ pub const Model = struct {
         const gu_aligned = std.mem.alignForward(usize, lw.gu_total_bytes, 64);
         const bytes = gu_aligned + lw.dn_total_bytes;
         const page_bytes = mp.ELASTIC_PAGE_BYTES;
-        for (self.kv_reserved_pages..self.elastic_pages_total) |start| {
+        for (self.once_pack_floor..self.elastic_pages_total) |start| {
             const page = &self.pool.pages[start];
             const offset = switch (page.owner) {
                 .free => 0,
