@@ -444,7 +444,10 @@ pub const ZeDriver = struct {
     pub fn allocDevice(self: *ZeDriver, bytes: usize, alignment: usize) ![*]u8 {
         const desc: ZeDeviceMemAllocDesc = .{};
         var ptr: ?*anyopaque = null;
-        try checkZe(self.f.zeMemAllocDevice(self.context, &desc, bytes, alignment, self.device, &ptr));
+        checkZe(self.f.zeMemAllocDevice(self.context, &desc, bytes, alignment, self.device, &ptr)) catch |err| {
+            std.debug.print("[ze_driver] allocDevice failed: {d} bytes ({d:.1} MiB) align={d}\n", .{ bytes, @as(f64, @floatFromInt(bytes)) / (1024 * 1024), alignment });
+            return err;
+        };
         return @ptrCast(ptr orelse return error.OutOfDeviceMemory);
     }
 
@@ -455,7 +458,10 @@ pub const ZeDriver = struct {
     pub fn allocHost(self: *ZeDriver, bytes: usize, alignment: usize) ![*]u8 {
         const desc: ZeHostMemAllocDesc = .{};
         var ptr: ?*anyopaque = null;
-        try checkZe(self.f.zeMemAllocHost(self.context, &desc, bytes, alignment, &ptr));
+        checkZe(self.f.zeMemAllocHost(self.context, &desc, bytes, alignment, &ptr)) catch |err| {
+            std.debug.print("[ze_driver] allocHost failed: {d} bytes ({d:.1} MiB) align={d}\n", .{ bytes, @as(f64, @floatFromInt(bytes)) / (1024 * 1024), alignment });
+            return err;
+        };
         return @ptrCast(ptr orelse return error.OutOfHostMemory);
     }
 

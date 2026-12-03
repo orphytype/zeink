@@ -22,6 +22,16 @@ IQ2_S, Windows, ReleaseFast. Decode medians are from three samples at T=0.7 with
 | 4,096-token prefill, packed IQ2_S | 850.3 tok/s |
 | Uncached 240K prefill, IQ2_S | 225.8 tok/s |
 
+Prefill chunk width (`MAX_PREFILL_M`) went from 1,024 to 2,048 rows after a measured audit put MoE at 48% of prefill wall time and dense `dequant_mat_to_f16` + QKV/Wo at 16% (`zeink bench --profile`):
+
+| Prefill depth (`zeink bench --depth N`) | 1,024-row chunks | 2,048-row chunks |
+|---|---:|---:|
+| 16,384 | 609 tok/s | 803 tok/s |
+| 40,960 | 540 tok/s | 674 tok/s |
+| 65,536 | 553 tok/s | 591 tok/s |
+
+Widening the chunk halves the number of weight passes per prompt and the cold-expert staging rounds. It needed two exactness fixes: `StepState.positions/tok_ids` (plus the matching `StepState` in `kernels_light.cl`) now cover `MAX_PREFILL_M` rows, and the SWA ring write copies only the newest `SWA_SLOTS` tokens of a chunk instead of wrapping the 1,036-slot ring twice. `zeink check all` stays bit-exact at `0.000e0` on both `IQ2S-AntiLoop-Opus` and `Ora-AntiLoop-v3`.
+
 The 240K run kept all 12 ONCE layers in GDDR6 within a 9,400 MiB allocation cap. It recorded zero unstaged KV pages. Zeink stages spilled FP8 KV from host USM before attention. Working-set trimming brought the process working set to roughly 3.3 GB in resident-model measurements. The allocation cap tracks Zeink's VRAM pool.
 
 ## Quickstart
@@ -177,7 +187,7 @@ Four checks pin the behavior:
 | `zeink run -p "<prompt>"` | One-shot CLI generation (`--max-tokens`, `--temperature`) |
 | `zeink pack <in.gguf> [out.zeink]` | Pack GGUF into 64B-aligned `.zeink` |
 | `zeink check [all\|spec\|prefix\|needle\|fidelity\|vision]` | Run GPU qualification / fidelity / BF16 vision suites |
-| `zeink bench [--depth N] [--decode]` | Measure verify latency buckets or decode tok/s |
+| `zeink bench [--depth N] [--decode] [--profile]` | Measure verify latency buckets, decode tok/s, or prefill stage breakdown |
 | `--model <path>` | Load a `.zeink` or `.gguf` model (auto: `AntiLoop-v3` -> `Ora-2.6bpw` -> `IQ2_S`) |
 | `--draft <path\|none>` | Select or disable the DFlash 2 drafter |
 | `--mmproj <path\|none>` | Select or disable the vision projector (auto: `BF16` -> `F16` -> `Q8_0`) |

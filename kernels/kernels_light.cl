@@ -11,6 +11,7 @@
 #define INK_DREL 16
 #define INK_RMS_EPS 1e-6f
 #define INK_VERIFY_MAX_ROWS 12
+#define INK_ST_MAX 2048 // must equal engine.MAX_PREFILL_M (StepState.positions/tok_ids)
 #define INK_SWA_SLOTS (1024 + INK_VERIFY_MAX_ROWS)
 #define SG16 __attribute__((intel_reqd_sub_group_size(16)))
 
@@ -21,8 +22,8 @@ typedef struct {
     int save_ring;
     int record_draft;
     int loopcd_active;
-    int positions[1024];
-    int tok_ids[1024];
+    int positions[INK_ST_MAX];
+    int tok_ids[INK_ST_MAX];
     ulong kv_page_ptrs[8][64];
     int kv_tokens_per_page;
     int tree_active;

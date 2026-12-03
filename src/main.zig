@@ -101,6 +101,7 @@ pub fn main(init: std.process.Init) !void {
     var temperature: f32 = 0.0;
     var depth_opt: ?usize = null;
     var bench_decode: bool = false;
+    var bench_profile: bool = false;
     var dense_kv = false;
     var check_kind: CheckKind = .all;
     var prompt_arg: []const u8 = "Explain why Intel Xe2 sub-group size 16 matters for DP4A inference in 2 sentences.";
@@ -212,6 +213,8 @@ pub fn main(init: std.process.Init) !void {
             depth_opt = d;
         } else if (std.mem.eql(u8, a, "--decode")) {
             bench_decode = true;
+        } else if (std.mem.eql(u8, a, "--profile")) {
+            bench_profile = true;
         } else if (std.mem.eql(u8, a, "--no-adaptive")) {
             adaptive_verify = false;
         } else if (std.mem.eql(u8, a, "--render-chat")) {
@@ -392,7 +395,9 @@ pub fn main(init: std.process.Init) !void {
             .vision => try runVisionCheck(alloc, io, &drv, &pool, &model, &engine, &spec_eng, &tokenizer, mmproj_path),
         },
         .bench => {
-            if (bench_decode) {
+            if (bench_profile) {
+                try engine.profilePrefill4096(io, false);
+            } else if (bench_decode) {
                 try benchDecode(alloc, io, &engine, &spec_eng, &tokenizer, if (temperature > 0) temperature else 0.7, depth_opt orelse 2048);
             } else {
                 try profileVerify(alloc, io, &engine, &spec_eng, false, depth_opt orelse 16384);

@@ -8,7 +8,7 @@ const qc = @import("quant_cpu.zig");
 
 pub const MAX_DECODE_M: usize = mdl.VERIFY_MAX_ROWS;
 const MAX_TREE_M: usize = mdl.DFLASH_BLOCK;
-pub const MAX_PREFILL_M: usize = 1024;
+pub const MAX_PREFILL_M: usize = 2048;
 const decode_attention_parts: u32 = 64; // 64 splits keep all 20 Xe-cores fed at 32K/64K
 const decode_partials_bytes = MAX_DECODE_M * mdl.NH * decode_attention_parts * (mdl.HD + 2) * @sizeOf(f32);
 const SWA_SLOTS: usize = mdl.SWA_WIN + MAX_DECODE_M; // INK_SWA_SLOTS in kernels_light.cl
@@ -55,7 +55,7 @@ fn swaParts(kv_len: usize) u32 {
 fn xmxKvCapacity(batch_capacity: usize) usize {
     // The attention and MoE scratch lifetimes do not overlap. On full-size
     // chunks, the extra KV rows fit inside the existing MoE scratch footprint.
-    if (batch_capacity == MAX_PREFILL_M) return 16384;
+    if (batch_capacity >= 1024) return 16384;
     return if (batch_capacity >= 512) 8192 else 2048;
 }
 
@@ -66,8 +66,8 @@ pub const StepState = extern struct {
     save_ring: i32 = 0,
     record_draft: i32 = 0,
     loopcd_active: i32 = 0,
-    positions: [1024]i32 = @splat(0),
-    tok_ids: [1024]i32 = @splat(0),
+    positions: [MAX_PREFILL_M]i32 = @splat(0),
+    tok_ids: [MAX_PREFILL_M]i32 = @splat(0),
     kv_page_ptrs: [8][64]u64 = @splat(@splat(0)),
     kv_tokens_per_page: i32 = @intCast(KV_TOKENS_PER_PAGE),
     tree_active: i32 = 0,
@@ -3011,11 +3011,15 @@ pub const Engine = struct {
         }
 
         if (stage_swa) {
+            // The ring keeps only the newest SWA_SLOTS tokens: for chunks wider
+            // than the ring (M > 1036) copy just the tail, never wrap twice.
             const ring = swa_ring.?;
-            const start = pos0 % SWA_SLOTS;
-            const first = @min(m, SWA_SLOTS - start);
-            try self.d2d(cl, ring + start * SWA_KV_TOK_BYTES, self.staged_swa_kv, first * SWA_KV_TOK_BYTES);
-            if (first < m) try self.d2d(cl, ring, self.staged_swa_kv + first * SWA_KV_TOK_BYTES, (m - first) * SWA_KV_TOK_BYTES);
+            const n = @min(m, SWA_SLOTS);
+            const src = m - n;
+            const start = (pos0 + src) % SWA_SLOTS;
+            const first = @min(n, SWA_SLOTS - start);
+            try self.d2d(cl, ring + start * SWA_KV_TOK_BYTES, self.staged_swa_kv + src * SWA_KV_TOK_BYTES, first * SWA_KV_TOK_BYTES);
+            if (first < n) try self.d2d(cl, ring, self.staged_swa_kv + (src + first) * SWA_KV_TOK_BYTES, (n - first) * SWA_KV_TOK_BYTES);
         }
 
         try self.verifyMark(cl, if (lw.is_swa) .swa_attention else .global_attention);
