@@ -32,7 +32,8 @@ Download the main model. The drafter and projector are optional.
 
 | Role | Filename and source |
 |---|---|
-| Main (Primary) | `Inkling-2-Mini-Ora-2.6bpw.zeink` (auto-preferred; falls back to `Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink`) |
+| Main (Primary) | `Inkling-2-Mini-Ora-AntiLoop-v3.zeink` (auto-preferred; falls back to `Inkling-2-Mini-Ora-2.6bpw.zeink`, then `Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink`) |
+| Main (Base) | `Inkling-2-Mini-Ora-2.6bpw.zeink` |
 | Main (IQ2_S) | [Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/blob/main/Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf) |
 | DFlash 2 | [Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf](https://huggingface.co/maternion/Inkling-2-Mini-DFlash2-GGUF/blob/main/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf) |
 | Vision (Lossless BF16) | [mmproj-Inkling-2-Mini-BF16.gguf](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/blob/main/mmproj-Inkling-2-Mini-BF16.gguf) (auto-preferred; falls back to `F16` / `Q8_0`) |
@@ -45,6 +46,12 @@ zig build -Doptimize=ReleaseFast
 .\Start-Zeink.ps1
 ```
 
+To rebuild the AntiLoop-v3 model from the base and the official adapter (the 120 attention tensors are re-quantized with llama.cpp to their exact original GGML types; every other byte stays identical):
+
+```powershell
+python tools\splice_antiloop_lora.py --input ..\Inkling-2-Mini-Ora-2.6bpw.zeink --output ..\Inkling-2-Mini-Ora-AntiLoop-v3.zeink
+```
+
 The packer requires a new output filename. For an upgrade, pack to a new file and replace the old `.zeink` after the command succeeds. The launcher prefers the packed `.zeink` sibling when present.
 
 ### Launcher
@@ -54,7 +61,8 @@ The packer requires a new output filename. For an upgrade, pack to a new file an
 | Switch | Effect |
 |---|---|
 | `-Mode <mode>` | `Serve` (default: Exact + WHT-KV6), `Debug` (`--debug` + `logs\zeink-debug.log`), `Turbo` (`--turbo`), `Exact`, `Check`, `Bench`, `Pack` |
-| `-Model <spec>` | `Ora` (default), `Iq2s`, or explicit `.zeink` / `.gguf` path |
+| `-Model <spec>` | `AntiLoop` (default), `Ora`, `Iq2s`, or explicit `.zeink` / `.gguf` path |
+| `-AntiLoop` / `-Ora` | Shortcuts for `-Model AntiLoop` / `-Model Ora` |
 | `-KvMode <mode>` | `Auto` (`Kv6` in Serve/Debug/Exact, `Kv4` in Turbo), `Kv8`, `Kv6`, or `Kv4` |
 | `-DenseKv` | Scan dense WHT KV at every depth |
 | `-ThinkScale <f>` | Override L17-Coda thinking steering scale (`0.0` default; `5.0` in `-Mode Turbo`) |
@@ -136,6 +144,8 @@ All depths keep `host_kv_pages=0`, ONCE at 8/12 or better, and draft latency at 
 - `tokenizer.chat_template` is loaded verbatim from the `.zeink` / `.gguf` metadata at startup; raw incoming HTTP JSON goes straight into `nlohmann::json` + official `llama.cpp` Jinja (with `developer -> system`, content parts, `tool_calls[].function.arguments` JSON canonicalization, and `tool_call_id` name lookup).
 - Assistant generation uses Inkling-2's native empty generation prompt (the model opens `<|message_model|>...` itself, keeping multi-turn prefixes monotonic even when client harnesses strip `reasoning_content`), and streams exact OpenAI SSE deltas (`reasoning_content`, `content`, `tool_calls` diffs, `finish_reason`) via `common_chat_msg_diff::compute_diffs`.
 - **Strict 4-slot `PromptSnapshotRing` (`src/server.zig`, `src/engine.zig`):** `prefillPrompt` never reuses `matched > 0` unless either (A) live GPU state is valid and `matched == engine.cur_seq_len` (pure append, zero rewind), or (B) an exact in-memory `PromptStateSnapshot` (192 `ShortConv4` histories, 40 `SWA (1024)` rings, `DFlash 2` KV + bounds) captured at exact `snap.seq_len == matched` is restored (invalidating any snapshot deeper than `matched`). Client aborts invalidate `live_valid` without touching clean snapshots. SWA XMX Flash Attention aligns `k_begin`/`k_start` to global 16-key boundaries so cached prefix resumes are `0.000e0` bit-identical at arbitrary token offsets.
+- `thinking.budget_tokens` is honored as a hard cap on `<|content_thinking|>` tokens: when the budget is exhausted the engine emits the canonical `<|end_message|>` tag, so thinking can never consume the tokens a client reserved for a tool call or answer.
+- Every completion logs its exact stop reason: `stop=eos`, `tool_calls`, `max_tokens(req=X)`, `ctx_limit` (context window, not the client limit, capped the request), or `loop_guard`. A loop-guard stop that repeats a complete valid tool call is still returned as `finish_reason=tool_calls`, not `length`.
 - `RAD-1` history drafting has been removed completely; speculative decoding uses only mathematically lossless `DFlash 2` + exact Leviathan rejection sampling.
 - `loopcd_rescore_sg16` bypasses rescoring whenever any special control token (`>= 200000`) is plausible (`p_rel >= beta`), so structural chat/tool transitions are never distorted.
 
@@ -155,7 +165,7 @@ Four checks pin the behavior:
 | `zeink pack <in.gguf> [out.zeink]` | Pack GGUF into 64B-aligned `.zeink` |
 | `zeink check [all\|spec\|prefix\|needle\|fidelity\|vision]` | Run GPU qualification / fidelity / BF16 vision suites |
 | `zeink bench [--depth N] [--decode]` | Measure verify latency buckets or decode tok/s |
-| `--model <path>` | Load a `.zeink` or `.gguf` model (auto: `Ora-2.6bpw` -> `IQ2_S`) |
+| `--model <path>` | Load a `.zeink` or `.gguf` model (auto: `AntiLoop-v3` -> `Ora-2.6bpw` -> `IQ2_S`) |
 | `--draft <path\|none>` | Select or disable the DFlash 2 drafter |
 | `--mmproj <path\|none>` | Select or disable the vision projector (auto: `BF16` -> `F16` -> `Q8_0`) |
 | `--host <addr>`, `--port <n>`, `--ctx <n>` | Configure HTTP listener and context limit (default `190000`) |

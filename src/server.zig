@@ -1035,6 +1035,7 @@ pub const HttpServer = struct {
         var text_block_tokens: usize = 0;
         var tool_block_tokens: usize = 0;
         var aborted_tool_loop = false;
+        var aborted_text_loop = false;
         var thinking_drafted: u64 = 0;
         var thinking_accepted: u64 = 0;
         self.spec_eng.resetStats();
@@ -1050,10 +1051,29 @@ pub const HttpServer = struct {
             try progress.poll();
             var emitted: [eng.MAX_DECODE_M]i32 = undefined;
             const limit = max_tokens - gen_count.*;
+            const force_leave_thinking = phase == .thinking and options.thinking_budget != null and
+                thinking_tokens >= options.thinking_budget.?;
             const n = if (first_sample) first: {
                 first_sample = false;
                 emitted[0] = next_tok;
                 break :first 1;
+            } else if (force_leave_thinking) leave: {
+                // The client asked for a hard thinking budget and it is exhausted.  Advance the
+                // KV cache by the pending token (limit=1 takes the plain M=1 path), throw the
+                // model's sample away, and emit the canonical end-of-thinking tag instead, so
+                // thinking can never eat the tokens reserved for the tool call / answer.
+                decode_mutated = true;
+                valid_prefix = false;
+                const pos = history.items.len - 1;
+                var step_opts = decode_opts;
+                step_opts.in_thinking = true;
+                const constraints: spec.SpecEngine.SamplingConstraints = .{ .boundaries = &leave_thinking };
+                _ = self.spec_eng.stepSpeculative(next_tok, pos, step_opts, options.temperature, options.top_p, options.top_k, rng, 1, constraints, &emitted) catch |err|
+                    return self.inferenceError(req, progress.writer, err);
+                emitted[0] = self.tokenizer.end_message_id;
+                valid_prefix = true;
+                verify_pos = pos;
+                break :leave 1;
             } else step: {
                 decode_mutated = true;
                 valid_prefix = false;
@@ -1141,6 +1161,7 @@ pub const HttpServer = struct {
                     .text, .idle => {
                         text_block_tokens += 1;
                         if (hasRepetitionLoop(history.items, text_block_tokens, false)) {
+                            aborted_text_loop = true;
                             std.debug.print("\n[zeink] caught repetitive text loop at {d} tok — stopping cleanly!\n", .{gen_count.*});
                             break :generation;
                         }
@@ -1171,7 +1192,7 @@ pub const HttpServer = struct {
 
         const n_tools = chat_stream.finalToolCount();
         var valid_tool_count: usize = 0;
-        var has_incomplete_tool = aborted_tool_loop;
+        var invalid_tool_call = false;
         for (0..n_tools) |ti| {
             const tv = chat_stream.finalToolGet(ti);
             const args_ok = isValidJsonObject(alloc, tv.arguments);
@@ -1179,10 +1200,13 @@ pub const HttpServer = struct {
                 valid_tool_count += 1;
                 std.debug.print("[zeink] tool_call[{d}]: {s}({s})\n", .{ ti, tv.name, tv.arguments });
             } else {
-                has_incomplete_tool = true;
+                invalid_tool_call = true;
                 std.debug.print("[zeink] dropped incomplete/invalid tool_call[{d}]: {s} ({d} B truncated JSON)\n", .{ ti, tv.name, tv.arguments.len });
             }
         }
+        // A loop-guard stop only means "truncated" if it actually cut a tool call: a repeated
+        // but complete JSON tool call must still be returned as tool_calls, not as length.
+        const has_incomplete_tool = invalid_tool_call or (aborted_tool_loop and n_tools == 0);
 
         progress.stopConsole();
         {
@@ -1208,9 +1232,30 @@ pub const HttpServer = struct {
             }
         }
 
-        const finish: []const u8 = if (valid_tool_count > 0 and !has_incomplete_tool)
+        // Exact stop reason (also logged): eos | tool_calls | max_tokens(req=X) | ctx_limit | loop_guard.
+        const truncated_by_limit = !hit_stop and !aborted_tool_loop and !aborted_text_loop and gen_count.* >= max_tokens;
+        const ctx_capped = options.max_tokens > hard_ctx_rem;
+        const stop_kind: []const u8 = if (valid_tool_count > 0 and !has_incomplete_tool)
             "tool_calls"
-        else if (has_incomplete_tool or (!hit_stop and gen_count.* >= max_tokens))
+        else if (aborted_tool_loop or aborted_text_loop)
+            "loop_guard"
+        else if (truncated_by_limit)
+            (if (ctx_capped) "ctx_limit" else "max_tokens")
+        else if (hit_stop)
+            "eos"
+        else
+            "stop";
+        var stop_buf: [64]u8 = undefined;
+        const stop_desc = if (std.mem.eql(u8, stop_kind, "max_tokens"))
+            try std.fmt.bufPrint(&stop_buf, "max_tokens(req={d})", .{options.max_tokens})
+        else
+            stop_kind;
+        std.debug.print("[zeink] stop={s} gen={d}/{d} ctx_rem={d} text_loop={} tool_loop={}\n", .{
+            stop_desc, gen_count.*, max_tokens, hard_ctx_rem, aborted_text_loop, aborted_tool_loop,
+        });
+        const finish: []const u8 = if (std.mem.eql(u8, stop_kind, "tool_calls"))
+            "tool_calls"
+        else if (has_incomplete_tool or std.mem.eql(u8, stop_kind, "max_tokens") or std.mem.eql(u8, stop_kind, "ctx_limit"))
             "length"
         else
             "stop";

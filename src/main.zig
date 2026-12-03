@@ -13,6 +13,7 @@ const img = @import("image.zig");
 const chat = @import("chat.zig");
 const srv = @import("server.zig");
 
+const ANTILOOP_MODEL_FILE = "Inkling-2-Mini-Ora-AntiLoop-v3.gguf";
 const ORA_MODEL_FILE = "Inkling-2-Mini-Ora-2.6bpw.gguf";
 const IQ2S_MODEL_FILE = "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf";
 const DFLASH_FILE = "Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf";
@@ -32,7 +33,7 @@ const HELP_TEXT =
     \\  zeink bench [--depth N] [--decode]                 Run GPU verify profiler or decode bench
     \\
     \\Options:
-    \\  --model <path>        Model .zeink or .gguf (auto: Ora-2.6bpw -> IQ2_S)
+    \\  --model <path>        Model .zeink or .gguf (auto: AntiLoop-v3 -> Ora-2.6bpw -> IQ2_S)
     \\  --draft <path|none>   DFlash 2 drafter GGUF, or 'none' to disable
     \\  --mmproj <path|none>  Vision projector GGUF (auto: BF16 -> F16 -> Q8_0), or 'none'
     \\  --host <ip>           Bind address for serve (default: 127.0.0.1)
@@ -72,7 +73,10 @@ pub fn main(init: std.process.Init) !void {
     const paths = config.Paths.fromEnv(init.environ_map);
     const arena = init.arena.allocator();
 
-    var default_model = try paths.find(io, arena, ORA_MODEL_FILE, true);
+    var default_model = try paths.find(io, arena, ANTILOOP_MODEL_FILE, true);
+    if (!config.exists(io, default_model)) {
+        default_model = try paths.find(io, arena, ORA_MODEL_FILE, true);
+    }
     if (!config.exists(io, default_model)) {
         default_model = try paths.find(io, arena, IQ2S_MODEL_FILE, true);
     }

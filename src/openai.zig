@@ -14,6 +14,8 @@ pub const ChatOptions = struct {
     stream: bool = false,
     include_usage: bool = false,
     parallel_tools: bool = true,
+    /// Hard cap on <|content_thinking|> tokens (OpenAI-style `thinking.budget_tokens`).
+    thinking_budget: ?usize = null,
     seed: ?u64 = null,
     /// Emit `reasoning` instead of the default `reasoning_content` field.
     reasoning_alias: bool = false,
@@ -37,6 +39,17 @@ pub const ChatOptions = struct {
             if (v != .null) {
                 if (v != .integer or v.integer <= 0) return error.InvalidTokenLimit;
                 options.max_tokens = @intCast(v.integer);
+            }
+        }
+        if (obj.get("thinking")) |v| {
+            if (v != .null) {
+                if (v != .object) return error.InvalidThinking;
+                if (v.object.get("budget_tokens")) |b| {
+                    if (b != .null) {
+                        if (b != .integer or b.integer < 0) return error.InvalidThinkingBudget;
+                        options.thinking_budget = @intCast(b.integer);
+                    }
+                }
             }
         }
         options.stream = try boolean(obj.get("stream"), false);
@@ -246,6 +259,28 @@ test "stop strings are withheld until a split match is resolved" {
     const mismatch = scanStops("abc</step>", 7, stops);
     try std.testing.expectEqual(@as(usize, 10), mismatch.end);
     try std.testing.expect(!mismatch.stopped);
+}
+
+test "ChatOptions parses thinking.budget_tokens (and rejects invalid budgets)" {
+    const alloc = std.testing.allocator;
+    var stops: [4][]const u8 = undefined;
+    {
+        const raw =
+            \\{"messages":[{"role":"user","content":"hi"}],"thinking":{"budget_tokens":256}}
+        ;
+        var parsed = try std.json.parseFromSlice(Value, alloc, raw, .{});
+        defer parsed.deinit();
+        const opts = try ChatOptions.parse(parsed.value, &stops);
+        try std.testing.expectEqual(@as(?usize, 256), opts.thinking_budget);
+    }
+    {
+        const raw =
+            \\{"messages":[{"role":"user","content":"hi"}],"thinking":{"budget_tokens":-1}}
+        ;
+        var parsed = try std.json.parseFromSlice(Value, alloc, raw, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidThinkingBudget, ChatOptions.parse(parsed.value, &stops));
+    }
 }
 
 test "ChatOptions preserves native sampling defaults and accepts sanitized penalties" {
