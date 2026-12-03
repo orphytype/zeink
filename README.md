@@ -98,15 +98,17 @@ The launcher exports `NEOReadDebugKeys=1`, `OverrideMaxMemAllocSize=4294967295`,
 
 ### WHT-KV6 Benchmarks on Arc B580
 
-Ora-2.6bpw with DFlash 2, ReleaseFast, a 10,000 MiB cap, and 192 generated tokens per case. Each cell lists the thinking and code workloads in that order.
+Ora-2.6bpw with DFlash 2, ReleaseFast, and 192 generated tokens per case. Each cell lists the thinking and code workloads in that order.
 
-| Prompt tokens | Prefill tok/s | Decode tok/s | Draft ms | Verify ms |
-| ---: | ---: | ---: | ---: | ---: |
-| 40,960 | 630.8 / 625.9 | 35.8 / 40.6 | 7.70 / 29.77 | 73.72 / 101.50 |
-| 65,536 | 553.4 / 551.4 | 18.3 / 32.2 | 31.35 / 30.88 | 122.04 / 133.26 |
-| 128,000 | 415.3 / 375.2 | 10.6 / 12.2 | 30.12 / 33.02 | 289.48 / 348.03 |
+| Prompt tokens | Cap MiB | Prefill tok/s | Decode tok/s | Draft ms | Verify ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 40,960 | 10,000 | 630.8 / 625.9 | 35.8 / 40.6 | 7.70 / 29.77 | 73.72 / 101.50 |
+| 65,536 | 10,000 | 553.4 / 551.4 | 18.3 / 32.2 | 31.35 / 30.88 | 122.04 / 133.26 |
+| 65,536 | 9,400 | 547.5 / 554.9 | 21.7 / 50.4 | 25.66 / 8.42 | 108.72 / 105.65 |
+| 128,000 | 10,000 | 415.3 / 375.2 | 10.6 / 12.2 | 30.12 / 33.02 | 289.48 / 348.03 |
+| 128,000 | 9,955 | 409.4 / 354.9 | 7.3 / 20.4 | 46.53 / 34.53 | 264.88 / 210.52 |
 
-Every case reported ONCE 12/12 and zero Host-USM KV pages. The isolated LM head took about 1 ms in the fast runs and 25–31 ms under memory pressure. The default cap is 9,400 MiB because the 10,000 MiB allocation did not keep long-context draft latency in the 7–8 ms range.
+Every case reported ONCE 12/12 and zero Host-USM KV pages. The isolated LM head took about 1 ms in the fast runs and 24–31 ms under memory pressure. The default cap is 9,400 MiB. Both caps tested at 128,000 tokens missed the 7–8 ms draft latency target.
 
 ### Official `llama.cpp` (`b12855`) Chat Template & Inkling PEG Streaming Parser
 
