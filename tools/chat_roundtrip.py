@@ -26,6 +26,9 @@ import time
 import urllib.error
 import urllib.request
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_ZEINK = os.path.join(ROOT, "zig-out", "bin", "zeink.exe")
 
@@ -364,7 +367,7 @@ def run_14k_agent_loop(port, timeout, loopcd=None):
     print("agent-14k simulated 0-token client abort OK (snapshot must stay clean)")
 
     # Turn 2: Expect `write_file` tool call + exact Snapshot 0 hit (zero cold reset after abort)!
-    t2_text, t2_reas, t2_calls, t2_fin, t2_usage = send_turn("agent-14k-turn2", True, max_tok=2048)
+    t2_text, t2_reas, t2_calls, t2_fin, t2_usage = send_turn("agent-14k-turn2", True, max_tok=6144)
     c2 = sorted(t2_calls.items())[0][1]
     assert c2["name"] == "write_file", "turn2: expected write_file tool call, got %r (args=%s)" % (c2["name"], c2["args"][:200])
     c2_args = json.loads(c2["args"])
@@ -440,7 +443,72 @@ def run_14k_agent_loop(port, timeout, loopcd=None):
         t4_usage["completion_tokens"], t4_fin, t4_text.strip()[:160]))
 
 
-def run(port, zeink, timeout, keep):
+def run_reasoning_continuity(port, timeout):
+    """Step 2 must reuse Step 1's thinking even when the client strips reasoning_content.
+
+    Many OpenAI agent clients drop the assistant's reasoning_content when they
+    replay the tool-loop history.  zeink caches its own reasoning by tool_call id
+    and re-attaches it, so the KV prefix must still cover
+    prompt + thinking + tool_call and Step 2 only prefills the tool result.
+    """
+    tools = TOOLS
+    messages = [
+        {"role": "system", "content": "You are zeink, a coding agent. Use the declared tools."},
+        {"role": "user", "content": "Create hello.txt containing hi. Plan briefly, then call write_file."},
+    ]
+    payload = {
+        "model": "inkling-2-mini",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "max_tokens": 768,
+        "temperature": 0.3,
+        "thinking": {"budget_tokens": 128},
+        "tools": tools,
+        "tool_choice": "required",
+        "messages": messages,
+    }
+    _, reasoning, calls, finish, usage = collect_stream(post(port, payload, True, timeout), tools)
+    assert reasoning, "reasoning-continuity step 1: expected reasoning_content"
+    assert calls, "reasoning-continuity step 1: expected a tool call (finish=%r)" % finish
+    call = calls[sorted(calls)[0]]
+    assert call["id"] and call["name"], "step 1: incomplete tool call %r" % (call,)
+    step1_prompt = usage["prompt_tokens"]
+    step1_completion = usage["completion_tokens"]
+    print("reasoning-continuity Step 1: prompt=%d completion=%d reasoning=%d chars call=%s finish=%s" % (
+        step1_prompt, step1_completion, len(reasoning), call["name"], finish))
+
+    # Replay exactly as a client that strips reasoning_content would.
+    assistant = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{
+            "id": call["id"],
+            "type": "function",
+            "function": {"name": call["name"], "arguments": call["args"]},
+        }],
+    }
+    assert "reasoning_content" not in assistant
+    messages2 = messages + [assistant, {
+        "role": "tool",
+        "tool_call_id": call["id"],
+        "content": "wrote hello.txt (2 bytes)",
+    }]
+    payload2 = dict(payload)
+    payload2["messages"] = messages2
+    _, reasoning2, _, finish2, usage2 = collect_stream(post(port, payload2, True, timeout), tools)
+    cached = usage2["prompt_tokens_details"]["cached_tokens"]
+    delta = usage2["prompt_tokens"] - cached
+    assert cached > step1_prompt, (
+        "step 2 did not reuse Step 1's thinking: cached=%d step1_prompt=%d" % (cached, step1_prompt))
+    assert cached >= step1_prompt + step1_completion // 2, (
+        "step 2 cached=%d < prompt+half completion (%d)" % (cached, step1_prompt + step1_completion // 2))
+    assert delta < 256, "step 2 re-prefilled too much: prompt=%d cached=%d delta=%d" % (
+        usage2["prompt_tokens"], cached, delta)
+    print("reasoning-continuity Step 2 (client stripped reasoning): prompt=%d cached=%d delta=%d finish=%s OK" % (
+        usage2["prompt_tokens"], cached, delta, finish2))
+
+
+def run(port, zeink, timeout, keep, model=None, only=None):
     forced = {
         "model": "inkling-2-mini",
         "max_tokens": 512,
@@ -486,8 +554,11 @@ def run(port, zeink, timeout, keep):
         "tool_choice": "auto",
     }
 
+    cmd = [zeink, "--port", str(port)]
+    if model:
+        cmd += ["--model", model]
     proc = subprocess.Popen(
-        [zeink, "--port", str(port)],
+        cmd,
         cwd=ROOT,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -520,7 +591,12 @@ def run(port, zeink, timeout, keep):
         print("multi-turn-stream OK: %d content bytes, finish=%s" % (len(text), finish))
 
         # (d) realistic 14K-token DeepSeek-style 4-turn streaming agent loop (15 tools + Context injection).
-        run_14k_agent_loop(port, timeout)
+        if only in (None, "all", "agent"):
+            run_14k_agent_loop(port, timeout)
+
+        # (e) tool-loop reasoning continuity when the client strips reasoning_content.
+        if only in (None, "all", "reasoning"):
+            run_reasoning_continuity(port, timeout)
         return 0
     finally:
         if not keep:
@@ -539,8 +615,10 @@ def main():
     ap.add_argument("--zeink", default=DEFAULT_ZEINK)
     ap.add_argument("--timeout", type=float, default=900)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--model", default=None, help="model path passed to zeink --model")
+    ap.add_argument("--only", choices=["all", "agent", "reasoning"], default=None)
     args = ap.parse_args()
-    return run(args.port, args.zeink, args.timeout, args.keep)
+    return run(args.port, args.zeink, args.timeout, args.keep, args.model, args.only)
 
 
 if __name__ == "__main__":

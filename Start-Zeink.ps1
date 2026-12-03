@@ -56,6 +56,15 @@ $env:ZE_FLAT_DEVICE_HIERARCHY = 'FLAT'
 $repo = $PSScriptRoot
 $exe = Join-Path $repo 'zig-out\bin\zeink.exe'
 
+# Windows PowerShell turns native stderr into ErrorRecord objects when merged
+# with 2>&1; unwrap them so no System.Management.Automation.RemoteException
+# formatting ever leaks into the console or the debug log.
+function Convert-NativeErrorRecord {
+    process {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_ }
+    }
+}
+
 function Show-Help {
     @'
 Start-Zeink.ps1 - Launcher for zeink (Inkling-2-Mini on Intel Arc B580)
@@ -349,17 +358,18 @@ try {
         if ($logDir -and -not (Test-Path -LiteralPath $logDir -PathType Container)) {
             New-Item -ItemType Directory -Path $logDir -Force | Out-Null
         }
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            & $exe @zeinkArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $resolvedLog
-            $exitCode = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevEap
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        if ($resolvedLog) {
+            & $exe @zeinkArgs 2>&1 | Convert-NativeErrorRecord | Tee-Object -FilePath $resolvedLog
+        } else {
+            & $exe @zeinkArgs 2>&1 | Convert-NativeErrorRecord
         }
-    } else {
-        & $exe @zeinkArgs
         $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
 
     if ($exitCode -eq -1073741510) { return } # Ctrl+C / console close
