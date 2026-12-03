@@ -3,9 +3,10 @@ param(
     [ValidateSet('Serve', 'Debug', 'Turbo', 'Exact', 'Check', 'Bench', 'Pack')]
     [string]$Mode = 'Serve',
 
-    # 'AntiLoop' (default flagship -> Inkling-2-Mini-Ora-AntiLoop-v3.zeink),
-    # 'Ora' (Ora-2.6bpw.zeink), 'Iq2s' (IQ2_S.zeink), or a custom file path.
-    [string]$Model = 'AntiLoop',
+    # 'Iq2sAntiLoop' (default -> Inkling-2-Mini-IQ2S-AntiLoop-v3.zeink),
+    # 'OraAntiLoop' / 'AntiLoop' (Ora-AntiLoop-v3.zeink), 'Ora' (Ora-2.6bpw.zeink),
+    # 'Iq2s' (IQ2_S.zeink), or a custom file path.
+    [string]$Model = 'Iq2sAntiLoop',
 
     # Shortcuts for -Model AntiLoop / -Model Ora.
     [switch]$AntiLoop,
@@ -79,7 +80,7 @@ function Show-Help {
 Start-Zeink.ps1 - Launcher for zeink (Inkling-2-Mini on Intel Arc B580)
 
 Usage:
-  .\Start-Zeink.ps1 [-Mode Serve|Debug|Turbo|Exact|Check|Bench|Pack] [-Model AntiLoop|Ora|Iq2s|<path>] [-AntiLoop] [-Ora] [-MaxImages 6] [-KeepImages 2]
+  .\Start-Zeink.ps1 [-Mode Serve|Debug|Turbo|Exact|Check|Bench|Pack] [-Model Iq2sAntiLoop|OraAntiLoop|AntiLoop|Ora|Iq2s|<path>] [-AntiLoop] [-Ora] [-MaxImages 6] [-KeepImages 2]
                     [-Port 8080] [-Ctx 190000] [-VramCap 0 (auto, up to 8800 MiB)] [-KvMode Auto|Kv8|Kv6|Kv4]
                     [-ThinkScale 0.0] [-DenseKv] [-NoDraft] [-NoVision] [-Rebuild] [-LogFile <path>]
                     [-DryRun] [extra args...]
@@ -94,7 +95,7 @@ Modes:
   Pack     Pack a .gguf model into 64B-aligned .zeink (-Model <in.gguf> [out.zeink])
 
 Examples:
-  .\Start-Zeink.ps1                                   # Serve AntiLoop-v3 (Exact + WHT-KV6) on :8080
+  .\Start-Zeink.ps1                                   # Serve IQ2S-AntiLoop-v3 (Exact + WHT-KV6) on :8080
   .\Start-Zeink.ps1 -Ora                              # Serve the base Ora-2.6bpw instead
   .\Start-Zeink.ps1 -Mode Debug -Rebuild              # Rebuild & trace to logs\zeink-debug.log
   .\Start-Zeink.ps1 -Mode Turbo                       # Serve with --turbo (WS3P + WHT-KV6 + Sparse)
@@ -163,7 +164,12 @@ $modelPath = $null
 $modelChoice = if ($AntiLoop) { 'AntiLoop' } elseif ($Ora) { 'Ora' } else { $Model }
 if ($Mode -eq 'Pack' -and $ExtraArgs -and $ExtraArgs.Count -ge 1 -and -not $PSBoundParameters.ContainsKey('Model')) {
     $modelPath = Resolve-ModelFile -Spec $ExtraArgs[0] -Dirs $modelDirs -PreferPacked $false
-} elseif ($modelChoice -ieq 'AntiLoop') {
+} elseif ($modelChoice -ieq 'Iq2sAntiLoop') {
+    $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-IQ2S-AntiLoop-v3' -Dirs $modelDirs -PreferPacked $preferPacked
+    if (-not $modelPath) {
+        $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-GSQ-RCO-IQ2_S' -Dirs $modelDirs -PreferPacked $preferPacked
+    }
+} elseif ($modelChoice -ieq 'OraAntiLoop' -or $modelChoice -ieq 'AntiLoop') {
     $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-Ora-AntiLoop-v3' -Dirs $modelDirs -PreferPacked $preferPacked
     if (-not $modelPath) {
         $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-Ora-2.6bpw' -Dirs $modelDirs -PreferPacked $preferPacked

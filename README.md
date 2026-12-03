@@ -22,6 +22,18 @@ IQ2_S, Windows, ReleaseFast. Decode medians are from three samples at T=0.7 with
 | 4,096-token prefill, packed IQ2_S | 850.3 tok/s |
 | Uncached 240K prefill, IQ2_S | 225.8 tok/s |
 
+### Flagship: `Inkling-2-Mini-IQ2S-AntiLoop-v3.zeink`
+
+Built by splicing only the official AntiLoop v3 adapter (1.0x) into the 120 attention tensors of `Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink`: `mean_rel_delta = 0.1685%`, `max = 0.2776%`, and every byte outside the spliced ranges (all 48 packed MoE expert tensors, routers, embeddings, LM head, ShortConv4, norms, metadata) is bit-for-bit identical. Under the 8,800 MiB cap it loads with `Tier1 = 5,086 MiB`, `ONCE = 8/12`, 100 free Elastic pages (12 per Global layer -> ~128,388 zero-spill WHT-KV6 tokens) and a resident LM head; the KV reserve is satisfied before optional experts, so ONCE stays at 8/12 rather than evicting 128K KV.
+
+| Depth | Prefill tok/s | Decode tok/s (think / code) |
+| ---: | ---: | ---: |
+| 16,384 | 612 | 33.5 / 64.0 |
+| 40,960 | 611 | - |
+| 65,536 | 503 | - |
+
+The IQ2_S attention mix (IQ4_XS, Q4_K, Q5_K, Q6_K) keeps the dense GEMMs on DP4A, so prefill is below the XMX path of the Ora model; the MoE buckets are unchanged (`moe_gu` 2.98 ms, `moe_dn` 2.22 ms at M=1, 16K).
+
 Prefill chunk width (`MAX_PREFILL_M`) went from 1,024 to 2,048 rows after a measured audit put MoE at 48% of prefill wall time and dense `dequant_mat_to_f16` + QKV/Wo at 16% (`zeink bench --profile`):
 
 | Prefill depth (`zeink bench --depth N`) | 1,024-row chunks | 2,048-row chunks |
@@ -42,7 +54,8 @@ Download the main model. The drafter and projector are optional.
 
 | Role | Filename and source |
 |---|---|
-| Main (Primary) | `Inkling-2-Mini-Ora-AntiLoop-v3.zeink` (auto-preferred; falls back to `Inkling-2-Mini-Ora-2.6bpw.zeink`, then `Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink`) |
+| Main (Primary) | `Inkling-2-Mini-IQ2S-AntiLoop-v3.zeink` (auto-preferred; falls back to `Inkling-2-Mini-Ora-AntiLoop-v3.zeink`, then `Inkling-2-Mini-Ora-2.6bpw.zeink`, then `Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink`) |
+| Main (Ora + AntiLoop) | `Inkling-2-Mini-Ora-AntiLoop-v3.zeink` |
 | Main (Base) | `Inkling-2-Mini-Ora-2.6bpw.zeink` |
 | Main (IQ2_S) | [Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/blob/main/Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf) |
 | DFlash 2 | [Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf](https://huggingface.co/maternion/Inkling-2-Mini-DFlash2-GGUF/blob/main/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf) |
@@ -56,10 +69,11 @@ zig build -Doptimize=ReleaseFast
 .\Start-Zeink.ps1
 ```
 
-To rebuild the AntiLoop-v3 model from the base and the official adapter (the 120 attention tensors are re-quantized with llama.cpp to their exact original GGML types; every other byte stays identical):
+To rebuild the AntiLoop-v3 models from a base and the official adapter (the 120 attention tensors are re-quantized with llama.cpp to their exact original GGML types; every other byte stays identical):
 
 ```powershell
 python tools\splice_antiloop_lora.py --input ..\Inkling-2-Mini-Ora-2.6bpw.zeink --output ..\Inkling-2-Mini-Ora-AntiLoop-v3.zeink
+python tools\splice_antiloop_lora.py --input ..\Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink --output ..\Inkling-2-Mini-IQ2S-AntiLoop-v3.zeink
 ```
 
 `tools\splice_multi_lora.py` blends several adapters into one model (named `--lora NAME=DIR` adapters, per-adapter `--alpha`, and `--blend orthogonal|ties|sum`), re-quantizing every touched tensor back to its original GGML type.
@@ -73,7 +87,7 @@ The packer requires a new output filename. For an upgrade, pack to a new file an
 | Switch | Effect |
 |---|---|
 | `-Mode <mode>` | `Serve` (default: Exact + WHT-KV6), `Debug` (`--debug` + `logs\zeink-debug.log`), `Turbo` (`--turbo`), `Exact`, `Check`, `Bench`, `Pack` |
-| `-Model <spec>` | `AntiLoop` (default flagship), `Ora`, `Iq2s`, or explicit `.zeink` / `.gguf` path |
+| `-Model <spec>` | `Iq2sAntiLoop` (default flagship), `OraAntiLoop` / `AntiLoop`, `Ora`, `Iq2s`, or explicit `.zeink` / `.gguf` path |
 | `-AntiLoop` / `-Ora` | Shortcuts for `-Model AntiLoop` / `-Model Ora` |
 | `-KvMode <mode>` | `Auto` (`Kv6` in Serve/Debug/Exact, `Kv4` in Turbo), `Kv8`, `Kv6`, or `Kv4` |
 | `-DenseKv` | Scan dense WHT KV at every depth |
