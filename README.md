@@ -30,7 +30,7 @@ Prefill chunk width (`MAX_PREFILL_M`) went from 1,024 to 2,048 rows after a meas
 | 40,960 | 540 tok/s | 674 tok/s |
 | 65,536 | 553 tok/s | 591 tok/s |
 
-Widening the chunk halves the number of weight passes per prompt and the cold-expert staging rounds. It needed two exactness fixes: `StepState.positions/tok_ids` (plus the matching `StepState` in `kernels_light.cl`) now cover `MAX_PREFILL_M` rows, and the SWA ring write copies only the newest `SWA_SLOTS` tokens of a chunk instead of wrapping the 1,036-slot ring twice. `zeink check all` stays bit-exact at `0.000e0` on both `IQ2S-AntiLoop-Opus` and `Ora-AntiLoop-v3`.
+Widening the chunk halves the number of weight passes per prompt and the cold-expert staging rounds. It needed two exactness fixes: `StepState.positions/tok_ids` (plus the matching `StepState` in `kernels_light.cl`) now cover `MAX_PREFILL_M` rows, and the SWA ring write copies only the newest `SWA_SLOTS` tokens of a chunk instead of wrapping the 1,036-slot ring twice. `zeink check all` stays bit-exact at `0.000e0` on the flagship `Ora-AntiLoop-v3`.
 
 The 240K run kept all 12 ONCE layers in GDDR6 within a 9,400 MiB allocation cap. It recorded zero unstaged KV pages. Zeink stages spilled FP8 KV from host USM before attention. Working-set trimming brought the process working set to roughly 3.3 GB in resident-model measurements. The allocation cap tracks Zeink's VRAM pool.
 
@@ -45,7 +45,6 @@ Download the main model. The drafter and projector are optional.
 | Main (Primary) | `Inkling-2-Mini-Ora-AntiLoop-v3.zeink` (auto-preferred; falls back to `Inkling-2-Mini-Ora-2.6bpw.zeink`, then `Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink`) |
 | Main (Base) | `Inkling-2-Mini-Ora-2.6bpw.zeink` |
 | Main (IQ2_S) | [Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/blob/main/Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf) |
-| Main (IQ2_S + AntiLoop + Opus) | `Inkling-2-Mini-IQ2S-AntiLoop-Opus.zeink` (`-Model Iq2sOpus`) |
 | DFlash 2 | [Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf](https://huggingface.co/maternion/Inkling-2-Mini-DFlash2-GGUF/blob/main/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf) |
 | Vision (Lossless BF16) | [mmproj-Inkling-2-Mini-BF16.gguf](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/blob/main/mmproj-Inkling-2-Mini-BF16.gguf) (auto-preferred; falls back to `F16` / `Q8_0`) |
 
@@ -63,16 +62,7 @@ To rebuild the AntiLoop-v3 model from the base and the official adapter (the 120
 python tools\splice_antiloop_lora.py --input ..\Inkling-2-Mini-Ora-2.6bpw.zeink --output ..\Inkling-2-Mini-Ora-AntiLoop-v3.zeink
 ```
 
-For a multi-adapter blend (AntiLoop v3 + Opus-Reasoning on IQ2_S, orthogonalized with `alpha_opus = 0.62`):
-
-```powershell
-python tools\splice_multi_lora.py `
-  --input ..\Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink `
-  --output ..\Inkling-2-Mini-IQ2S-AntiLoop-Opus.zeink `
-  --lora antiloop=..\antiloop-lora --lora opus=..\opus-lora\lora `
-  --lora-gguf opus=..\opus-lora\lora\Inkling-2-Mini-Opus-Reasoning-LoRA-F16.gguf `
-  --alpha antiloop=1.0 --alpha opus=0.62 --blend orthogonal
-```
+`tools\splice_multi_lora.py` blends several adapters into one model (named `--lora NAME=DIR` adapters, per-adapter `--alpha`, and `--blend orthogonal|ties|sum`), re-quantizing every touched tensor back to its original GGML type.
 
 The packer requires a new output filename. For an upgrade, pack to a new file and replace the old `.zeink` after the command succeeds. The launcher prefers the packed `.zeink` sibling when present.
 
@@ -83,12 +73,13 @@ The packer requires a new output filename. For an upgrade, pack to a new file an
 | Switch | Effect |
 |---|---|
 | `-Mode <mode>` | `Serve` (default: Exact + WHT-KV6), `Debug` (`--debug` + `logs\zeink-debug.log`), `Turbo` (`--turbo`), `Exact`, `Check`, `Bench`, `Pack` |
-| `-Model <spec>` | `AntiLoop` (default), `Ora`, `Iq2s`, `Iq2sOpus`, or explicit `.zeink` / `.gguf` path |
+| `-Model <spec>` | `AntiLoop` (default flagship), `Ora`, `Iq2s`, or explicit `.zeink` / `.gguf` path |
 | `-AntiLoop` / `-Ora` | Shortcuts for `-Model AntiLoop` / `-Model Ora` |
 | `-KvMode <mode>` | `Auto` (`Kv6` in Serve/Debug/Exact, `Kv4` in Turbo), `Kv8`, `Kv6`, or `Kv4` |
 | `-DenseKv` | Scan dense WHT KV at every depth |
 | `-ThinkScale <f>` | Override L17-Coda thinking steering scale (`0.0` default; `5.0` in `-Mode Turbo`) |
 | `-NoDraft` / `-NoVision` | Skip the DFlash 2 drafter / `mmproj` projector |
+| `-MaxImages <n>` / `-KeepImages <n>` | Screenshot watermark compaction for vision loops (`--max-images`, default `6`, `0` disables; `--keep-images`, default `2`) |
 | `-Ctx <n>` / `-VramCap <mib>` | Context length (default `190000`) and GDDR6 cap (default automatic, up to `8800` MiB) |
 | `-HostAddr <addr>` / `-Port <n>` | Bind address and port, defaults `127.0.0.1` / `8080` |
 | `-LogFile <path>` | Optional log path (defaults to `logs\zeink-debug.log` in `-Mode Debug`) |

@@ -261,6 +261,83 @@ pub const ReasoningCache = struct {
     }
 };
 
+/// High/low-watermark eviction of superseded screenshots in a vision tool loop.
+///
+/// Sliding-window eviction ("always keep the last 2 images") rewrites earlier
+/// messages on every new screenshot, so the KV prefix diverges on every visual
+/// turn. Watermark eviction only touches history when the active image count
+/// exceeds `high`, dropping back to `low` in one batch: turns 1..high stay
+/// byte-identical prefixes, and the next `high - low` screenshots are again
+/// pure appends. Images in the latest user/tool turn are never evicted.
+pub const ScreenshotCompaction = struct {
+    pub const placeholder = "[earlier screenshot omitted; see subsequent assistant analysis]";
+
+    pub const Result = struct {
+        /// Images still in the request after compaction.
+        active: usize = 0,
+        /// Image parts replaced with the placeholder text.
+        evicted: usize = 0,
+        /// Images left alone because they belong to the latest user/tool turn.
+        protected: usize = 0,
+    };
+
+    pub fn isImagePart(part: std.json.Value) bool {
+        if (part != .object) return false;
+        const ty = part.object.get("type") orelse return false;
+        if (ty != .string) return false;
+        return std.mem.eql(u8, ty.string, "image") or
+            std.mem.eql(u8, ty.string, "input_image") or
+            std.mem.eql(u8, ty.string, "image_url");
+    }
+
+    /// Compact `messages` in place. `high == 0` disables eviction.
+    pub fn apply(alloc: std.mem.Allocator, messages: []std.json.Value, high: usize, low: usize) !Result {
+        var res = Result{};
+        if (high == 0) return res;
+        // Never evict the latest user/tool turn: its screenshot is the one the
+        // model is being asked about right now.
+        var last_turn: usize = 0;
+        for (messages, 0..) |m, i| {
+            if (m != .object) continue;
+            const role = m.object.get("role") orelse continue;
+            if (role != .string) continue;
+            if (std.mem.eql(u8, role.string, "user") or std.mem.eql(u8, role.string, "tool")) last_turn = i;
+        }
+        const Slot = struct { msg: usize, part: usize };
+        var slots: std.ArrayList(Slot) = .empty;
+        defer slots.deinit(alloc);
+        for (messages, 0..) |m, i| {
+            if (m != .object) continue;
+            const content = m.object.getPtr("content") orelse continue;
+            if (content.* != .array) continue;
+            for (content.array.items, 0..) |part, j| {
+                if (!isImagePart(part)) continue;
+                res.active += 1;
+                if (i >= last_turn) {
+                    res.protected += 1;
+                    continue;
+                }
+                try slots.append(alloc, .{ .msg = i, .part = j });
+            }
+        }
+        if (res.active <= high) return res;
+        const target = @min(low, high);
+        const evict = @min(res.active - target, slots.items.len);
+        for (slots.items[0..evict]) |s| {
+            const content = messages[s.msg].object.getPtr("content").?;
+            const obj = &content.array.items[s.part].object;
+            _ = obj.orderedRemove("image_url");
+            _ = obj.orderedRemove("image");
+            _ = obj.orderedRemove("input_image");
+            try obj.put(alloc, "type", .{ .string = "text" });
+            try obj.put(alloc, "text", .{ .string = placeholder });
+            res.evicted += 1;
+        }
+        res.active -= res.evicted;
+        return res;
+    }
+};
+
 /// Host-RAM cache of encoded ViT embeddings, keyed by BLAKE3(image bytes).
 /// A hit avoids re-uploading the mmproj weights, re-running 23 ViT blocks and
 /// borrowing 40 Elastic pages (~640 MiB) for a bitmap that has already been
@@ -350,6 +427,10 @@ pub const HttpServer = struct {
     use_loopcd: bool,
     context_length: usize = DEFAULT_CONTEXT,
     debug_trace: bool = false,
+    /// High/low-watermark screenshot eviction for vision tool loops
+    /// (`--max-images` / `--keep-images`; 0 disables).
+    max_images: usize = 6,
+    keep_images: usize = 2,
     dump_requests_dir: ?[]const u8 = null,
     dump_request_seq: u64 = 0,
     rng: std.Random.DefaultPrng,
@@ -617,7 +698,7 @@ pub const HttpServer = struct {
     /// request body when anything changed.
     const ReasoningSplice = struct { tokens: []const i32 };
     const ReattachResult = struct {
-        body: ?[]const u8 = null,
+        changed: bool = false,
         splices: []const ReasoningSplice = &.{},
     };
 
@@ -685,10 +766,7 @@ pub const HttpServer = struct {
             );
         }
         if (!changed) return .{};
-        return .{
-            .body = try std.json.Stringify.valueAlloc(alloc, root.*, .{}),
-            .splices = splices.items,
-        };
+        return .{ .changed = true, .splices = splices.items };
     }
 
     /// Replace each re-rendered assistant tool-call segment with the exact token
@@ -1104,7 +1182,20 @@ pub const HttpServer = struct {
         const reasoning_field: []const u8 = if (options.reasoning_alias) "reasoning" else "reasoning_content";
         // Backstop for clients that drop reasoning_content from replayed tool-loop steps.
         const reattach = try self.reattachReasoning(alloc, &root);
-        const effective_body = reattach.body orelse body;
+        var compacted: ScreenshotCompaction.Result = .{};
+        if (self.max_images > 0 and root == .object) {
+            if (root.object.getPtr("messages")) |msgs_ptr| {
+                if (msgs_ptr.* == .array) compacted = try ScreenshotCompaction.apply(alloc, msgs_ptr.array.items, self.max_images, self.keep_images);
+            }
+        }
+        if (self.debug_trace and compacted.evicted > 0) std.debug.print(
+            "[vision] compacted {d} old screenshots (active: {d}/{d})\n",
+            .{ compacted.evicted, compacted.active, self.max_images },
+        );
+        const effective_body = if (reattach.changed or compacted.evicted > 0)
+            try std.json.Stringify.valueAlloc(alloc, root, .{})
+        else
+            body;
         var built = self.chat_tmpl.render(effective_body, false) catch |err|
             return self.respondError(req, .bad_request, "invalid_prompt", @errorName(err));
         defer built.deinit();
@@ -2167,4 +2258,105 @@ test "reasoning cache restores by tool id, then fingerprint" {
     try std.testing.expect(cache.find(&other, 0x9999) == null);
     try std.testing.expectEqualStrings("plan A", cache.find(&ids, 0).?.reasoning);
     try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, cache.find(&ids, 0).?.tokens);
+}
+
+fn screenshotMessages(alloc: std.mem.Allocator, n_images: usize) !std.json.Value {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    try buf.appendSlice(alloc, "[");
+    for (0..n_images) |i| {
+        if (i != 0) try buf.appendSlice(alloc, ",");
+        const msg = try std.fmt.allocPrint(
+            alloc,
+            "{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"step {d}\"}},{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/png;base64,AAAA\"}}}}]}}",
+            .{i},
+        );
+        defer alloc.free(msg);
+        try buf.appendSlice(alloc, msg);
+    }
+    try buf.appendSlice(alloc, "]");
+    return std.json.parseFromSliceLeaky(std.json.Value, alloc, buf.items, .{});
+}
+
+fn countScreenshotParts(messages: []std.json.Value, images: *usize, placeholders: *usize) void {
+    for (messages) |m| {
+        if (m != .object) continue;
+        const content = m.object.get("content") orelse continue;
+        if (content != .array) continue;
+        for (content.array.items) |part| {
+            if (ScreenshotCompaction.isImagePart(part)) images.* += 1;
+            if (part == .object) {
+                if (part.object.get("text")) |t| {
+                    if (t == .string and std.mem.eql(u8, t.string, ScreenshotCompaction.placeholder)) placeholders.* += 1;
+                }
+            }
+        }
+    }
+}
+
+test "screenshot watermark compaction only mutates at the high watermark" {
+    const alloc = std.testing.allocator;
+    for (1..7) |n| {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const msgs = try screenshotMessages(a, n);
+        const before = try std.json.Stringify.valueAlloc(a, msgs, .{});
+        const res = try ScreenshotCompaction.apply(a, msgs.array.items, 6, 2);
+        const after = try std.json.Stringify.valueAlloc(a, msgs, .{});
+        try std.testing.expectEqual(@as(usize, 0), res.evicted);
+        try std.testing.expectEqual(n, res.active);
+        try std.testing.expectEqualStrings(before, after);
+    }
+}
+
+test "7th screenshot compacts 5 oldest to 2 and the next 4 are prefix-stable" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msgs = try screenshotMessages(a, 7);
+    const res = try ScreenshotCompaction.apply(a, msgs.array.items, 6, 2);
+    try std.testing.expectEqual(@as(usize, 5), res.evicted);
+    try std.testing.expectEqual(@as(usize, 2), res.active);
+    var images: usize = 0;
+    var placeholders: usize = 0;
+    countScreenshotParts(msgs.array.items, &images, &placeholders);
+    // The two newest screenshots survive; the five oldest became placeholders.
+    try std.testing.expectEqual(@as(usize, 2), images);
+    try std.testing.expectEqual(@as(usize, 5), placeholders);
+
+    // Active count 2 -> 3 -> 4 -> 5 -> 6: every next screenshot is a pure append.
+    for (3..7) |want| {
+        const extra = try screenshotMessages(a, 1);
+        try msgs.array.append(extra.array.items[0]);
+        const before = try std.json.Stringify.valueAlloc(a, msgs, .{});
+        const r = try ScreenshotCompaction.apply(a, msgs.array.items, 6, 2);
+        const after = try std.json.Stringify.valueAlloc(a, msgs, .{});
+        try std.testing.expectEqual(@as(usize, 0), r.evicted);
+        try std.testing.expectEqual(want, r.active);
+        try std.testing.expectEqualStrings(before, after);
+    }
+}
+
+test "screenshot compaction never evicts the latest user or tool turn and 0 disables it" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msgs = try screenshotMessages(a, 7);
+    // The 7th message is the current tool result carrying the newest screenshot.
+    msgs.array.items[6].object.getPtr("role").?.* = .{ .string = "tool" };
+    const res = try ScreenshotCompaction.apply(a, msgs.array.items, 6, 2);
+    try std.testing.expectEqual(@as(usize, 5), res.evicted);
+    try std.testing.expectEqual(@as(usize, 1), res.protected);
+    try std.testing.expectEqual(@as(usize, 2), res.active);
+    try std.testing.expect(ScreenshotCompaction.isImagePart(msgs.array.items[6].object.get("content").?.array.items[1]));
+
+    const off = try screenshotMessages(a, 9);
+    const before = try std.json.Stringify.valueAlloc(a, off, .{});
+    const r0 = try ScreenshotCompaction.apply(a, off.array.items, 0, 2);
+    const after = try std.json.Stringify.valueAlloc(a, off, .{});
+    try std.testing.expectEqual(@as(usize, 0), r0.evicted);
+    try std.testing.expectEqualStrings(before, after);
 }

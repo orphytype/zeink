@@ -47,6 +47,8 @@ const HELP_TEXT =
     \\  --turbo               Opt-in speed preset (WS3P + L17-Coda 5.0; KV mode unchanged)
     \\  --exact               Strict uncompromised reference mode (default)
     \\  --think-scale <f32>   L17-Coda thinking steering scale (default: 0.0; 5.0 under --turbo)
+    \\  --max-images <n>     Compact superseded screenshots above n active images (default: 6; 0 = off)
+    \\  --keep-images <n>    Active screenshots kept after compaction (default: 2)
     \\  --debug, --trace      Verbose request, sampling, prefix-cache, tool, and step diagnostics
     \\  -p, --prompt <text>   Prompt text for 'run' (with --max-tokens, --temperature)
     \\  --depth <tokens>      KV depth for bench or prefix length for check spec
@@ -102,6 +104,8 @@ pub fn main(init: std.process.Init) !void {
     var depth_opt: ?usize = null;
     var bench_decode: bool = false;
     var bench_profile: bool = false;
+    var max_images: usize = 6;
+    var keep_images: usize = 2;
     var dense_kv = false;
     var check_kind: CheckKind = .all;
     var prompt_arg: []const u8 = "Explain why Intel Xe2 sub-group size 16 matters for DP4A inference in 2 sentences.";
@@ -215,6 +219,10 @@ pub fn main(init: std.process.Init) !void {
             bench_decode = true;
         } else if (std.mem.eql(u8, a, "--profile")) {
             bench_profile = true;
+        } else if (std.mem.eql(u8, a, "--max-images")) {
+            max_images = try std.fmt.parseInt(usize, args.next() orelse return error.MissingMaxImages, 10);
+        } else if (std.mem.eql(u8, a, "--keep-images")) {
+            keep_images = try std.fmt.parseInt(usize, args.next() orelse return error.MissingKeepImages, 10);
         } else if (std.mem.eql(u8, a, "--no-adaptive")) {
             adaptive_verify = false;
         } else if (std.mem.eql(u8, a, "--render-chat")) {
@@ -330,6 +338,7 @@ pub fn main(init: std.process.Init) !void {
 
     var spec_eng = spec.SpecEngine.init(io, &model, &engine);
     spec_eng.adaptive_verify = adaptive_verify;
+    if (max_images != 0 and keep_images >= max_images) return error.InvalidImageBudget;
     try model.initElastic(engine.reservedGlobalKvPages());
 
     var tokenizer = try tok.Tokenizer.loadFromGguf(alloc, model.main_file.mmap.memory);
@@ -419,6 +428,8 @@ pub fn main(init: std.process.Init) !void {
             defer http_srv.deinit();
             try http_srv.setContextLength(context_len);
             http_srv.debug_trace = debug_trace;
+            http_srv.max_images = max_images;
+            http_srv.keep_images = keep_images;
             std.debug.print("[zeink] Serving OpenAI API at http://{s}:{d}/v1 (ctx={d}, kv={s}, tools=true, images={}, mode={s}, trace={})\n", .{
                 host, port, context_len, kv_label, vision_opt != null, mode_label, debug_trace,
             });

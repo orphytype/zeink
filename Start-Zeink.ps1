@@ -3,8 +3,8 @@ param(
     [ValidateSet('Serve', 'Debug', 'Turbo', 'Exact', 'Check', 'Bench', 'Pack')]
     [string]$Mode = 'Serve',
 
-    # 'AntiLoop' (default -> Inkling-2-Mini-Ora-AntiLoop-v3.zeink), 'Ora' (Ora-2.6bpw.zeink),
-    # 'Iq2s' (IQ2_S.zeink), 'Iq2sOpus' (IQ2S-AntiLoop-Opus.zeink), or a custom file path.
+    # 'AntiLoop' (default flagship -> Inkling-2-Mini-Ora-AntiLoop-v3.zeink),
+    # 'Ora' (Ora-2.6bpw.zeink), 'Iq2s' (IQ2_S.zeink), or a custom file path.
     [string]$Model = 'AntiLoop',
 
     # Shortcuts for -Model AntiLoop / -Model Ora.
@@ -30,6 +30,15 @@ param(
 
     [ValidateRange(256, 493000)]
     [int]$Depth = 16384,
+
+    # Screenshot compaction for vision tool loops: evict superseded screenshots
+    # above -MaxImages down to -KeepImages (0 disables). High/low watermark keeps
+    # the KV prefix stable across turns instead of sliding on every screenshot.
+    [ValidateRange(0, 64)]
+    [int]$MaxImages = 6,
+
+    [ValidateRange(0, 64)]
+    [int]$KeepImages = 2,
 
     [switch]$DenseKv,
     [switch]$NoDraft,
@@ -70,7 +79,7 @@ function Show-Help {
 Start-Zeink.ps1 - Launcher for zeink (Inkling-2-Mini on Intel Arc B580)
 
 Usage:
-  .\Start-Zeink.ps1 [-Mode Serve|Debug|Turbo|Exact|Check|Bench|Pack] [-Model AntiLoop|Ora|Iq2s|Iq2sOpus|<path>] [-AntiLoop] [-Ora]
+  .\Start-Zeink.ps1 [-Mode Serve|Debug|Turbo|Exact|Check|Bench|Pack] [-Model AntiLoop|Ora|Iq2s|<path>] [-AntiLoop] [-Ora] [-MaxImages 6] [-KeepImages 2]
                     [-Port 8080] [-Ctx 190000] [-VramCap 0 (auto, up to 8800 MiB)] [-KvMode Auto|Kv8|Kv6|Kv4]
                     [-ThinkScale 0.0] [-DenseKv] [-NoDraft] [-NoVision] [-Rebuild] [-LogFile <path>]
                     [-DryRun] [extra args...]
@@ -92,7 +101,7 @@ Examples:
   .\Start-Zeink.ps1 -Mode Check                       # Full GPU check (spec + prefix + needle)
   .\Start-Zeink.ps1 -Mode Bench -Depth 65536 --decode # 64K decode benchmark
   .\Start-Zeink.ps1 -Model Iq2s -NoVision             # Serve IQ2_S without vision projector
-  .\Start-Zeink.ps1 -Model Iq2sOpus                   # Serve IQ2_S + AntiLoop v3 + Opus-Reasoning
+  .\Start-Zeink.ps1 -MaxImages 6 -KeepImages 2       # Watermark screenshot compaction (vision loops)
 '@ | Write-Host
 }
 
@@ -166,11 +175,6 @@ if ($Mode -eq 'Pack' -and $ExtraArgs -and $ExtraArgs.Count -ge 1 -and -not $PSBo
     $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-Ora-2.6bpw' -Dirs $modelDirs -PreferPacked $preferPacked
     if (-not $modelPath -and $preferPacked) {
         $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-GSQ-RCO-IQ2_S' -Dirs $modelDirs -PreferPacked $true
-    }
-} elseif ($modelChoice -ieq 'Iq2sOpus') {
-    $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-IQ2S-AntiLoop-Opus' -Dirs $modelDirs -PreferPacked $preferPacked
-    if (-not $modelPath) {
-        $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-GSQ-RCO-IQ2_S' -Dirs $modelDirs -PreferPacked $preferPacked
     }
 } elseif ($modelChoice -ieq 'Iq2s') {
     $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-GSQ-RCO-IQ2_S' -Dirs $modelDirs -PreferPacked $preferPacked
@@ -260,6 +264,8 @@ switch ($Mode) {
         }
         if ($KvMode -ne 'Auto') { $zeinkArgs += ('--' + $KvMode.ToLowerInvariant()) }
         if ($Mode -eq 'Debug') { $zeinkArgs += '--debug' }
+        if ($MaxImages -ne 6) { $zeinkArgs += @('--max-images', "$MaxImages") }
+        if ($KeepImages -ne 2) { $zeinkArgs += @('--keep-images', "$KeepImages") }
         if ($NoDraft -or -not $draftPath) { $zeinkArgs += @('--draft', 'none') } else { $zeinkArgs += @('--draft', $draftPath) }
         if ($NoVision -or -not $mmprojPath) { $zeinkArgs += @('--mmproj', 'none') } else { $zeinkArgs += @('--mmproj', $mmprojPath) }
         if ($extra.Count -gt 0) { $zeinkArgs += $extra }
