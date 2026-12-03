@@ -443,6 +443,11 @@ def write_imatrix_legacy(path, entries):
             f.write(np.ones(nval, dtype="<f4").tobytes())
 
 
+# IQ types whose llama.cpp quantizer can consume importance weights.  A
+# uniform (all-ones) matrix is neutral, so it is safe for every one of them.
+_IMATRIX_TYPES = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ4_XS"}
+
+
 def find_llama_quantize(explicit=None):
     for cand in (explicit, os.environ.get("LLAMA_QUANTIZE"), DEFAULT_LLAMA_QUANTIZE,
                  shutil.which("llama-quantize")):
@@ -472,7 +477,7 @@ def quantize_batch_llama(base, merged, quant_bin, keep_temp=False):
             entries.append((tensor.name, tensor.dims, 0,
                             np.ascontiguousarray(values, dtype="<f4").tobytes()))
             type_lines.append(f"{tensor.name}={qt.name.lower()}")
-            if qt.name == "IQ3_XXS":
+            if qt.name in _IMATRIX_TYPES:
                 imatrix.append((tensor.name, tensor.cols))
         write_gguf(f32_path, base, entries)
         del entries
