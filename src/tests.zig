@@ -2784,7 +2784,13 @@ test "KVQ Q8_0 SG16 precise kernel matches direct attention" {
     try std.testing.expect(md < 2e-4);
 }
 
-test "KVQ fused multi-chunk + Q8 tail SG16 kernel matches direct attention" {
+test "KVQ packet and fused kernels match packed CPU attention across chunks and Q8 tail" {
+    try checkKvqPacketAttention(true, 3, 24);
+    try checkKvqPacketAttention(false, 3, kvq.part_rows + 17);
+    try checkKvqPacketAttention(false, 1, 24);
+}
+
+fn checkKvqPacketAttention(comptime v_gain: bool, comptime n_rep: usize, comptime rows: usize) !void {
     var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer _ = safe.deinit();
     const alloc = safe.allocator();
@@ -2795,12 +2801,12 @@ test "KVQ fused multi-chunk + Q8 tail SG16 kernel matches direct attention" {
     defer pool.deinit();
 
     const n_chunks: usize = 2;
-    const rows: usize = 24;
+    const last_rows: usize = 19;
+    const coarse_rows = (n_chunks - 1) * rows + last_rows;
     const n_tail: usize = 8;
     const G: usize = 1;
-    const n_rep: usize = 1;
-    const n_head: usize = 1;
-    const n_pos: usize = 1;
+    const n_head = G * n_rep;
+    const n_pos: usize = 2;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(kvq.D)));
 
     var prng = std.Random.DefaultPrng.init(0x7373);
@@ -2809,13 +2815,21 @@ test "KVQ fused multi-chunk + Q8 tail SG16 kernel matches direct attention" {
     var vts: [n_chunks]kvq.Table = @splat(.{ .is_v = true });
     const nwk_max: usize = 16;
     const nwv_max: usize = 16;
-    const v_stride: usize = nwv_max + 1;
+    const v_stride: usize = nwv_max + @intFromBool(v_gain);
     const slot = kvq.table_slot_bytes;
     var kc: [n_chunks * rows * G * nwk_max]u32 = @splat(0);
     var vc: [n_chunks * rows * G * v_stride]u32 = @splat(0);
-    var tab: [n_chunks * 2 * G * slot]u8 = @splat(0);
-    var kref: [n_chunks * rows][kvq.D]f32 = undefined;
-    var vref: [n_chunks * rows][kvq.D]f32 = undefined;
+    var tab: [n_chunks * 2 * G * slot]u8 align(4) = @splat(0);
+    var packet_tab: [n_chunks * 2 * G * kvq.packet_slot_bytes]u8 align(4) = @splat(0);
+    const padded_rows = comptime std.mem.alignForward(usize, rows, kvq.tile_rows);
+    const k_page = padded_rows * kvq.k_packet_capacity;
+    const v_page = padded_rows * (kvq.v_packet_capacity + 2 * @as(usize, @intFromBool(v_gain)));
+    var packet_k: [n_chunks * G * k_page]u8 = @splat(0);
+    var packet_v: [n_chunks * G * v_page]u8 = @splat(0);
+    const kref = try alloc.alloc([kvq.D]f32, n_chunks * rows);
+    defer alloc.free(kref);
+    const vref = try alloc.alloc([kvq.D]f32, n_chunks * rows);
+    defer alloc.free(vref);
 
     var metric: [kvq.D * kvq.D]f64 = @splat(0);
     for (0..kvq.D) |i| metric[i * kvq.D + i] = 1;
@@ -2836,31 +2850,31 @@ test "KVQ fused multi-chunk + Q8 tail SG16 kernel matches direct attention" {
     }
     // Fit each chunk's tables on its own rows.
     for (0..n_chunks) |c| {
-        var xk: [rows * kvq.D]f32 = undefined;
-        var xv: [rows * kvq.D]f32 = undefined;
-        for (0..rows) |r| {
-            @memcpy(xk[r * kvq.D ..][0..kvq.D], &kref[c * rows + r]);
-            @memcpy(xv[r * kvq.D ..][0..kvq.D], &vref[c * rows + r]);
-        }
-        try kvq.fitTable(&kts[c], &xk, rows, &metric, 4.0, false);
-        try kvq.fitTable(&vts[c], &xv, rows, &metric, 4.0, true);
+        try kvq.fitTable(&kts[c], @as([*]const f32, @ptrCast(kref[c * rows ..].ptr))[0 .. rows * kvq.D], rows, &metric, 2.0, false);
+        try kvq.fitTable(&vts[c], @as([*]const f32, @ptrCast(vref[c * rows ..].ptr))[0 .. rows * kvq.D], rows, &metric, 1.0, v_gain);
+        kvq.PacketLayout.fit(&kts[c], false);
+        kvq.PacketLayout.fit(&vts[c], true);
+        const k_packed = kvq.packPacketTable(&kts[c], false, packet_tab[(c * 2 * G) * kvq.packet_slot_bytes ..]);
+        const v_packed = kvq.packPacketTable(&vts[c], true, packet_tab[(c * 2 * G + 1) * kvq.packet_slot_bytes ..]);
+        var k_perm: [kvq.D]u8 = undefined;
+        var v_perm: [kvq.D]u8 = undefined;
+        kvq.packPerm(&kts[c], &k_perm);
+        kvq.packPerm(&vts[c], &v_perm);
         const nwk = kvq.packWords(&kts[c]);
-        for (0..rows) |r| {
+        const nwv = kvq.packWords(&vts[c]);
+        for (0..if (c == n_chunks - 1) last_rows else rows) |r| {
             kvq.encodeRow(&kts[c], &kref[c * rows + r], &code, null);
             kvq.packRow(&kts[c], &code, 1, kc[(c * rows + r) * nwk_max ..][0..nwk]);
-            kvq.encodeRow(&vts[c], &vref[c * rows + r], &code, &gain);
-            kvq.packRow(&vts[c], &code, gain, vc[(c * rows + r) * v_stride ..][0..v_stride]);
+            k_packed.pack(&kts[c], &k_perm, &code, null, packet_k[c * k_page ..][0..k_page], r);
+            kvq.encodeRow(&vts[c], &vref[c * rows + r], &code, if (v_gain) &gain else null);
+            kvq.packRow(&vts[c], &code, gain, vc[(c * rows + r) * v_stride ..][0 .. nwv + @intFromBool(v_gain)]);
+            if (v_gain) vc[(c * rows + r) * v_stride + nwv_max] = vc[(c * rows + r) * v_stride + nwv];
+            v_packed.pack(&vts[c], &v_perm, &code, if (v_gain) gain else null, packet_v[c * v_page ..][0..v_page], r);
         }
-        var kinv: [kvq.D * kvq.D]i8 = undefined;
-        var v_inv: [kvq.D * kvq.D]i8 = undefined;
-        var kaux: [3 * kvq.D]f32 = undefined;
-        var vaux: [3 * kvq.D]f32 = undefined;
-        kvq.packTable(&kts[c], &kinv, &kaux);
-        kvq.packTable(&vts[c], &v_inv, &vaux);
-        @memcpy(tab[(c * 2 * G + 0) * slot ..][0 .. kvq.D * kvq.D], std.mem.sliceAsBytes(&kinv));
-        @memcpy(tab[(c * 2 * G + 0) * slot + kvq.D * kvq.D ..][0 .. 3 * kvq.D * 4], std.mem.sliceAsBytes(&kaux));
-        @memcpy(tab[(c * 2 * G + 1) * slot ..][0 .. kvq.D * kvq.D], std.mem.sliceAsBytes(&v_inv));
-        @memcpy(tab[(c * 2 * G + 1) * slot + kvq.D * kvq.D ..][0 .. 3 * kvq.D * 4], std.mem.sliceAsBytes(&vaux));
+        for (0..2) |kv| {
+            const src = (c * 2 * G + kv) * kvq.packet_slot_bytes;
+            @memcpy(tab[(c * 2 * G + kv) * slot ..][0..slot], packet_tab[src..][0..slot]);
+        }
     }
 
     const tail = try alloc.alloc(u8, n_tail * G * 272);
@@ -2882,55 +2896,53 @@ test "KVQ fused multi-chunk + Q8 tail SG16 kernel matches direct attention" {
     const q = try alloc.alloc(f32, n_pos * n_head * kvq.D);
     defer alloc.free(q);
     for (q) |*v| v.* = rnd.floatNorm(f32);
-    var sink = [_]f32{0.27};
+    var sink: [n_head]f32 = undefined;
+    for (&sink, 0..) |*value, h| value.* = 0.27 * @as(f32, @floatFromInt(h + 1));
 
-    // CPU reference: all decoded rows, one softmax with the virtual sink.
+    // Decode the same int8 tables used by both GPU paths and attend over the
+    // resulting dimension-space K/V rows with one softmax and virtual sink.
     const ref = try alloc.alloc(f32, n_pos * n_head * kvq.D);
     defer alloc.free(ref);
-    {
-        var logits: [n_chunks * rows + n_tail + 1]f32 = undefined;
-        var kdec: [n_chunks * rows][kvq.D]f32 = undefined;
-        var vdec: [n_chunks * rows][kvq.D]f32 = undefined;
-        var vi: usize = 0;
-        for (0..n_chunks) |c| {
-            const nwk = kvq.packWords(&kts[c]);
-            const nwv = kvq.packWords(&vts[c]);
-            for (0..rows) |r| {
-                var ccode: [kvq.D]i8 = undefined;
-                var g: f32 = 1;
-                kvq.unpackRow(&kts[c], kc[(c * rows + r) * nwk_max ..][0..nwk], &ccode, null);
-                kvq.decodeRow(&kts[c], &ccode, 1, &kdec[c * rows + r]);
-                kvq.unpackRow(&vts[c], vc[(c * rows + r) * v_stride ..][0..nwv + 1], &ccode, &g);
-                kvq.decodeRow(&vts[c], &ccode, g, &vdec[c * rows + r]);
-                var s: f32 = 0;
-                for (0..kvq.D) |i| s += q[i] * kdec[c * rows + r][i];
-                logits[vi] = s * scale;
-                vi += 1;
-            }
+    const kdec = try alloc.alloc([kvq.D]f32, coarse_rows + n_tail);
+    defer alloc.free(kdec);
+    const vdec = try alloc.alloc([kvq.D]f32, coarse_rows + n_tail);
+    defer alloc.free(vdec);
+    for (0..n_chunks) |c| {
+        const nwk = kvq.packWords(&kts[c]);
+        const nwv = kvq.packWords(&vts[c]);
+        for (0..if (c == n_chunks - 1) last_rows else rows) |r| {
+            const i = c * rows + r;
+            kvq.unpackRow(&kts[c], kc[i * nwk_max ..][0..nwk], &code, null);
+            decodeKvqPacked(&kts[c], &code, 1, tab[c * 2 * slot ..][0..slot], false, &kdec[i]);
+            gain = if (v_gain) @floatCast(@as(f16, @bitCast(@as(u16, @truncate(vc[i * v_stride + nwv_max]))))) else 1;
+            kvq.unpackRow(&vts[c], vc[i * v_stride ..][0..nwv], &code, null);
+            decodeKvqPacked(&vts[c], &code, gain, tab[(c * 2 + 1) * slot ..][0..slot], true, &vdec[i]);
         }
-        for (0..n_tail) |r| {
-            var s: f32 = 0;
-            for (0..kvq.D) |i| s += q[i] * tref[r][0][i];
-            logits[vi] = s * scale;
-            vi += 1;
+    }
+    for (tref, coarse_rows..) |row, i| {
+        kdec[i] = row[0];
+        vdec[i] = row[1];
+    }
+    for (0..n_pos * n_head) |ph| {
+        var logits: [coarse_rows + n_tail]f32 = undefined;
+        const qh = q[ph * kvq.D ..][0..kvq.D];
+        const sink_h = sink[ph % n_head];
+        var mx = sink_h;
+        for (&logits, kdec) |*logit, *key| {
+            var dot: f32 = 0;
+            for (qh, key) |a, b| dot += a * b;
+            logit.* = dot * scale;
+            mx = @max(mx, logit.*);
         }
-        logits[vi] = sink[0];
-        var mx = logits[0];
-        for (logits) |l| mx = @max(mx, l);
-        var z: f32 = 0;
-        for (logits) |l| z += @exp(l - mx);
+        var z = @exp(sink_h - mx);
+        for (&logits) |*w| {
+            w.* = @exp(w.* - mx);
+            z += w.*;
+        }
         for (0..kvq.D) |i| {
             var acc: f32 = 0;
-            vi = 0;
-            for (0..n_chunks) |c| for (0..rows) |r| {
-                acc += @exp(logits[vi] - mx) * vdec[c * rows + r][i];
-                vi += 1;
-            };
-            for (0..n_tail) |r| {
-                acc += @exp(logits[vi] - mx) * tref[r][1][i];
-                vi += 1;
-            }
-            ref[i] = acc / z;
+            for (logits, vdec) |w, *value| acc += w * value[i];
+            ref[ph * kvq.D + i] = acc / z;
         }
     }
 
@@ -2971,11 +2983,11 @@ test "KVQ fused multi-chunk + Q8 tail SG16 kernel matches direct attention" {
     try drv.setArg(k, 11, @as(i32, @intCast(n_rep)));
     try drv.setArg(k, 12, @as(i32, @intCast(n_chunks)));
     try drv.setArg(k, 13, @as(i32, @intCast(rows)));
-    try drv.setArg(k, 14, @as(i32, @intCast(rows)));
+    try drv.setArg(k, 14, @as(i32, @intCast(last_rows)));
     try drv.setArg(k, 15, @as(i32, @intCast(n_tail)));
     try drv.setArg(k, 16, @as(i32, @intCast(nwk_max)));
     try drv.setArg(k, 17, @as(i32, @intCast(nwv_max)));
-    try drv.setArg(k, 18, @as(i32, 1));
+    try drv.setArg(k, 18, @as(i32, @intFromBool(v_gain)));
     try drv.setArg(k, 19, @as(i32, @intCast(rows * G * nwk_max)));
     try drv.setArg(k, 20, @as(i32, @intCast(rows * G * v_stride)));
     try drv.setArg(k, 21, @as(i32, @intCast(2 * G * slot)));
@@ -2987,16 +2999,142 @@ test "KVQ fused multi-chunk + Q8 tail SG16 kernel matches direct attention" {
     const got = try alloc.alloc(f32, ref.len);
     defer alloc.free(got);
     try drv.copySync(got.ptr, d_out, got.len * 4);
-    var md: f32 = 0;
-    for (got, ref) |a, b| md = @max(md, @abs(a - b));
-    std.debug.print("  [KVQ fused multi-chunk + Q8 tail vs direct] max_diff={e:.3}\n", .{md});
-    // The reference uses the float tables; the kernel uses the int8-packed
-    // tables, so the residual is table quantization (validated separately at
-    // 1.5e-7 against the packed reference for one chunk).
-    try std.testing.expect(md < 1e-2);
+    var fused_diff: f32 = 0;
+    for (got, ref) |a, b| fused_diff = @max(fused_diff, @abs(a - b));
+
+    const run: KvqPacketRun = .{
+        .rows = coarse_rows,
+        .chunk_rows = rows,
+        .n_head = n_head,
+        .n_rep = n_rep,
+        .n_pos = n_pos,
+        .n_tail = n_tail,
+        .v_gain = v_gain,
+    };
+    var packet_out: [n_pos * n_head * kvq.D]f32 = undefined;
+    try run.run(&drv, &pool, &packet_k, &packet_v, &packet_tab, q, tail, &sink, &packet_out);
+    var packet_diff: f32 = 0;
+    var direct_diff: f32 = 0;
+    for (packet_out, got, ref) |a, b, d| {
+        try std.testing.expect(std.math.isFinite(a));
+        packet_diff = @max(packet_diff, @abs(a - b));
+        direct_diff = @max(direct_diff, @abs(a - d));
+    }
+    std.debug.print("  [KVQ {d}:1 GQA, V gain={}] max_diff packet/fused={e:.6}, packet/CPU={e:.6}, fused/CPU={e:.6}\n", .{ n_rep, v_gain, packet_diff, direct_diff, fused_diff });
+    try std.testing.expect(packet_diff < 1e-5 and direct_diff < 1e-5 and fused_diff < 1e-5);
 }
 
-test "KVQ fast part + LSE merge matches the fused kernel" {
+fn decodeKvqPacked(
+    t: *const kvq.Table,
+    code: *const [kvq.D]i8,
+    gain: f32,
+    tab: []const u8,
+    is_value: bool,
+    out: *[kvq.D]f32,
+) void {
+    var perm: [kvq.D]u8 = undefined;
+    kvq.packPerm(t, &perm);
+    const inv = std.mem.bytesAsSlice(i8, tab[0 .. kvq.D * kvq.D]);
+    const aux: *const [3 * kvq.D]f32 = @ptrCast(@alignCast(tab[kvq.D * kvq.D ..].ptr));
+    @memcpy(out, aux[kvq.D..][0..kvq.D]);
+    for (perm, 0..) |c, pc| {
+        if (t.bits[c] == 0) break;
+        const y = (@as(f32, @floatFromInt(code[c])) + 0.5) * aux[pc] * gain;
+        for (out, 0..) |*x, d| x.* += y * @as(f32, @floatFromInt(inv[if (is_value) pc * kvq.D + d else d * kvq.D + pc]));
+    }
+}
+
+const KvqPacketRun = struct {
+    rows: u32,
+    n_head: u32,
+    n_rep: u32,
+    n_pos: u32 = 1,
+    n_tail: u32 = 0,
+    chunk_rows: u32 = kvq.chunk_rows,
+    v_gain: bool = false,
+    repeats: u32 = 1,
+
+    fn run(
+        self: KvqPacketRun,
+        drv: *ze.ZeDriver,
+        pool: *mp.MemPool,
+        kc: []const u8,
+        vc: []const u8,
+        tab: []const u8,
+        q: []const f32,
+        tail: []const u8,
+        sink: []const f32,
+        out: []f32,
+    ) !void {
+        const ph = self.n_pos * self.n_head;
+        const G = self.n_head / self.n_rep;
+        const chunks = (self.rows + self.chunk_rows - 1) / self.chunk_rows;
+        const parts_per_chunk: u32 = @intCast((self.chunk_rows + kvq.part_rows - 1) / kvq.part_rows);
+        const last_rows = self.rows - (chunks - 1) * self.chunk_rows;
+        const parts = (chunks - 1) * parts_per_chunk + @as(u32, @intCast((last_rows + kvq.part_rows - 1) / kvq.part_rows));
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(kvq.D)));
+        const sizes = [_]usize{
+            kc.len,                                            vc.len,         tab.len,        q.len * 4,              tail.len,        sink.len * 4,    out.len * 4,
+            chunks * ph * (kvq.k_packet_capacity * 8 + 1) * 4, parts * ph * 4, parts * ph * 4, parts * ph * kvq.D * 4, chunks * ph * 4, chunks * ph * 4, chunks * ph * kvq.D * 4,
+        };
+        var ptrs: [sizes.len][*]u8 = undefined;
+        var allocated: usize = 0;
+        defer for (ptrs[0..allocated], sizes[0..allocated]) |ptr, len| {
+            if (len != 0) pool.freeDevice(ptr, len);
+        };
+        for (sizes, &ptrs) |len, *ptr| {
+            ptr.* = if (len == 0) undefined else try pool.allocDevice(len, 64);
+            allocated += 1;
+        }
+        const inputs = .{ kc, vc, tab, std.mem.sliceAsBytes(q), tail, std.mem.sliceAsBytes(sink) };
+        inline for (inputs, 0..) |data, i| {
+            if (data.len != 0) try drv.copySync(ptrs[i], data.ptr, data.len);
+        }
+
+        const share_gqa = self.n_rep == 3;
+        const names = .{ "kvq_packet_query_sg16", if (share_gqa) "kvq_fast_part_sg16" else "kvq_packet_part_sg16", "kvq_packet_chunk_sg16", "kvq_lse_merge_sg16" };
+        const dq, const dt, const ds, const dout = .{ ptrs[3], if (tail.len == 0) @as(usize, 0) else @intFromPtr(ptrs[4]), ptrs[5], ptrs[6] };
+        const pm, const pl, const py = .{ ptrs[8], ptrs[9], ptrs[10] };
+        const cm, const cl, const co = .{ ptrs[11], ptrs[12], ptrs[13] };
+        const args = .{
+            .{ dq, ptrs[2], ptrs[7], G, self.n_head, self.n_rep, scale },
+            .{ ptrs[0], ptrs[1], ptrs[2], ptrs[7], pm, pl, py, self.rows, self.chunk_rows, self.n_head, G, self.n_rep, @as(u32, @intFromBool(self.v_gain)) },
+            .{ pm, pl, py, ptrs[2], cm, cl, co, parts, parts_per_chunk, self.n_head, G, self.n_rep },
+            .{ cm, cl, co, dq, dt, ds, dout, chunks, self.n_head, self.n_rep, G, self.n_tail, scale },
+        };
+        var kernels: [names.len]ze.ZeKernelHandle = undefined;
+        var created: usize = 0;
+        defer for (kernels[0..created]) |k| drv.destroyKernel(k);
+        inline for (names, args, &kernels) |name, argv, *k| {
+            k.* = try drv.createKernel(drv.mod_light.?, name);
+            created += 1;
+            inline for (argv, 0..) |arg, i| try drv.setArg(k.*, i, arg);
+        }
+        var times: [6]f64 = undefined;
+        std.debug.assert(self.repeats <= times.len);
+        for (0..self.repeats + 1) |rep| {
+            const start = std.Io.Clock.awake.now(std.testing.io);
+            for (kernels, [_]u32{ chunks, parts, chunks, 1 }, 0..) |k, groups, i| {
+                const shared = i == 1 and share_gqa;
+                try drv.launch(drv.imm_compute, k, if (shared) ph / 3 else ph, groups, 1, if (shared) 256 else 128, 1, 1);
+                try drv.appendBarrier(drv.imm_compute);
+            }
+            try drv.syncImm();
+            if (rep == 0) continue;
+            const ns = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
+            times[rep - 1] = @as(f64, @floatFromInt(ns)) / 1e6;
+        }
+        if (self.repeats > 1) {
+            const samples = times[0..self.repeats];
+            std.mem.sort(f64, samples, {}, std.sort.asc(f64));
+            const median = (samples[(samples.len - 1) / 2] + samples[samples.len / 2]) * 0.5;
+            std.debug.print("  [KVQ packet 500K, {d}:1 GQA] {d:.3} ms median per Global visit, samples {any}\n", .{ self.n_rep, median, samples });
+        }
+        try drv.copySync(out.ptr, dout, out.len * 4);
+    }
+};
+
+test "KVQ packet 500K-row kernel microbenchmark (8 KV heads)" {
     var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer _ = safe.deinit();
     const alloc = safe.allocator();
@@ -3006,367 +3144,70 @@ test "KVQ fast part + LSE merge matches the fused kernel" {
     var pool = mp.MemPool.init(&drv);
     defer pool.deinit();
 
-    const rows: usize = 64;
-    const n_parts: usize = 2;
-    const part_rows: usize = rows / n_parts;
-    const G: usize = 1;
-    const n_head: usize = 1;
-    const n_rep: usize = 1;
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(kvq.D)));
-    const nwk_max: usize = 16;
-    const nwv_max: usize = 16;
-    const v_stride: usize = nwv_max + 1;
-    const slot = kvq.table_slot_bytes;
-
-    var prng = std.Random.DefaultPrng.init(0x8888);
-    const rnd = prng.random();
-    var kt: kvq.Table = .{};
-    var vt: kvq.Table = .{ .is_v = true };
-    var kref: [rows][kvq.D]f32 = undefined;
-    var vref: [rows][kvq.D]f32 = undefined;
-    var x: [kvq.D]f32 = undefined;
-    for (0..rows) |r| {
-        for (0..kvq.D) |i| x[i] = rnd.floatNorm(f32) * (if (i < 8) @as(f32, 2) else 0.5);
-        var krow: kvq.Q8Row = undefined;
-        kvq.quantQ8(&x, &krow);
-        kvq.dequantQ8(&krow, &kref[r]);
-        for (0..kvq.D) |i| x[i] = rnd.floatNorm(f32);
-        var vrow: kvq.Q8Row = undefined;
-        kvq.quantQ8(&x, &vrow);
-        kvq.dequantQ8(&vrow, &vref[r]);
-    }
-    var metric: [kvq.D * kvq.D]f64 = @splat(0);
-    for (0..kvq.D) |i| metric[i * kvq.D + i] = 1;
-    try kvq.fitTable(&kt, @ptrCast(&kref), rows, &metric, 4.0, false);
-    try kvq.fitTable(&vt, @ptrCast(&vref), rows, &metric, 4.0, true);
-    const nwk = kvq.packWords(&kt);
-    const nwv = kvq.packWords(&vt);
-
-    var kc: [rows * nwk_max]u32 = @splat(0);
-    var vc: [rows * v_stride]u32 = @splat(0);
-    var kinv: [kvq.D * kvq.D]i8 = undefined;
-    var v_inv: [kvq.D * kvq.D]i8 = undefined;
-    var kaux: [3 * kvq.D]f32 = undefined;
-    var vaux: [3 * kvq.D]f32 = undefined;
-    kvq.packTable(&kt, &kinv, &kaux);
-    kvq.packTable(&vt, &v_inv, &vaux);
-    var code: [kvq.D]i8 = undefined;
-    var gain: f32 = 1;
-    for (0..rows) |r| {
-        kvq.encodeRow(&kt, &kref[r], &code, null);
-        kvq.packRow(&kt, &code, 1, kc[r * nwk_max ..][0..nwk]);
-        kvq.encodeRow(&vt, &vref[r], &code, &gain);
-        kvq.packRow(&vt, &code, gain, vc[r * v_stride ..][0..v_stride]);
-    }
-    var tab: [2 * G * slot]u8 = @splat(0);
-    @memcpy(tab[0..kvq.D * kvq.D], std.mem.sliceAsBytes(&kinv));
-    @memcpy(tab[kvq.D * kvq.D ..][0 .. 3 * kvq.D * 4], std.mem.sliceAsBytes(&kaux));
-    @memcpy(tab[slot..][0 .. kvq.D * kvq.D], std.mem.sliceAsBytes(&v_inv));
-    @memcpy(tab[slot + kvq.D * kvq.D ..][0 .. 3 * kvq.D * 4], std.mem.sliceAsBytes(&vaux));
-
-    const q = try alloc.alloc(f32, n_head * kvq.D);
-    defer alloc.free(q);
-    for (q) |*v| v.* = rnd.floatNorm(f32);
-    var sink = [_]f32{0.2};
-
-    const d_q = try pool.allocDevice(q.len * 4, 64);
-    defer pool.freeDevice(d_q, q.len * 4);
-    const d_kc = try pool.allocDevice(kc.len * 4, 64);
-    defer pool.freeDevice(d_kc, kc.len * 4);
-    const d_vc = try pool.allocDevice(vc.len * 4, 64);
-    defer pool.freeDevice(d_vc, vc.len * 4);
-    const d_kinv = try pool.allocDevice(kinv.len, 64);
-    defer pool.freeDevice(d_kinv, kinv.len);
-    const d_kaux = try pool.allocDevice(@sizeOf(@TypeOf(kaux)), 64);
-    defer pool.freeDevice(d_kaux, @sizeOf(@TypeOf(kaux)));
-    const d_vinv = try pool.allocDevice(v_inv.len, 64);
-    defer pool.freeDevice(d_vinv, v_inv.len);
-    const d_vaux = try pool.allocDevice(@sizeOf(@TypeOf(vaux)), 64);
-    defer pool.freeDevice(d_vaux, @sizeOf(@TypeOf(vaux)));
-    const d_tab = try pool.allocDevice(tab.len, 64);
-    defer pool.freeDevice(d_tab, tab.len);
-    const d_sink = try pool.allocDevice(sink.len * 4, 64);
-    defer pool.freeDevice(d_sink, sink.len * 4);
-    const d_pm = try pool.allocDevice(n_parts * 4, 64);
-    defer pool.freeDevice(d_pm, n_parts * 4);
-    const d_pl = try pool.allocDevice(n_parts * 4, 64);
-    defer pool.freeDevice(d_pl, n_parts * 4);
-    const d_po = try pool.allocDevice(n_parts * kvq.D * 4, 64);
-    defer pool.freeDevice(d_po, n_parts * kvq.D * 4);
-    const d_out = try pool.allocDevice(kvq.D * 4, 64);
-    defer pool.freeDevice(d_out, kvq.D * 4);
-    const d_fused = try pool.allocDevice(kvq.D * 4, 64);
-    defer pool.freeDevice(d_fused, kvq.D * 4);
-
-    try drv.copySync(d_q, q.ptr, q.len * 4);
-    try drv.copySync(d_kc, &kc, kc.len * 4);
-    try drv.copySync(d_vc, &vc, vc.len * 4);
-    try drv.copySync(d_kinv, &kinv, kinv.len);
-    try drv.copySync(d_kaux, &kaux, @sizeOf(@TypeOf(kaux)));
-    try drv.copySync(d_vinv, &v_inv, v_inv.len);
-    try drv.copySync(d_vaux, &vaux, @sizeOf(@TypeOf(vaux)));
-    try drv.copySync(d_tab, &tab, tab.len);
-    try drv.copySync(d_sink, &sink, sink.len * 4);
-
-    const kp = try drv.createKernel(drv.mod_light.?, "kvq_fast_part_sg16");
-    defer drv.destroyKernel(kp);
-    for (0..n_parts) |part| {
-        try drv.setArg(kp, 0, d_q);
-        try drv.setArg(kp, 1, d_kc);
-        try drv.setArg(kp, 2, d_vc);
-        try drv.setArg(kp, 3, d_kinv);
-        try drv.setArg(kp, 4, d_kaux);
-        try drv.setArg(kp, 5, d_vinv);
-        try drv.setArg(kp, 6, d_vaux);
-        try drv.setArg(kp, 7, d_pm);
-        try drv.setArg(kp, 8, d_pl);
-        try drv.setArg(kp, 9, d_po);
-        try drv.setArg(kp, 10, @as(i32, @intCast(part)));
-        try drv.setArg(kp, 11, @as(i32, @intCast(n_parts)));
-        try drv.setArg(kp, 12, @as(i32, @intCast(part * part_rows)));
-        try drv.setArg(kp, 13, @as(i32, @intCast(part_rows)));
-        try drv.setArg(kp, 14, @as(i32, @intCast(G)));
-        try drv.setArg(kp, 15, @as(i32, @intCast(n_rep)));
-        try drv.setArg(kp, 16, @as(i32, @intCast(nwk)));
-        try drv.setArg(kp, 17, @as(i32, @intCast(nwv)));
-        try drv.setArg(kp, 18, @as(i32, 1));
-        try drv.setArg(kp, 19, scale);
-        try drv.launch(drv.imm_compute, kp, 1, 1, 1, 16, 1, 1);
-        try drv.appendBarrier(drv.imm_compute);
-    }
-    try drv.syncImm();
-
-    const km = try drv.createKernel(drv.mod_light.?, "kvq_lse_merge_sg16");
-    defer drv.destroyKernel(km);
-    try drv.setArg(km, 0, d_pm);
-    try drv.setArg(km, 1, d_pl);
-    try drv.setArg(km, 2, d_po);
-    try drv.setArg(km, 3, d_q);
-    try drv.setArg(km, 4, @as(usize, 0));
-    try drv.setArg(km, 5, d_sink);
-    try drv.setArg(km, 6, d_out);
-    try drv.setArg(km, 7, @as(i32, @intCast(n_parts)));
-    try drv.setArg(km, 8, @as(i32, @intCast(n_head)));
-    try drv.setArg(km, 9, @as(i32, @intCast(n_rep)));
-    try drv.setArg(km, 10, @as(i32, @intCast(G)));
-    try drv.setArg(km, 11, @as(i32, 0));
-    try drv.setArg(km, 12, scale);
-    try drv.launch(drv.imm_compute, km, 1, 1, 1, 128, 1, 1);
-    try drv.appendBarrier(drv.imm_compute);
-    try drv.syncImm();
-
-    const kf = try drv.createKernel(drv.mod_light.?, "kvq_attn_fused_sg16");
-    defer drv.destroyKernel(kf);
-    try drv.setArg(kf, 0, d_q);
-    try drv.setArg(kf, 1, d_kc);
-    try drv.setArg(kf, 2, d_vc);
-    try drv.setArg(kf, 3, d_tab);
-    try drv.setArg(kf, 4, @as(usize, 0));
-    try drv.setArg(kf, 5, @as(usize, 0));
-    try drv.setArg(kf, 6, d_sink);
-    try drv.setArg(kf, 7, d_fused);
-    try drv.setArg(kf, 8, @as(i32, 1));
-    try drv.setArg(kf, 9, @as(i32, @intCast(n_head)));
-    try drv.setArg(kf, 10, @as(i32, @intCast(G)));
-    try drv.setArg(kf, 11, @as(i32, @intCast(n_rep)));
-    try drv.setArg(kf, 12, @as(i32, 1));
-    try drv.setArg(kf, 13, @as(i32, @intCast(rows)));
-    try drv.setArg(kf, 14, @as(i32, @intCast(rows)));
-    try drv.setArg(kf, 15, @as(i32, 0));
-    try drv.setArg(kf, 16, @as(i32, @intCast(nwk)));
-    try drv.setArg(kf, 17, @as(i32, @intCast(nwv)));
-    try drv.setArg(kf, 18, @as(i32, 1));
-    try drv.setArg(kf, 19, @as(i32, @intCast(rows * G * nwk_max)));
-    try drv.setArg(kf, 20, @as(i32, @intCast(rows * G * v_stride)));
-    try drv.setArg(kf, 21, @as(i32, @intCast(2 * G * slot)));
-    try drv.setArg(kf, 22, scale);
-    try drv.launch(drv.imm_compute, kf, 1, 1, 1, 128, 1, 1);
-    try drv.appendBarrier(drv.imm_compute);
-    try drv.syncImm();
-
-    const got = try alloc.alloc(f32, kvq.D);
-    defer alloc.free(got);
-    const ref = try alloc.alloc(f32, kvq.D);
-    defer alloc.free(ref);
-    try drv.copySync(got.ptr, d_out, kvq.D * 4);
-    try drv.copySync(ref.ptr, d_fused, kvq.D * 4);
-    var md: f32 = 0;
-    for (got, ref) |a, b| md = @max(md, @abs(a - b));
-    std.debug.print("  [KVQ fast+merge vs fused] max_diff={e:.3}\n", .{md});
-    try std.testing.expect(md < 2e-5);
-}
-
-test "KVQ fast path 500K-row kernel microbenchmark (8 KV heads)" {
-    var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
-    defer _ = safe.deinit();
-    const alloc = safe.allocator();
-    var drv = try openTestGpu();
-    defer drv.deinit();
-    try drv.loadEmbeddedModules();
-    var pool = mp.MemPool.init(&drv);
-    defer pool.deinit();
-    var threaded: std.Io.Threaded = .init(alloc, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    const G: usize = 8;
-    const total_rows: usize = 500_000;
-    const chunk: usize = 8192;
-    const n_chunks: usize = (total_rows + chunk - 1) / chunk;
-    const nwk: usize = 8;
-    const nwv: usize = 4;
-    const v_stride: usize = nwv + 1;
-    const slot = kvq.table_slot_bytes;
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(kvq.D)));
-
-    const kc = try alloc.alloc(u32, total_rows * G * nwk);
+    const G = kvq.G;
+    const total_rows = 500_000;
+    const chunks = (total_rows + kvq.chunk_rows - 1) / kvq.chunk_rows;
+    const heads = G * kvq.n_rep;
+    const k_page = kvq.chunk_rows * kvq.k_packet_capacity;
+    const v_page = kvq.chunk_rows * kvq.v_packet_capacity;
+    const kc = try alloc.alloc(u8, chunks * G * k_page);
     defer alloc.free(kc);
-    const vc = try alloc.alloc(u32, total_rows * G * v_stride);
+    const vc = try alloc.alloc(u8, chunks * G * v_page);
     defer alloc.free(vc);
-    const kpat = try alloc.alloc(u32, chunk * G * nwk);
-    defer alloc.free(kpat);
-    const vpat = try alloc.alloc(u32, chunk * G * v_stride);
-    defer alloc.free(vpat);
-    for (kpat, 0..) |*v, i| v.* = @truncate((i *% 2654435761) >> 7);
-    for (vpat, 0..) |*v, i| v.* = @truncate((i *% 2246822519) >> 9);
-    var off: usize = 0;
-    while (off < kc.len) : (off += kpat.len) {
-        const n = @min(kpat.len, kc.len - off);
-        @memcpy(kc[off..][0..n], kpat[0..n]);
-    }
-    off = 0;
-    while (off < vc.len) : (off += vpat.len) {
-        const n = @min(vpat.len, vc.len - off);
-        @memcpy(vc[off..][0..n], vpat[0..n]);
-    }
+    const tab = try alloc.alignedAlloc(u8, .of(f32), chunks * G * 2 * kvq.packet_slot_bytes);
+    defer alloc.free(tab);
 
     var prng = std.Random.DefaultPrng.init(0x9999);
     const rnd = prng.random();
-    var x: [kvq.D]f32 = undefined;
-    var xrows: [64 * kvq.D]f32 = undefined;
-    for (0..64) |r| {
-        for (0..kvq.D) |i| x[i] = rnd.floatNorm(f32) * (if (i < 8) @as(f32, 2) else 0.5);
-        @memcpy(xrows[r * kvq.D ..][0..kvq.D], &x);
-    }
+    var x: [64][kvq.D]f32 = undefined;
+    for (&x) |*row| for (row, 0..) |*v, i| {
+        v.* = rnd.floatNorm(f32) * (if (i < 8) @as(f32, 2) else 0.5);
+    };
     var kt: kvq.Table = .{};
-    var vt: kvq.Table = .{ .is_v = true };
+    var vt: kvq.Table = .{};
     var metric: [kvq.D * kvq.D]f64 = @splat(0);
     for (0..kvq.D) |i| metric[i * kvq.D + i] = 1;
-    try kvq.fitTable(&kt, &xrows, 64, &metric, 2.0, false);
-    try kvq.fitTable(&vt, &xrows, 64, &metric, 1.0, true);
-    var kinv: [kvq.D * kvq.D]i8 = undefined;
-    var v_inv: [kvq.D * kvq.D]i8 = undefined;
-    var kaux: [3 * kvq.D]f32 = undefined;
-    var vaux: [3 * kvq.D]f32 = undefined;
-    kvq.packTable(&kt, &kinv, &kaux);
-    kvq.packTable(&vt, &v_inv, &vaux);
-    var tab: [2 * G * slot]u8 = @splat(0);
-    for (0..G) |g| {
-        @memcpy(tab[(2 * g) * slot ..][0 .. kvq.D * kvq.D], std.mem.sliceAsBytes(&kinv));
-        @memcpy(tab[(2 * g) * slot + kvq.D * kvq.D ..][0 .. 3 * kvq.D * 4], std.mem.sliceAsBytes(&kaux));
-        @memcpy(tab[(2 * g + 1) * slot ..][0 .. kvq.D * kvq.D], std.mem.sliceAsBytes(&v_inv));
-        @memcpy(tab[(2 * g + 1) * slot + kvq.D * kvq.D ..][0 .. 3 * kvq.D * 4], std.mem.sliceAsBytes(&vaux));
+    try kvq.fitTable(&kt, @ptrCast(&x), x.len, &metric, 2.0, false);
+    try kvq.fitTable(&vt, @ptrCast(&x), x.len, &metric, 1.0, true);
+    kvq.PacketLayout.fit(&kt, false);
+    kvq.PacketLayout.fit(&vt, true);
+    @memset(kc, 0);
+    @memset(vc, 0);
+    for (0..chunks * G) |i| {
+        const start = i * 2 * kvq.packet_slot_bytes;
+        const k = kvq.packPacketTable(&kt, false, tab[start..]);
+        const v = kvq.packPacketTable(&vt, true, tab[start + kvq.packet_slot_bytes ..]);
+        rnd.bytes(kc[i * k_page ..][0 .. k.count * kvq.chunk_rows]);
+        rnd.bytes(vc[i * v_page ..][0 .. v.count * kvq.chunk_rows]);
     }
 
-    const q = try alloc.alloc(f32, G * kvq.D);
-    defer alloc.free(q);
-    for (q) |*v| v.* = rnd.floatNorm(f32);
-    const sink = try alloc.alloc(f32, G);
-    defer alloc.free(sink);
-    for (sink) |*v| v.* = 0.1;
+    var q: [heads * kvq.D]f32 = undefined;
+    for (&q) |*v| v.* = rnd.floatNorm(f32);
+    const sink: [heads]f32 = @splat(0.1);
+    var out: [heads * kvq.D]f32 = undefined;
+    const bench: KvqPacketRun = .{ .rows = total_rows, .n_head = heads, .n_rep = kvq.n_rep, .repeats = 6 };
+    try bench.run(&drv, &pool, kc, vc, tab, &q, &.{}, &sink, &out);
+    for (out) |v| try std.testing.expect(std.math.isFinite(v));
 
-    const d_kc = try pool.allocDevice(kc.len * 4, 64);
-    defer pool.freeDevice(d_kc, kc.len * 4);
-    const d_vc = try pool.allocDevice(vc.len * 4, 64);
-    defer pool.freeDevice(d_vc, vc.len * 4);
-    const d_tab = try pool.allocDevice(tab.len, 64);
-    defer pool.freeDevice(d_tab, tab.len);
-    const d_kinv = try pool.allocDevice(kinv.len, 64);
-    defer pool.freeDevice(d_kinv, kinv.len);
-    const d_kaux = try pool.allocDevice(@sizeOf(@TypeOf(kaux)), 64);
-    defer pool.freeDevice(d_kaux, @sizeOf(@TypeOf(kaux)));
-    const d_vinv = try pool.allocDevice(v_inv.len, 64);
-    defer pool.freeDevice(d_vinv, v_inv.len);
-    const d_vaux = try pool.allocDevice(@sizeOf(@TypeOf(vaux)), 64);
-    defer pool.freeDevice(d_vaux, @sizeOf(@TypeOf(vaux)));
-    const d_q = try pool.allocDevice(q.len * 4, 64);
-    defer pool.freeDevice(d_q, q.len * 4);
-    const d_sink = try pool.allocDevice(sink.len * 4, 64);
-    defer pool.freeDevice(d_sink, sink.len * 4);
-    const d_pm = try pool.allocDevice(G * n_chunks * 4, 64);
-    defer pool.freeDevice(d_pm, G * n_chunks * 4);
-    const d_pl = try pool.allocDevice(G * n_chunks * 4, 64);
-    defer pool.freeDevice(d_pl, G * n_chunks * 4);
-    const d_po = try pool.allocDevice(G * n_chunks * kvq.D * 4, 64);
-    defer pool.freeDevice(d_po, G * n_chunks * kvq.D * 4);
-    const d_out = try pool.allocDevice(G * kvq.D * 4, 64);
-    defer pool.freeDevice(d_out, G * kvq.D * 4);
-
-    try drv.copySync(d_kc, kc.ptr, kc.len * 4);
-    try drv.copySync(d_vc, vc.ptr, vc.len * 4);
-    try drv.copySync(d_tab, &tab, tab.len);
-    try drv.copySync(d_kinv, &kinv, kinv.len);
-    try drv.copySync(d_kaux, &kaux, @sizeOf(@TypeOf(kaux)));
-    try drv.copySync(d_vinv, &v_inv, v_inv.len);
-    try drv.copySync(d_vaux, &vaux, @sizeOf(@TypeOf(vaux)));
-    try drv.copySync(d_q, q.ptr, q.len * 4);
-    try drv.copySync(d_sink, sink.ptr, sink.len * 4);
-
-    const kp = try drv.createKernel(drv.mod_light.?, "kvq_fast_part_sg16");
-    defer drv.destroyKernel(kp);
-    const km = try drv.createKernel(drv.mod_light.?, "kvq_lse_merge_sg16");
-    defer drv.destroyKernel(km);
-
-    var best_ns: u64 = std.math.maxInt(u64);
-    for (0..3) |rep| {
-        const t0 = std.Io.Clock.awake.now(io);
-        for (0..n_chunks) |c| {
-            const r0 = c * chunk;
-            const nr = @min(chunk, total_rows - r0);
-            try drv.setArg(kp, 0, d_q);
-            try drv.setArg(kp, 1, d_kc);
-            try drv.setArg(kp, 2, d_vc);
-            try drv.setArg(kp, 3, d_kinv);
-            try drv.setArg(kp, 4, d_kaux);
-            try drv.setArg(kp, 5, d_vinv);
-            try drv.setArg(kp, 6, d_vaux);
-            try drv.setArg(kp, 7, d_pm);
-            try drv.setArg(kp, 8, d_pl);
-            try drv.setArg(kp, 9, d_po);
-            try drv.setArg(kp, 10, @as(i32, @intCast(c)));
-            try drv.setArg(kp, 11, @as(i32, @intCast(n_chunks)));
-            try drv.setArg(kp, 12, @as(i32, @intCast(r0)));
-            try drv.setArg(kp, 13, @as(i32, @intCast(nr)));
-            try drv.setArg(kp, 14, @as(i32, @intCast(G)));
-            try drv.setArg(kp, 15, @as(i32, 1));
-            try drv.setArg(kp, 16, @as(i32, @intCast(nwk)));
-            try drv.setArg(kp, 17, @as(i32, @intCast(nwv)));
-            try drv.setArg(kp, 18, @as(i32, 0));
-            try drv.setArg(kp, 19, scale);
-            try drv.launch(drv.imm_compute, kp, @intCast(G), 1, 1, 16, 1, 1);
+    // The original benchmark used one Q head per KV head. Keep that shape
+    // alongside the complete 24-query-head Global visit.
+    var single = bench;
+    single.n_head = G;
+    single.n_rep = 1;
+    var single_q: [G][kvq.D]f32 = undefined;
+    for (&single_q, 0..) |*head, g| head.* = q[g * kvq.n_rep * kvq.D ..][0..kvq.D].*;
+    var single_out: [G][kvq.D]f32 = undefined;
+    const single_q_flat: *const [G * kvq.D]f32 = @ptrCast(&single_q);
+    const single_out_flat: *[G * kvq.D]f32 = @ptrCast(&single_out);
+    try single.run(&drv, &pool, kc, vc, tab, single_q_flat, &.{}, sink[0..G], single_out_flat);
+    var diff: f32 = 0;
+    for (&single_out, 0..) |*head, g| {
+        const shared = out[g * kvq.n_rep * kvq.D ..][0..kvq.D];
+        for (head, shared) |a, b| {
+            try std.testing.expect(std.math.isFinite(a));
+            diff = @max(diff, @abs(a - b));
         }
-        try drv.setArg(km, 0, d_pm);
-        try drv.setArg(km, 1, d_pl);
-        try drv.setArg(km, 2, d_po);
-        try drv.setArg(km, 3, d_q);
-        try drv.setArg(km, 4, @as(usize, 0));
-        try drv.setArg(km, 5, d_sink);
-        try drv.setArg(km, 6, d_out);
-        try drv.setArg(km, 7, @as(i32, @intCast(n_chunks)));
-        try drv.setArg(km, 8, @as(i32, @intCast(G)));
-        try drv.setArg(km, 9, @as(i32, 1));
-        try drv.setArg(km, 10, @as(i32, @intCast(G)));
-        try drv.setArg(km, 11, @as(i32, 0));
-        try drv.setArg(km, 12, scale);
-        try drv.launch(drv.imm_compute, km, @intCast(G), 1, 1, 128, 1, 1);
-        try drv.syncImm();
-        const ns: u64 = @intCast(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
-        best_ns = @min(best_ns, ns);
-        std.debug.print("  [KVQ fast 500K] rep={d} {d:.3} ms (one Global visit), {d:.3} ms for 8 visits\n", .{
-            rep,
-            @as(f64, @floatFromInt(ns)) / 1e6,
-            @as(f64, @floatFromInt(ns)) * 8.0 / 1e6,
-        });
     }
-    try std.testing.expect(best_ns > 0);
+    std.debug.print("  [KVQ packet 500K, shared vs per-query] max_diff={e:.6}\n", .{diff});
+    try std.testing.expect(diff < 1e-5);
 }

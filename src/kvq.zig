@@ -415,12 +415,16 @@ pub fn fitCov(t: *Table, mu: *const [D]f32, cov: *const [D * D]f64, n_tok: usize
 
 /// bits (reverse water-filling of sigma^2) and step from sigma.
 pub fn fitBits(t: *Table, avg_bits: f32) void {
+    fitBitsCapped(t, avg_bits, 8);
+}
+
+fn fitBitsCapped(t: *Table, avg_bits: f32, max_bits: u8) void {
     var variance: [D]f64 = undefined;
     for (0..D) |c| {
         const s: f64 = t.sigma[c];
         variance[c] = s * s;
     }
-    allocBits(&variance, avg_bits, 8, &t.bits);
+    allocBits(&variance, avg_bits, max_bits, &t.bits);
     for (0..D) |c| t.step[c] = gauss_step[t.bits[c]] * t.sigma[c];
 }
 
@@ -517,6 +521,69 @@ pub fn packWords(t: *const Table) usize {
     return (sum + 31) / 32;
 }
 
+pub const tile_rows = 16;
+pub const part_rows = 1024;
+pub const k_packet_capacity: usize = 36;
+pub const v_packet_capacity: usize = 18;
+pub const packet_slot_bytes = table_slot_bytes + @sizeOf(PacketLayout);
+
+/// Coordinates stay in packTable's order. Each field records its starting bit
+/// in a row of byte packets. Zero-width coordinates have no field.
+pub const PacketLayout = extern struct {
+    count: u32,
+    field: [D]u16,
+
+    pub fn init(t: *const Table) PacketLayout {
+        var perm: [D]u8 = undefined;
+        packPerm(t, &perm);
+        var layout: PacketLayout = .{ .count = 0, .field = @splat(0) };
+        var used: [D]u8 = @splat(0);
+        for (perm, 0..) |c, pc| {
+            const bits = t.bits[c];
+            if (bits == 0) break;
+            var b: usize = 0;
+            while (used[b] + bits > 8) : (b += 1) {}
+            layout.count = @max(layout.count, @as(u32, @intCast(b + 1)));
+            layout.field[pc] = @intCast(b * 8 + used[b]);
+            used[b] += bits;
+        }
+        return layout;
+    }
+
+    /// Keep the original water-filling allocation whenever it fits. Capping
+    /// at two bits guarantees exact packing if the wider widths fragment.
+    pub fn fit(t: *Table, is_value: bool) void {
+        const capacity = if (is_value) v_packet_capacity else k_packet_capacity;
+        const avg_bits: f32 = @floatFromInt(if (is_value) bits_v else bits_k);
+        for ([_]u8{ 4, 2 }) |cap| {
+            if (init(t).count <= capacity) return;
+            fitBitsCapped(t, avg_bits, cap);
+        }
+        std.debug.assert(init(t).count <= capacity);
+    }
+
+    /// Transpose byte packets over sixteen consecutive token rows. The
+    /// optional half-precision gain follows the V packets in every tile.
+    pub fn pack(self: *const PacketLayout, t: *const Table, perm: *const [D]u8, code: *const [D]i8, gain: ?f32, rows: []u8, r: usize) void {
+        const lane = r % tile_rows;
+        const stride = self.count + 2 * @as(usize, @intFromBool(gain != null));
+        const tile = rows[r / tile_rows * stride * tile_rows ..][0 .. stride * tile_rows];
+        for (0..stride) |b| tile[b * tile_rows + lane] = 0;
+        for (perm, 0..) |c, pc| {
+            const bits = t.bits[c];
+            if (bits == 0) break;
+            const raw: u8 = @intCast(@as(i16, code[c]) + (@as(i16, 1) << @intCast(bits - 1)));
+            const field = self.field[pc];
+            tile[@as(usize, field / 8) * tile_rows + lane] |= raw << @as(u3, @truncate(field));
+        }
+        if (gain) |g| {
+            const raw: u16 = @bitCast(@as(f16, @floatCast(g)));
+            tile[self.count * tile_rows + lane] = @truncate(raw);
+            tile[(self.count + 1) * tile_rows + lane] = @truncate(raw >> 8);
+        }
+    }
+};
+
 /// Pack one row: `words.len == packWords(t)` (K) or `+1` for a V gain word.
 pub fn packRow(t: *const Table, code: *const [D]i8, gain: f32, words: []u32) void {
     const nw = packWords(t);
@@ -566,6 +633,10 @@ pub fn unpackRow(t: *const Table, words: []const u32, code: *[D]i8, gain: ?*f32)
 /// The device table slot: int8 inverse (per-component scale) then
 /// `aux = [step*scale (D), mu (D), bits (D)]`.
 pub fn packTable(t: *const Table, inv_i8: *[D * D]i8, aux: *[3 * D]f32) void {
+    packInverse(t, t.is_v, inv_i8, aux);
+}
+
+fn packInverse(t: *const Table, is_value: bool, inv_i8: *[D * D]i8, aux: *[3 * D]f32) void {
     var perm: [D]u8 = undefined;
     packPerm(t, &perm);
     // `c` is the packed position and `pc` the codec component, exactly as in
@@ -580,7 +651,7 @@ pub fn packTable(t: *const Table, inv_i8: *[D * D]i8, aux: *[3 * D]f32) void {
         const s = m / 127;
         for (0..D) |i| {
             const q: i8 = if (s > 0) @intFromFloat(std.math.clamp(@round(t.inv[pc * D + i] / s), -127, 127)) else 0;
-            if (t.is_v) {
+            if (is_value) {
                 inv_i8[c * D + i] = q;
             } else {
                 inv_i8[i * D + c] = q;
@@ -590,6 +661,17 @@ pub fn packTable(t: *const Table, inv_i8: *[D * D]i8, aux: *[3 * D]f32) void {
         aux[2 * D + c] = @floatFromInt(t.bits[pc]);
     }
     for (0..D) |i| aux[D + i] = t.mu[i];
+}
+
+/// Packet kernels always use [packed][dim] for V, including gain-free V.
+pub fn packPacketTable(t: *const Table, is_value: bool, dst: []u8) PacketLayout {
+    const inv: *[D * D]i8 = @ptrCast(dst[0 .. D * D]);
+    const aux: *[3 * D]f32 = @ptrCast(@alignCast(dst[D * D ..].ptr));
+    packInverse(t, is_value, inv, aux);
+    const layout = PacketLayout.init(t);
+    std.debug.assert(layout.count <= if (is_value) v_packet_capacity else k_packet_capacity);
+    @memcpy(dst[table_slot_bytes..][0..@sizeOf(PacketLayout)], std.mem.asBytes(&layout));
+    return layout;
 }
 
 // ---------------------------------------------------------------------------
@@ -709,6 +791,56 @@ test "packed rows round-trip" {
     var back: [D]i8 = undefined;
     unpackRow(&t, words[0..nw], &back, null);
     try testing.expectEqualSlices(i8, &code, &back);
+}
+
+test "packet layout keeps every field within one byte across SIMD tiles" {
+    var table: Table = .{};
+    @memcpy(table.bits[0..6], &[_]u8{ 8, 4, 4, 3, 3, 2 });
+    const layout = PacketLayout.init(&table);
+    try testing.expectEqual(@as(u32, 3), layout.count);
+    var perm: [D]u8 = undefined;
+    packPerm(&table, &perm);
+    const stride = 3 + 2;
+    var tiles: [2 * tile_rows * stride]u8 = @splat(0);
+    var code: [D]i8 = @splat(0);
+    for (0..tile_rows + 1) |r| {
+        for (table.bits[0..6], 0..) |bits, c| {
+            const mid = @as(usize, 1) << @intCast(bits - 1);
+            code[c] = @intCast(@as(i16, @intCast((r + c) % (2 * mid))) - @as(i16, @intCast(mid)));
+        }
+        layout.pack(&table, &perm, &code, 1.25, &tiles, r);
+        const tile = tiles[r / tile_rows * tile_rows * stride ..];
+        const lane = r % tile_rows;
+        for (perm[0..6], 0..) |c, pc| {
+            const bits = table.bits[c];
+            const field = layout.field[pc];
+            const shift: u3 = @truncate(field);
+            try testing.expect(@as(usize, shift) + bits <= 8);
+            const raw = @as(u16, tile[@as(usize, field / 8) * tile_rows + lane]) >> shift;
+            const mid = @as(u16, 1) << @intCast(bits - 1);
+            const decoded = @as(i16, @intCast(raw & (2 * mid - 1))) - @as(i16, @intCast(mid));
+            try testing.expectEqual(@as(i16, code[c]), decoded);
+        }
+        const gain = @as(u16, tile[3 * tile_rows + lane]) | (@as(u16, tile[4 * tile_rows + lane]) << 8);
+        try testing.expectEqual(@as(f16, 1.25), @as(f16, @bitCast(gain)));
+    }
+}
+
+test "packet fit preserves the bit budget when wide fields fragment" {
+    inline for (.{ false, true }) |is_value| {
+        const bits = if (is_value) bits_v * D else bits_k * D;
+        const capacity = if (is_value) v_packet_capacity else k_packet_capacity;
+        var table: Table = .{};
+        @memset(&table.sigma, 1);
+        @memset(table.bits[0 .. bits / 5], 5);
+        table.bits[bits / 5] = bits % 5;
+        try testing.expect(PacketLayout.init(&table).count > capacity);
+        PacketLayout.fit(&table, is_value);
+        var total: usize = 0;
+        for (table.bits) |width| total += width;
+        try testing.expectEqual(bits, total);
+        try testing.expect(PacketLayout.init(&table).count <= capacity);
+    }
 }
 
 test "packed table preserves the inverse up to int8 scale" {
@@ -874,19 +1006,17 @@ pub fn budget(n_tokens: usize, resident_cap: usize) Budget {
     const layers: usize = 8;
     const row_bytes: usize = 2 * 136; // K row + V row
     const n_chunks = (n_tokens + chunk_rows - 1) / chunk_rows;
-    const nwk: usize = (bits_k * D + 31) / 32;
-    const nwv: usize = (bits_v * D + 31) / 32;
-    // Inkling V is RMS-normalized: GGML_KVQ_NO_VGAIN, no gain word.
-    const code_row: usize = (nwk + nwv) * @sizeOf(u32);
+    const lay: StoreLayout = .{};
+    const code_bytes = n_chunks * (lay.kcBytes() + lay.vcBytes());
     const cap_tot = n_sink + resident_cap + 1;
     return .{
         .n_tokens = n_tokens,
         .n_chunks = n_chunks,
         .host_q8 = n_tokens * layers * G * row_bytes,
-        .host_codes = n_tokens * layers * G * code_row,
-        .host_tables = n_chunks * layers * 2 * G * table_slot_bytes,
-        .vram_codes = n_tokens * layers * G * code_row,
-        .vram_tables = n_chunks * layers * 2 * G * table_slot_bytes,
+        .host_codes = code_bytes,
+        .host_tables = n_chunks * lay.tabBytes(),
+        .vram_codes = code_bytes,
+        .vram_tables = n_chunks * lay.tabBytes(),
         .resident = layers * G * cap_tot * row_bytes,
     };
 }
@@ -903,10 +1033,9 @@ test "Q8_0 row round-trip" {
 
 test "two-tier budget at 500K" {
     const b = budget(500_000, 4096);
-    // Codes + tables are ~1.56 GiB, not a few hundred MiB: 8 Global layers,
-    // 8 KV heads, K2V1 plus a 17,920-byte table slot per (head, K|V, chunk).
+    // Include the worst-case packet capacities and one padded final page.
     try testing.expect(b.vramCodesTables() > 1_500 * 1024 * 1024);
-    try testing.expect(b.vramCodesTables() < 1_700 * 1024 * 1024);
+    try testing.expect(b.vramCodesTables() < 1_850 * 1024 * 1024);
     // Exact host rows dominate: 17,408 B/token = 8.3 GiB at 500K.
     try testing.expect(b.host_q8 > 8_000 * 1024 * 1024);
     try testing.expect(b.resident < 100 * 1024 * 1024);
@@ -962,21 +1091,28 @@ pub const StoreLayout = struct {
     n_layers: usize = 8,
     G: usize = G,
     rows: usize = chunk_rows,
-    nwk: usize = 8,
-    nwv: usize = 4,
     v_gain: bool = false,
 
+    fn tileRows(self: StoreLayout) usize {
+        return std.mem.alignForward(usize, self.rows, tile_rows);
+    }
+    fn kcHeadBytes(self: StoreLayout) usize {
+        return self.tileRows() * k_packet_capacity;
+    }
+    fn vcHeadBytes(self: StoreLayout) usize {
+        return self.tileRows() * (v_packet_capacity + 2 * @as(usize, @intFromBool(self.v_gain)));
+    }
     pub fn q8Bytes(self: StoreLayout) usize {
         return self.n_layers * self.G * self.rows * 2 * @sizeOf(Q8Row);
     }
     pub fn kcBytes(self: StoreLayout) usize {
-        return self.n_layers * self.G * self.rows * self.nwk * @sizeOf(u32);
+        return self.n_layers * self.G * self.kcHeadBytes();
     }
     pub fn vcBytes(self: StoreLayout) usize {
-        return self.n_layers * self.G * self.rows * (self.nwv + @intFromBool(self.v_gain)) * @sizeOf(u32);
+        return self.n_layers * self.G * self.vcHeadBytes();
     }
     pub fn tabBytes(self: StoreLayout) usize {
-        return self.n_layers * 2 * self.G * table_slot_bytes;
+        return self.n_layers * 2 * self.G * packet_slot_bytes;
     }
     pub fn pageBytes(self: StoreLayout) usize {
         return self.q8Bytes() + self.kcBytes() + self.vcBytes() + self.tabBytes();
@@ -987,7 +1123,7 @@ pub const HostPage = struct {
     q8: []u8,
     kc: []u8,
     vc: []u8,
-    tab: []u8,
+    tab: []align(@alignOf(f32)) u8,
 };
 
 /// A pool of chunk pages. Pages are allocated on first take and their
@@ -1047,7 +1183,7 @@ pub const PagePool = struct {
             errdefer self.allocator.free(kc);
             const vc = try self.allocator.alloc(u8, self.lay.vcBytes());
             errdefer self.allocator.free(vc);
-            const tab = try self.allocator.alloc(u8, self.lay.tabBytes());
+            const tab = try self.allocator.alignedAlloc(u8, .of(f32), self.lay.tabBytes());
             self.pages[page] = .{ .q8 = q8, .kc = kc, .vc = vc, .tab = tab };
         }
         self.hold[page] += 1;
@@ -1078,29 +1214,27 @@ pub const PagePool = struct {
         const off = (layer * self.lay.G + head) * stride + pos * 2 * @sizeOf(Q8Row);
         return p.q8[off..][0 .. 2 * @sizeOf(Q8Row)];
     }
-    /// Packed K/V code row of (layer, head, position) in its page.
-    pub fn kcPtr(self: *PagePool, page: usize, layer: usize, head: usize, pos: usize) []u8 {
+    /// Tiled K code storage for a head. The table gives the active stride.
+    pub fn kcPtr(self: *PagePool, page: usize, layer: usize, head: usize) []u8 {
         const p = self.pages[page].?;
-        const row = self.lay.nwk * @sizeOf(u32);
-        const off = (layer * self.lay.G + head) * self.lay.rows * row + pos * row;
-        return p.kc[off..][0..row];
+        const bytes = self.lay.kcHeadBytes();
+        return p.kc[(layer * self.lay.G + head) * bytes ..][0..bytes];
     }
-    pub fn vcPtr(self: *PagePool, page: usize, layer: usize, head: usize, pos: usize) []u8 {
+    pub fn vcPtr(self: *PagePool, page: usize, layer: usize, head: usize) []u8 {
         const p = self.pages[page].?;
-        const row = (self.lay.nwv + @intFromBool(self.lay.v_gain)) * @sizeOf(u32);
-        const off = (layer * self.lay.G + head) * self.lay.rows * row + pos * row;
-        return p.vc[off..][0..row];
+        const bytes = self.lay.vcHeadBytes();
+        return p.vc[(layer * self.lay.G + head) * bytes ..][0..bytes];
     }
-    /// Table slot (int8 inverse then aux floats) of (layer, head, K|V).
+    /// Int8 inverse, aux floats and packet layout of (layer, head, K|V).
     pub fn tabPtr(self: *PagePool, page: usize, layer: usize, head: usize, is_v: bool) []u8 {
         const p = self.pages[page].?;
-        const off = ((layer * 2 * self.lay.G) + 2 * head + @intFromBool(is_v)) * table_slot_bytes;
-        return p.tab[off..][0..table_slot_bytes];
+        const off = ((layer * 2 * self.lay.G) + 2 * head + @intFromBool(is_v)) * packet_slot_bytes;
+        return p.tab[off..][0..packet_slot_bytes];
     }
 };
 
 test "page pool allocates lazily and frees at zero holders" {
-    const lay = StoreLayout{ .n_layers = 2, .G = 2, .rows = 16, .nwk = 8, .nwv = 4 };
+    const lay = StoreLayout{ .n_layers = 2, .G = 2, .rows = 16 };
     var pool = try PagePool.init(testing.allocator, lay, 4);
     defer pool.deinit();
     try testing.expectEqual(@as(usize, 0), pool.hostBytes());
@@ -1616,27 +1750,22 @@ pub const KvqCache = struct {
         return self.pool.rowPtr(@intCast(pg), layer, head, pos);
     }
 
-    pub fn kc(self: *KvqCache, chunk: usize, layer: usize, head: usize, pos: usize) []u8 {
+    pub fn kc(self: *KvqCache, chunk: usize, layer: usize, head: usize) []u8 {
         const pg = self.page_of[chunk];
         std.debug.assert(pg >= 0);
-        return self.pool.kcPtr(@intCast(pg), layer, head, pos);
+        return self.pool.kcPtr(@intCast(pg), layer, head);
     }
 
-    pub fn vc(self: *KvqCache, chunk: usize, layer: usize, head: usize, pos: usize) []u8 {
+    pub fn vc(self: *KvqCache, chunk: usize, layer: usize, head: usize) []u8 {
         const pg = self.page_of[chunk];
         std.debug.assert(pg >= 0);
-        return self.pool.vcPtr(@intCast(pg), layer, head, pos);
+        return self.pool.vcPtr(@intCast(pg), layer, head);
     }
 
     pub fn tab(self: *KvqCache, chunk: usize, layer: usize, head: usize, is_v: bool) []u8 {
         const pg = self.page_of[chunk];
         std.debug.assert(pg >= 0);
         return self.pool.tabPtr(@intCast(pg), layer, head, is_v);
-    }
-
-    fn u32Slice(buf: []u8) []u32 {
-        std.debug.assert(buf.len % 4 == 0);
-        return @as([*]u32, @ptrCast(@alignCast(buf.ptr)))[0 .. buf.len / 4];
     }
 
     /// Fit and encode one 8K chunk of one attention layer: K/V tables from
@@ -1655,6 +1784,7 @@ pub const KvqCache = struct {
         v_gain: bool,
     ) !void {
         if (n_rows > self.lay.rows or k_rows.len < n_rows * self.lay.G or v_rows.len < n_rows * self.lay.G) return error.NoRows;
+        if (self.lay.G != G or layer >= self.lay.n_layers or v_gain != self.lay.v_gain) return error.InvalidLayout;
         var tables: ChunkTables = .{};
         try fitChunk(self.allocator, k_rows, v_rows, n_rows, k_metric, wo_gram, gate_mean, v_gain, &tables);
         _ = try self.reserve(chunk);
@@ -1662,28 +1792,40 @@ pub const KvqCache = struct {
         var code: [D]i8 = undefined;
         var gain: f32 = 1;
         for (0..self.lay.G) |g| {
+            const kt = &tables.k[g];
+            const vt = &tables.v[g];
+            PacketLayout.fit(kt, false);
+            PacketLayout.fit(vt, true);
+            const kp = packPacketTable(kt, false, self.tab(chunk, layer, g, false));
+            const vp = packPacketTable(vt, true, self.tab(chunk, layer, g, true));
+            const k_codes = self.kc(chunk, layer, g);
+            const v_codes = self.vc(chunk, layer, g);
+            @memset(k_codes, 0);
+            @memset(v_codes, 0);
+            var kperm: [D]u8 = undefined;
+            var vperm: [D]u8 = undefined;
+            packPerm(kt, &kperm);
+            packPerm(vt, &vperm);
             for (0..n_rows) |r| {
                 const q8k = self.q8(chunk, layer, g, r);
                 @memcpy(q8k[0..@sizeOf(Q8Row)], std.mem.asBytes(&k_rows[r * self.lay.G + g]));
                 @memcpy(q8k[@sizeOf(Q8Row)..][0..@sizeOf(Q8Row)], std.mem.asBytes(&v_rows[r * self.lay.G + g]));
 
                 dequantQ8(&k_rows[r * self.lay.G + g], &x);
-                encodeRow(&tables.k[g], &x, &code, null);
-                packRow(&tables.k[g], &code, 1, u32Slice(self.kc(chunk, layer, g, r)));
+                encodeRow(kt, &x, &code, null);
+                kp.pack(kt, &kperm, &code, null, k_codes, r);
 
                 dequantQ8(&v_rows[r * self.lay.G + g], &x);
-                encodeRow(&tables.v[g], &x, &code, if (v_gain) &gain else null);
-                packRow(&tables.v[g], &code, gain, u32Slice(self.vc(chunk, layer, g, r)));
+                encodeRow(vt, &x, &code, if (v_gain) &gain else null);
+                vp.pack(vt, &vperm, &code, if (v_gain) gain else null, v_codes, r);
             }
-            packTable(&tables.k[g], @ptrCast(self.tab(chunk, layer, g, false)[0 .. D * D]), @ptrCast(@alignCast(self.tab(chunk, layer, g, false)[D * D ..].ptr)));
-            packTable(&tables.v[g], @ptrCast(self.tab(chunk, layer, g, true)[0 .. D * D]), @ptrCast(@alignCast(self.tab(chunk, layer, g, true)[D * D ..].ptr)));
         }
         self.fitted[chunk] = true;
     }
 };
 
 test "KVQ cache stores exact rows, codes and tables per chunk" {
-    const lay = StoreLayout{ .n_layers = 1, .G = G, .rows = 16, .nwk = 8, .nwv = 4, .v_gain = false };
+    const lay = StoreLayout{ .n_layers = 1, .G = G, .rows = 16 };
     var cache = try KvqCache.init(testing.allocator, lay, 2);
     defer cache.deinit();
 
@@ -1720,7 +1862,7 @@ test "KVQ cache stores exact rows, codes and tables per chunk" {
     try testing.expectEqualSlices(u8, std.mem.asBytes(&k_rows[0]), cache.q8(0, 0, 0, 0)[0..@sizeOf(Q8Row)]);
 
     var nz: usize = 0;
-    for (cache.kc(0, 0, 0, 0)) |b| nz += @intFromBool(b != 0);
+    for (cache.kc(0, 0, 0)) |b| nz += @intFromBool(b != 0);
     try testing.expect(nz > 0);
     const aux = @as([*]f32, @ptrCast(@alignCast(cache.tab(0, 0, 0, false)[D * D ..].ptr)))[0 .. 3 * D];
     var bits: f32 = 0;
