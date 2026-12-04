@@ -119,7 +119,7 @@ pub const Sequence = struct {
 
 const Buffer = enum { tail, resident, prefill, projected, part_m, part_l, part_y, final_m, final_l, final_o, online, pages, resident_pos, resident_mask };
 const HostBuffer = enum { pages, q8_mail, metric_mail, resident_pos, resident_mask, probe };
-const Kernel = enum { store, sample, query, part, chunk, exact, merge, prefill };
+const Kernel = enum { store, sample, query, part, verify_part, chunk, exact, merge, prefill };
 
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
@@ -187,7 +187,7 @@ pub const Runtime = struct {
         for (&self.host, host_sizes) |*buf, bytes| buf.* = (try pool.allocHostPinned(bytes, 64))[0..bytes];
         @memset(self.hostBuffer(.pages), 0);
         const names = [_][*:0]const u8{
-            "kvq_store_q8_sg16",     "kvq_sample_metric_sg16", "kvq_packet_query_sg16", "kvq_fast_part_sg16",
+            "kvq_store_q8_sg16",     "kvq_sample_metric_sg16", "kvq_packet_query_sg16", "kvq_fast_part_sg16",             "kvq_verify_part_pair_sg16",
             "kvq_packet_chunk_sg16", "kvq_exact_part_sg16",    "kvq_lse_merge_sg16",    "xmx_kvq_flash_attn_relpos_sg16",
         };
         for (&self.kernels, names, 0..) |*kernel, name, i| {
@@ -229,10 +229,9 @@ pub const Runtime = struct {
             const info = file.getTensor(try std.fmt.bufPrint(&name, "blk.{d}.attn_output.weight", .{phys})) orelse return error.MissingTensor;
             if (info.cols() != width) return error.InvalidKvqModel;
             const raw = file.tensorSlice(info);
-            const pitch = info.ggml_type.rowBytes(width);
             @memset(std.mem.asBytes(&self.wo[g]), 0);
             for (0..info.rows()) |r| {
-                qc.dequantRowScalar(info.ggml_type, raw[r * pitch ..][0..pitch], row);
+                qc.dequantMatrixRow(info, raw, r, row);
                 for (0..query_heads) |qhead| outerAdd(f32, &self.wo[g][qhead / 3][qhead % 3], row[qhead * dims ..][0..dims]);
             }
             for (&self.wo[g]) |*group| for (group) |*gram| symmetrize(f32, gram);
@@ -705,10 +704,15 @@ pub const Runtime = struct {
         const reps: u32 = kvq.n_rep;
         if (chunks > 0) {
             try self.launch(cl, .query, ph, chunks, 128, .{ a.q, nil, projection, nkv, nh, reps, scale, pt });
-            try self.launch(cl, .part, m * heads, parts, 256, .{
+            const args = .{
                 nil, nil,                                                      nil,                            projection, pm,                       pl, py, chunks * @as(u32, chunk_rows), @as(u32, chunk_rows), nh, nkv, reps, @as(u32, 0),
                 pt,  self.buffer(.resident_mask) + g * heads * self.words * 4, @as(u32, @intCast(self.words)), st,         @as(u32, mdl.REL_EXTENT),
-            });
+            };
+            if (m == 1) {
+                try self.launch(cl, .part, heads, parts, 256, args);
+            } else {
+                try self.launch(cl, .verify_part, ceil(m, 2) * heads, parts, 256, args ++ .{@as(u32, @intCast(m))});
+            }
             try self.launch(cl, .chunk, ph, chunks, 128, .{ pm, pl, py, nil, fm, fl, fo, parts, @as(u32, parts_per_chunk), nh, nkv, reps, pt, final });
         }
         try self.launch(cl, .exact, ph, exact, 128, .{

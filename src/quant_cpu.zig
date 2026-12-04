@@ -333,6 +333,23 @@ inline fn getScaleMinK4(j: usize, q: []const u8) struct { d: u8, m: u8 } {
     }
 }
 
+pub fn dequantMatrixRow(info: gguf.TensorInfo, raw: []const u8, row: usize, dst: []f32) void {
+    const pitch: usize = @intCast(info.ggml_type.rowBytes(info.cols()));
+    if (info.ggml_type != .q8p) {
+        dequantRowScalar(info.ggml_type, raw[row * pitch ..][0..pitch], dst);
+        return;
+    }
+    const tile = raw[(row / 32) * 32 * pitch ..];
+    const slot = row % 32;
+    for (0..dst.len / 32) |block| {
+        const plane = tile[block * 1088 ..][0..1088];
+        const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, plane[slot * 2 ..][0..2], .little))));
+        for (dst[block * 32 ..][0..32], plane[64 + slot * 32 ..][0..32]) |*value, code| {
+            value.* = scale * @as(f32, @floatFromInt(@as(i8, @bitCast(code))));
+        }
+    }
+}
+
 pub fn dequantRowScalar(t: gguf.GgmlType, raw: []const u8, dst: []f32) void {
     const k = dst.len;
     switch (t) {

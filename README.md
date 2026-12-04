@@ -2,7 +2,7 @@
 
 zeink runs Thinking Machines Lab's Inkling-2-Mini, a roughly 26B-parameter looped MoE, on a 12 GB Intel Arc B580. The engine uses Zig 0.17.1, the Intel Level Zero C ABI, and native GenISA kernels compiled offline with `ocloc` for `bmg_g21`. Decode uses SG16 DP4A, while prefill uses Xe2 XMX DPAS. The executable needs no Python, CMake, or llama.cpp at runtime. [Inkling-2-Mini model card](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
 
-- **.zeink** packs all 48 MoE expert tensors (Ora-2.6bpw `IQ2_XXS`/`NVFP4` or `IQ2_S`) at their original byte sizes and preserves native GGUF dense projections. The engine reads the GGUF v3 container directly.
+- **.zeink v2** packs all 48 Q2_K_XL expert tensors at their original byte sizes and converts the 120 FP16 attention projections to 32-row Q8P tiles. The engine reads the GGUF v3 container directly and still supports v1 models.
 - **Exact mode** is the default for `zeink serve`, `zeink run`, and `Start-Zeink.ps1`. It uses native top-8 expert routing on all 48 visits, FP32 inter-pass routing glue, WHT-KV6 Global attention, and `--think-scale 0.0`. DFlash 2 uses adaptive verify width and Leviathan rejection sampling. Global decode uses dense attention through 18,432 tokens and selects pages above that threshold. Use `--dense-kv` to scan dense KV at every depth. `--kv8` and `--kv4` explicitly select other storage formats. `--turbo` opts into WS3P and L17-Coda steering.
 - **Lossless BF16 Vision and Serving** auto-discovers `mmproj-Inkling-2-Mini-BF16.gguf` (falling back to `F16` / `Q8_0`), streams all 140 2D BF16 ViT + projector weights natively with zero lossy CPU re-quantization inside the borrowed 384 MiB Elastic Arena, supports BLAKE3-keyed multimodal prefix caching, a 6-slot strict in-memory `PromptState` snapshot ring (abort-safe and `0.000e0` bit-exact across stripped-`<think>` multi-turn rewinds), and an OpenAI-compatible `/v1/chat/completions` endpoint. Prompts, `reasoning_effort` (`low`/`medium`/`high`/numeric, top-level or nested `reasoning.effort` / `chat_template_kwargs`, defaulting to `high`), and streaming tool-call deltas are driven directly by vendored official `llama.cpp` (`b12855`) C++17 Jinja + Inkling PEG parser + `common_chat_msg_diff` compiled straight into `zeink.exe` via `zig c++` against the verbatim `tokenizer.chat_template` loaded from the GGUF/`.zeink` metadata. Zed, OpenCode, and Cline can use the local endpoint.
 
@@ -22,7 +22,26 @@ IQ2_S, Windows, ReleaseFast. Decode medians are from three samples at T=0.7 with
 | 4,096-token prefill, packed IQ2_S | 850.3 tok/s |
 | Uncached 240K prefill, IQ2_S | 225.8 tok/s |
 
-### Flagship: `Inkling-2-Mini-IQ2S-AntiLoop-v3.zeink`
+### Q2_K_XL AntiLoop v3
+
+`Inkling-2-Mini-Q2_K_XL-AntiLoop-v3.zeink` is the first model selected by auto-discovery. Decode and speculative verify use Q8P XMX DPAS for Q/K/V/gate/output, and the expert banks use the original IQ/Q values in packed planes. Q8P saves 556.9 MiB of tensor payload versus the FP16-attention splice. The official 1.0x AntiLoop update measured 0.1685% of the original attention weights in mean relative norm. Seeded stochastic rounding retained 99.989% of the mean directional projection against the unpatched base (minimum 99.295% per matrix). Mean weight error relative to the FP16 splice was 0.684%.
+
+KVQ is opt-in. `--kvq` defaults to and caps the context at 340,000 tokens. The active tail and resident Global rows use exact Q8_0. Sealed 8K chunks use packet attention, and speculative verify shares each packet load across pairs of query rows.
+
+FP16 grouped prefill remains the B580 default. The BM32 kernels reuse each unpacked INT8 weight tile across four 8-row DPAS tiles and are available through `--bm32-prefill`. BM32 measured 406.7 tok/s at 16,384 tokens with KV6. At 128,000 packet rows, paired M=12 attention took 6.363 ms per Global visit versus 12.499 ms with one packet scan per query. It matched the unpaired output bit-for-bit.
+
+The flagship passed `check all` with KV6 and `check spec`, `check prefix`, and `check needle` with KVQ. Both modes recalled all three needles at 65,589 tokens. The sealed-cache KVQ spec check at 16,428 tokens matched all 1,536 shortlist entries and the committed tree branch exactly.
+
+| KV mode | Context used | Prefill tok/s | M=1 decode tok/s | M=12 verify ms | VRAM allocated |
+|---|---:|---:|---:|---:|---:|
+| KV6 | 16,384 | 615.9 | 22.8 | 134.46 | 8,779.4 MiB |
+| KV6 | 65,536 | 489.7 | 20.6 | 161.34 | 8,779.4 MiB |
+| KVQ | 16,384 | 603.4 | 25.6 | 132.10 | 8,783.7 MiB |
+| KVQ | 65,536 | 430.0 | 20.8 | 180.74 | 8,783.7 MiB |
+
+Prefill is cumulative across both checkpoints. Decode and verify use the median of six warm passes, with decode reported as the reciprocal of M=1 latency. The KVQ run used a configured cap of 340,000 tokens. The 65,536-token checkpoint used 1,224.0 MiB of exact host rows and 233.8 MiB of packet payload.
+
+### Historical IQ2_S AntiLoop v3 measurements
 
 Built by splicing only the official AntiLoop v3 adapter (1.0x) into the 120 attention tensors of `Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink`: `mean_rel_delta = 0.1685%`, `max = 0.2776%`, and every byte outside the spliced ranges (all 48 packed MoE expert tensors, routers, embeddings, LM head, ShortConv4, norms, metadata) is bit-for-bit identical. Under the 8,800 MiB cap it loads with `Tier1 = 5,086 MiB` and a resident LM head. ONCE experts are packed eagerly into every free Elastic page (`ONCE = 12/12`, `cold = 0` at startup) and KV demotes one ONCE layer at a time inside `ensureGlobalKvCapacity` as context actually grows, instead of reserving 96 pages up front: 16K decode runs at `ONCE = 12/12` (50.6 / 77.4 tok/s think / code vs 33.5 / 64.0 at 8/12), 40K at `11/12`, and 128K demotes to `7/12` with `host_kv_pages = 0` at the same 8,793.7 MiB allocation.
 
@@ -54,7 +73,8 @@ Download the main model. The drafter and projector are optional.
 
 | Role | Filename and source |
 |---|---|
-| Main (Primary) | `Inkling-2-Mini-IQ2S-AntiLoop-v3.zeink` (auto-preferred; falls back to `Inkling-2-Mini-Ora-AntiLoop-v3.zeink`, then `Inkling-2-Mini-Ora-2.6bpw.zeink`, then `Inkling-2-Mini-GSQ-RCO-IQ2_S.zeink`) |
+| Main (Primary) | `Inkling-2-Mini-Q2_K_XL-AntiLoop-v3.zeink`, built from [Q2_K_XL GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/blob/main/Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf) and the [official AntiLoop adapter](https://huggingface.co/Chris0105/Inkling-2-Mini-AntiLoop-LoRA) |
+| Main (IQ2_S + AntiLoop) | `Inkling-2-Mini-IQ2S-AntiLoop-v3.zeink` (first fallback) |
 | Main (Ora + AntiLoop) | `Inkling-2-Mini-Ora-AntiLoop-v3.zeink` |
 | Main (Base) | `Inkling-2-Mini-Ora-2.6bpw.zeink` |
 | Main (IQ2_S) | [Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/blob/main/Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf) |
@@ -64,9 +84,11 @@ Download the main model. The drafter and projector are optional.
 Put the files in `models/` or the parent folder (`..`, e.g. `C:\Users\qwrur\llm\` when the repo is `C:\Users\qwrur\llm\zeink`). Double-click `Start-Zeink.cmd` to build if needed and serve at `http://127.0.0.1:8080/v1` with a 190,000-token context in Exact routing and WHT-KV6. You can also build and pack from PowerShell:
 
 ```powershell
-zig build -Doptimize=ReleaseFast
-.\zig-out\bin\zeink.exe pack ..\Inkling-2-Mini-Ora-2.6bpw.gguf ..\Inkling-2-Mini-Ora-2.6bpw.zeink
+zig build -Doptimize=ReleaseFast '-Docloc=C:\Program Files (x86)\Intel\oneAPI\ocloc\2025.1\bin\ocloc.exe'
+python tools\splice_antiloop_lora.py --attention-f16 --input ..\Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf --output ..\Inkling-2-Mini-GSQ-RCO-Q2_K_XL-AntiLoop-v3-F16-attn.gguf
+.\zig-out\bin\zeink.exe pack ..\Inkling-2-Mini-GSQ-RCO-Q2_K_XL-AntiLoop-v3-F16-attn.gguf ..\Inkling-2-Mini-Q2_K_XL-AntiLoop-v3.zeink
 .\Start-Zeink.ps1
+.\Start-Zeink.ps1 -KvMode Kvq -Ctx 340000
 ```
 
 To rebuild the AntiLoop-v3 models from a base and the official adapter (the 120 attention tensors are re-quantized with llama.cpp to their exact original GGML types; every other byte stays identical):
@@ -87,14 +109,14 @@ The packer requires a new output filename. For an upgrade, pack to a new file an
 | Switch | Effect |
 |---|---|
 | `-Mode <mode>` | `Serve` (default: Exact + WHT-KV6), `Debug` (`--debug` + `logs\zeink-debug.log`), `Turbo` (`--turbo`), `Exact`, `Check`, `Bench`, `Pack` |
-| `-Model <spec>` | `Iq2sAntiLoop` (default flagship), `OraAntiLoop` / `AntiLoop`, `Ora`, `Iq2s`, or explicit `.zeink` / `.gguf` path |
+| `-Model <spec>` | `Q2XlAntiLoop` (default), `Iq2sAntiLoop`, `OraAntiLoop` / `AntiLoop`, `Ora`, `Iq2s`, or explicit `.zeink` / `.gguf` path |
 | `-AntiLoop` / `-Ora` | Shortcuts for `-Model AntiLoop` / `-Model Ora` |
-| `-KvMode <mode>` | `Auto` (`Kv6` in Serve/Debug/Exact, `Kv4` in Turbo), `Kv8`, `Kv6`, or `Kv4` |
+| `-KvMode <mode>` | `Auto` (`Kv6`), `Kv8`, `Kv6`, `Kv4`, or `Kvq` |
 | `-DenseKv` | Scan dense WHT KV at every depth |
 | `-ThinkScale <f>` | Override L17-Coda thinking steering scale (`0.0` default; `5.0` in `-Mode Turbo`) |
 | `-NoDraft` / `-NoVision` | Skip the DFlash 2 drafter / `mmproj` projector |
 | `-MaxImages <n>` / `-KeepImages <n>` | Screenshot watermark compaction for vision loops (`--max-images`, default `6`, `0` disables; `--keep-images`, default `2`) |
-| `-Ctx <n>` / `-VramCap <mib>` | Context length (default `190000`) and GDDR6 cap (default automatic, up to `8800` MiB) |
+| `-Ctx <n>` / `-VramCap <mib>` | Context length (default `190000`, or `340000` with `Kvq`) and GDDR6 cap (default automatic, up to `8800` MiB) |
 | `-HostAddr <addr>` / `-Port <n>` | Bind address and port, defaults `127.0.0.1` / `8080` |
 | `-LogFile <path>` | Optional log path (defaults to `logs\zeink-debug.log` in `-Mode Debug`) |
 | `-Rebuild` / `-Help` / `-DryRun` | Force `ReleaseFast` rebuild, show usage, or print resolved command |
@@ -193,14 +215,16 @@ Four checks pin the behavior:
 | `zeink pack <in.gguf> [out.zeink]` | Pack GGUF into 64B-aligned `.zeink` |
 | `zeink check [all\|spec\|prefix\|needle\|fidelity\|vision]` | Run GPU qualification / fidelity / BF16 vision suites |
 | `zeink bench [--depth N] [--decode] [--profile]` | Measure verify latency buckets, decode tok/s, or prefill stage breakdown |
-| `--model <path>` | Load a `.zeink` or `.gguf` model (auto: `AntiLoop-v3` -> `Ora-2.6bpw` -> `IQ2_S`) |
+| `--model <path>` | Load a `.zeink` or `.gguf` model (Q2_K_XL AntiLoop v3 first, then IQ2S AntiLoop v3, Ora AntiLoop v3, Ora, and IQ2_S) |
 | `--draft <path\|none>` | Select or disable the DFlash 2 drafter |
 | `--mmproj <path\|none>` | Select or disable the vision projector (auto: `BF16` -> `F16` -> `Q8_0`) |
-| `--host <addr>`, `--port <n>`, `--ctx <n>` | Configure HTTP listener and context limit (default `190000`) |
+| `--host <addr>`, `--port <n>`, `--ctx <n>` | Configure HTTP listener and context limit (default `190000`, or `340000` with KVQ) |
 | `--kv8` | FP8 Global KV |
 | `--kv6` | Default WHT-KV6 Global KV (1,568 bytes per token per Global visit) |
 | `--dense-kv` | Dense WHT attention at all depths |
 | `--kv4` | Compact WHT-KV4 Global KV |
+| `--kvq` | Two-tier Global KVQ with exact Q8_0 active tail and 8K packet chunks (maximum `340000`) |
+| `--bm32-prefill` | Experimental INT8 BM32 prefill for packed Q2_K_XL |
 | `--turbo` / `--exact` | Opt-in speed preset (`WS3P + L17-Coda 5.0`) or exact routing |
 | `--think-scale <f>` | Override thinking-only L17-Coda steering scale (`0.0` default; `5.0` under `--turbo`) |
 | `--debug` / `--trace` | Verbose request, sampling/effort, prefix-cache, tool, and step diagnostics |
@@ -240,7 +264,7 @@ Merge this into your Zed settings and select **Inkling 2 Mini (Zeink)** in the A
 
 ## Кратко по-русски
 
-zeink запускает Inkling-2-Mini на Intel Arc B580 12 ГБ через Zig и Level Zero. Скачайте IQ2_S и положите его в `models/`, затем запустите `Start-Zeink.cmd`. Для DFlash 2 и изображений добавьте черновик и `mmproj` из таблицы. Пакет `.zeink` можно собрать командой `--pack`. Клиенты OpenAI API подключаются по адресу `http://127.0.0.1:8080/v1`.
+zeink запускает Inkling-2-Mini на Intel Arc B580 12 ГБ через Zig и Level Zero. Соберите `Inkling-2-Mini-Q2_K_XL-AntiLoop-v3.zeink` командой `zeink pack`, положите модель в `models/` и запустите `Start-Zeink.cmd`. Для DFlash 2 и изображений добавьте черновую модель и `mmproj` из таблицы. Клиенты OpenAI API подключаются по адресу `http://127.0.0.1:8080/v1`.
 
 ## License & Attribution
 

@@ -38,6 +38,8 @@ pub const GgmlType = enum(u32) {
     z_gu_iq1_s = 105,
     z_gu_iq1_m = 106,
     z_dn_nvfp4 = 107,
+    q8p = 108,
+    z_gu_iq3xxs = 109,
     _,
 
     pub fn native(self: GgmlType) GgmlType {
@@ -50,17 +52,19 @@ pub const GgmlType = enum(u32) {
             .z_gu_iq2_xs => .iq2_xs,
             .z_gu_iq1_s => .iq1_s,
             .z_gu_iq1_m => .iq1_m,
+            .z_gu_iq3xxs => .iq3_xxs,
+            .q8p => .q8_0,
             else => self,
         };
     }
 
     pub fn packedExpert(self: GgmlType) bool {
-        return self != self.native();
+        return self != .q8p and self != self.native();
     }
 
     pub fn packedGateUp(self: GgmlType) bool {
         return switch (self) {
-            .z_gu_iq2_s, .z_gu_iq2_xxs, .z_gu_iq2_xs, .z_gu_iq1_s, .z_gu_iq1_m => true,
+            .z_gu_iq2_s, .z_gu_iq2_xxs, .z_gu_iq2_xs, .z_gu_iq1_s, .z_gu_iq1_m, .z_gu_iq3xxs => true,
             else => false,
         };
     }

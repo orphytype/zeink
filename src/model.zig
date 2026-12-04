@@ -73,6 +73,7 @@ pub const DevMat = struct {
     row_bytes: u64 = 0,
     bytes: usize = 0,
     draft_packed_q8: bool = false,
+    q8p_prefill: bool = false,
 };
 
 pub const LayerWeights = struct {
@@ -342,6 +343,20 @@ pub const Model = struct {
         const cols: usize = @intCast(ti.cols());
         const rows: usize = @intCast(ti.rows());
         const rb = ti.ggml_type.rowBytes(cols);
+        if (ti.ggml_type == .q8p) {
+            if (ti.n_dims != 2 or rows % 32 != 0 or cols % 32 != 0 or rb == 0)
+                return error.InvalidPackedMatrixShape;
+            return .{
+                .ptr = try self.uploadRaw(raw),
+                .ggml_type = .q8_0,
+                .rows = @intCast(rows),
+                .cols = @intCast(cols),
+                .row_bytes = rb,
+                .bytes = raw.len,
+                .draft_packed_q8 = true,
+                .q8p_prefill = true,
+            };
+        }
         // Pack dense Q8_0 matrices (rows%32==0, cols%256==0) into 32-row-tiled 1088B blocks
         // (64B scales + 1024B int8 weights) for 100%-coalesced zero-unpack Xe2 XMX INT8 DPAS!
         if (ti.ggml_type == .q8_0 and rows >= 64 and (rows % 32) == 0 and (cols % 256) == 0) {

@@ -1285,12 +1285,12 @@ inline float8 xmx_moe_i8_dot(short8 a, int8 b, float8 d, float lo, float hi, boo
     if (use_i8) XMX_MOE_STORE_I8(B, D, W0, W1, SCALE, SPLIT) \
     else xmx_store8_s8_slm_t(B, qp * 4, row_l, W0, W1, SCALE)
 
-#define XMX_MOE_STORE_IQ1(B, D, W, SCALE, DELTA) \
+#define XMX_MOE_STORE_IQ1(B, D, W, SCALE, DELTA, SPLIT) \
     if (use_i8) { \
         char adj = (DELTA) < 0 ? -1 : 1; \
         int w0 = as_int(as_char4((uint)(W)) * (char4)8 + (char4)adj); \
         int w1 = as_int(as_char4((uint)((W) >> 32)) * (char4)8 + (char4)adj); \
-        XMX_MOE_STORE_I8(B, D, w0, w1, (SCALE) * 0.125f, false) \
+        XMX_MOE_STORE_I8(B, D, w0, w1, (SCALE) * 0.125f, SPLIT) \
     } else xmx_store8_s8_delta_slm_t(B, qp * 4, row_l, (int)(uint)(W), (int)(uint)((W) >> 32), SCALE, DELTA)
 
 #define XMX_MOE_GU_GRP_BODY(NAME, SB_BYTES, INIT_SLM, USE_I8, SPLIT, ...) \
@@ -1331,9 +1331,10 @@ SG16 kernel void NAME( \
     int e = u_exp[ug], off = u_off[ug]; \
     bool packed = (row_bytes >> 63) != 0; \
     row_bytes &= 0x7ffffffffffffffful; \
-    int slot = row_l0 & 31; \
-    ulong start_mask = packed ? ~31ul : ~0ul; \
-    ulong block_stride = (ulong)(SB_BYTES) * (packed ? 32 : 1); \
+    const int tile_rows = (SB_BYTES) == 98 ? 16 : 32; \
+    int slot = row_l0 & (tile_rows - 1); \
+    ulong start_mask = packed ? ~(ulong)(tile_rows - 1) : ~0ul; \
+    ulong block_stride = (ulong)(SB_BYTES) * (packed ? tile_rows : 1); \
     global const uchar* eb = exps_base + (ulong)e * exp_bytes; \
     global const uchar* rg0 = eb + ((ulong)(j0 + row_l0) & start_mask) * row_bytes; \
     global const uchar* ru0 = eb + ((ulong)(1152 + j0 + row_l0) & start_mask) * row_bytes; \
@@ -1531,29 +1532,28 @@ SG16 kernel void NAME( \
 #define INIT_IQ3XXS_SLM \
     local uint sh_gt[256]; local uchar sh_ks[128]; \
     { global const uint* gs = (global const uint*)(iq_grids + OFF_IQ3XXS); \
-      sh_gt[tid] = gs[tid]; \
-      if (tid < 128) sh_ks[tid] = iq_grids[OFF_KSIGNS + tid]; } \
+      for (int i = tid; i < 256; i += get_local_size(0)) sh_gt[i] = gs[i]; \
+      for (int i = tid; i < 128; i += get_local_size(0)) sh_ks[i] = iq_grids[OFF_KSIGNS + i]; } \
     barrier(CLK_LOCAL_MEM_FENCE);
 
 #define INIT_IQ2XXS_SLM \
     local ulong sh_gt[256]; local uchar sh_ks[128]; \
     { global const ulong* gs = (global const ulong*)(iq_grids + OFF_IQ2XXS); \
-      sh_gt[tid] = gs[tid]; \
-      if (tid < 128) sh_ks[tid] = iq_grids[OFF_KSIGNS + tid]; } \
+      for (int i = tid; i < 256; i += get_local_size(0)) sh_gt[i] = gs[i]; \
+      for (int i = tid; i < 128; i += get_local_size(0)) sh_ks[i] = iq_grids[OFF_KSIGNS + i]; } \
     barrier(CLK_LOCAL_MEM_FENCE);
 
 #define INIT_IQ2XS_SLM \
     local ulong sh_gt[512]; local uchar sh_ks[128]; \
     { global const ulong* gs = (global const ulong*)(iq_grids + OFF_IQ2XS); \
-      sh_gt[tid] = gs[tid]; sh_gt[tid + 256] = gs[tid + 256]; \
-      if (tid < 128) sh_ks[tid] = iq_grids[OFF_KSIGNS + tid]; } \
+      for (int i = tid; i < 512; i += get_local_size(0)) sh_gt[i] = gs[i]; \
+      for (int i = tid; i < 128; i += get_local_size(0)) sh_ks[i] = iq_grids[OFF_KSIGNS + i]; } \
     barrier(CLK_LOCAL_MEM_FENCE);
 
 #define INIT_IQ2S_SLM \
     local ulong sh_gt[1024]; \
     { global const ulong* gs = (global const ulong*)(iq_grids + OFF_IQ2S); \
-      sh_gt[tid] = gs[tid]; sh_gt[tid + 256] = gs[tid + 256]; \
-      sh_gt[tid + 512] = gs[tid + 512]; sh_gt[tid + 768] = gs[tid + 768]; } \
+      for (int i = tid; i < 1024; i += get_local_size(0)) sh_gt[i] = gs[i]; } \
     barrier(CLK_LOCAL_MEM_FENCE);
 
 #define INIT_IQ1S_NONE \
@@ -1579,17 +1579,17 @@ SG16 kernel void NAME( \
 XMX_MOE_GU_GRP_BODY(xmx_moe_gu_grp_iq3s_sg16, 110, INIT_IQ3S_SLM, false, false, XMX_UNPACK_IQ3S)
 
 #define XMX_UNPACK_IQ3XXS \
-    uint auxg = xmx_ld_u32(bg + 66 + ib * 4); \
+    uint auxg = xmx_ld_u32(bg + (packed ? 1056 + slot * 32 : 66) + ib * 4); \
     float dbg = dg_sb * (0.5f + (float)(auxg >> 28)) * 0.5f; \
-    uint q2g = xmx_ld_u16(bg + 2 + ib * 8 + qp * 2); \
+    uint q2g = xmx_ld_u16(bg + (packed ? 32 + slot * 64 : 2) + ib * 8 + qp * 2); \
     uchar sg_b = sh_ks[(auxg >> (7 * qp)) & 127u]; \
     int wg0 = xmx_apply_sign4(sh_gt[q2g & 0xFFu], sg_b, 0); \
     int wg1 = xmx_apply_sign4(sh_gt[q2g >> 8], sg_b, 4); \
     XMX_MOE_STORE_GU(Bg_slm, Dg_slm, wg0, wg1, dbg, false); \
  \
-    uint auxu = xmx_ld_u32(bu + 66 + ib * 4); \
+    uint auxu = xmx_ld_u32(bu + (packed ? 1056 + slot * 32 : 66) + ib * 4); \
     float dbu = du_sb * (0.5f + (float)(auxu >> 28)) * 0.5f; \
-    uint q2u = xmx_ld_u16(bu + 2 + ib * 8 + qp * 2); \
+    uint q2u = xmx_ld_u16(bu + (packed ? 32 + slot * 64 : 2) + ib * 8 + qp * 2); \
     uchar su_b = sh_ks[(auxu >> (7 * qp)) & 127u]; \
     int wu0 = xmx_apply_sign4(sh_gt[q2u & 0xFFu], su_b, 0); \
     int wu1 = xmx_apply_sign4(sh_gt[q2u >> 8], su_b, 4); \
@@ -1660,14 +1660,14 @@ XMX_MOE_GU_GRP_BODY(xmx_moe_gu_grp_iq2s_sg16, 82, INIT_IQ2S_SLM, false, true, XM
     float dlg = dg_sb * (float)(2 * ((qhg >> 12) & 7u) + 1); \
     float deltag = (qhg & 0x8000u) ? -0.125f : 0.125f; \
     ulong gg = sh_gt[(uint)q1g | (((qhg >> (3 * qp)) & 7u) << 8)]; \
-    XMX_MOE_STORE_IQ1(Bg_slm, Dg_slm, gg, dlg, deltag); \
+    XMX_MOE_STORE_IQ1(Bg_slm, Dg_slm, gg, dlg, deltag, false); \
  \
     uint qhu = xmx_ld_u16(bu + (packed ? (1088 + slot * 16 + ib * 2) : (34 + ib * 2))); \
     uchar q1u = bu[packed ? (64 + slot * 32 + ib * 4 + qp) : (2 + ib * 4 + qp)]; \
     float dlu = du_sb * (float)(2 * ((qhu >> 12) & 7u) + 1); \
     float deltau = (qhu & 0x8000u) ? -0.125f : 0.125f; \
     ulong gu = sh_gt[(uint)q1u | (((qhu >> (3 * qp)) & 7u) << 8)]; \
-    XMX_MOE_STORE_IQ1(Bu_slm, Du_slm, gu, dlu, deltau);
+    XMX_MOE_STORE_IQ1(Bu_slm, Du_slm, gu, dlu, deltau, false);
 
 XMX_MOE_GU_GRP_BODY(xmx_moe_gu_grp_iq1s_sg16, 50, INIT_IQ1S_NONE, false, false, XMX_UNPACK_IQ1S)
 
@@ -1684,7 +1684,7 @@ XMX_MOE_GU_GRP_BODY(xmx_moe_gu_grp_iq1s_sg16, 50, INIT_IQ1S_NONE, false, false, 
     float deltag = (qhg & (qp & 1 ? 0x80u : 0x08u)) ? -0.125f : 0.125f; \
     uint q1g = (uint)bg[packed ? (slot * 32 + ib * 4 + qp) : (ib * 4 + qp)]; \
     ulong gg = sh_gt[q1g | (((uint)qhg << (qp & 1 ? 4 : 8)) & 0x700u)]; \
-    XMX_MOE_STORE_IQ1(Bg_slm, Dg_slm, gg, dlg, deltag); \
+    XMX_MOE_STORE_IQ1(Bg_slm, Dg_slm, gg, dlg, deltag, true); \
  \
     uint s0u = xmx_ld_u16(bu + (packed ? (1536 + slot * 8 + 0) : (48))), s1u = xmx_ld_u16(bu + (packed ? (1536 + slot * 8 + 2) : (50))), \
          s2u = xmx_ld_u16(bu + (packed ? (1536 + slot * 8 + 4) : (52))), s3u = xmx_ld_u16(bu + (packed ? (1536 + slot * 8 + 6) : (54))); \
@@ -1696,7 +1696,7 @@ XMX_MOE_GU_GRP_BODY(xmx_moe_gu_grp_iq1s_sg16, 50, INIT_IQ1S_NONE, false, false, 
     float deltau = (qhu & (qp & 1 ? 0x80u : 0x08u)) ? -0.125f : 0.125f; \
     uint q1u = (uint)bu[packed ? (slot * 32 + ib * 4 + qp) : (ib * 4 + qp)]; \
     ulong gu = sh_gt[q1u | (((uint)qhu << (qp & 1 ? 4 : 8)) & 0x700u)]; \
-    XMX_MOE_STORE_IQ1(Bu_slm, Du_slm, gu, dlu, deltau);
+    XMX_MOE_STORE_IQ1(Bu_slm, Du_slm, gu, dlu, deltau, true);
 
 XMX_MOE_GU_GRP_BODY(xmx_moe_gu_grp_iq1m_sg16, 56, INIT_IQ1S_NONE, false, false, XMX_UNPACK_IQ1M)
 
@@ -1916,6 +1916,172 @@ XMX_MOE_DN_GRP_BODY(xmx_moe_dn_grp_iq4nl_sg16, false, XMX_UNPACK_IQ4NL)
     }
 
 XMX_MOE_DN_GRP_BODY(xmx_moe_dn_grp_q2_0_sg16, false, XMX_UNPACK_Q2_0)
+
+
+// Each subgroup owns sixteen output channels. One decoded weight tile serves
+// all four 8-row DPAS tiles in the routed-token group.
+#define XMX_MOE_BM32 32
+#define XMX_MOE_N_TILE 128
+#define XMX_MOE_THREADS 128
+
+#define XMX_MOE_TILE32_LOAD(NB, BLOCK, TYPE, INDEX) \
+    for (int i = tid; i < XMX_MOE_BM32 * 8; i += XMX_MOE_THREADS) { \
+        int ar = i >> 3, word = i & 7; \
+        int pid = sh_pids[ar]; \
+        short2 q = 0; \
+        if (pid >= 0) { \
+            global const TYPE* a = X + (ulong)(INDEX) * (NB) + (BLOCK); \
+            q = vload2(word, (global const short*)a->q); \
+            if (word == 0) A_scale[ar] = (float)a->d; \
+        } else if (word == 0) A_scale[ar] = 0; \
+        vstore2(q, word, A_slm[ar]); \
+    }
+
+#define XMX_MOE_GU_BM32(NAME, SB_BYTES, TILE_ROWS, INIT_SLM, SPLIT, ...) \
+SG16 __attribute__((reqd_work_group_size(XMX_MOE_THREADS, 1, 1))) \
+kernel void NAME( \
+    global const uchar* exps_base, \
+    global const int* u_exp, global const int* u_off, global const int* u_cnt, \
+    global const int* sorted_pids, global const DraftActQ8* X, \
+    global const uchar* iq_grids, global MoeActI8* hq, global const int* n_uniq_buf, \
+    ulong exp_bytes, ulong row_bytes) \
+{ \
+    const bool use_i8 = true, packed = true; \
+    const int ug = get_group_id(0), gz = get_group_id(2), nz = get_num_groups(2); \
+    if (ug >= n_uniq_buf[0]) return; \
+    const int cnt = u_cnt[ug], off = u_off[ug]; \
+    if (gz * XMX_MOE_BM32 >= cnt) return; \
+    const int tid = get_local_id(0), lane = get_sub_group_local_id(); \
+    const int j0 = get_group_id(1) * XMX_MOE_N_TILE; \
+    const int qp = tid & 3, hi_h = qp >> 1; \
+    global const uchar* eb = exps_base + (ulong)u_exp[ug] * exp_bytes; \
+    local int sh_pids[XMX_MOE_BM32]; \
+    local short a_bank[2][XMX_MOE_BM32][18]; \
+    local float da_bank[2][XMX_MOE_BM32]; \
+    local int bg_bank[2][8][130], bu_bank[2][8][130]; \
+    local float dg_bank[2][2][130], du_bank[2][2][130]; \
+    local float output[XMX_MOE_BM32][XMX_MOE_N_TILE + 2]; \
+    INIT_SLM \
+    for (int c0 = gz * XMX_MOE_BM32; c0 < cnt; c0 += nz * XMX_MOE_BM32) { \
+        const int rows = min(XMX_MOE_BM32, cnt - c0); \
+        if (tid < XMX_MOE_BM32) sh_pids[tid] = tid < rows ? sorted_pids[off + c0 + tid] : -1; \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        float8 gate[4] = {0, 0, 0, 0}, up[4] = {0, 0, 0, 0}; \
+        for (int sb = 0; sb < 9; ++sb) { \
+            for (int ib = 0; ib < 8; ++ib) { \
+                int bank = ib & 1; \
+                local short (*A_slm)[18] = a_bank[bank]; \
+                local float* A_scale = da_bank[bank]; \
+                local int (*Bg_slm)[130] = bg_bank[bank], (*Bu_slm)[130] = bu_bank[bank]; \
+                local float (*Dg_slm)[130] = dg_bank[bank], (*Du_slm)[130] = du_bank[bank]; \
+                XMX_MOE_TILE32_LOAD(72, sb * 8 + ib, DraftActQ8, pid >> 3) \
+                _Pragma("unroll") for (int panel = 0; panel < 4; ++panel) { \
+                    const int row_l = (tid >> 2) + panel * (XMX_MOE_N_TILE / 4); \
+                    const int j = j0 + row_l, slot = j & ((TILE_ROWS) - 1); \
+                    ulong base = (ulong)(j - slot) * row_bytes + (ulong)sb * ((SB_BYTES) * (TILE_ROWS)); \
+                    global const uchar* bg = eb + base; \
+                    global const uchar* bu = bg + 1152ul * row_bytes; \
+                    float dg_sb = xmx_ld_f16(bg + slot * 2), du_sb = xmx_ld_f16(bu + slot * 2); \
+                    __VA_ARGS__ \
+                } \
+                barrier(CLK_LOCAL_MEM_FENCE); \
+                int8 bg = xmx_moe_i8_b(Bg_slm, tid), bu = xmx_moe_i8_b(Bu_slm, tid); \
+                _Pragma("unroll") for (int t = 0; t < 4; ++t) { \
+                    const int m = t * 8; \
+                    if (m < rows) { \
+                        short8 a = XMX_MOE_ACT_I8(m); \
+                        float8 d = vload8(0, A_scale + m); \
+                        gate[t] += xmx_moe_i8_dot(a, bg, d, Dg_slm[0][tid], (SPLIT) ? Dg_slm[1][tid] : 0, SPLIT, lane); \
+                        up[t] += xmx_moe_i8_dot(a, bu, d, Du_slm[0][tid], (SPLIT) ? Du_slm[1][tid] : 0, SPLIT, lane); \
+                    } \
+                } \
+            } \
+        } \
+        _Pragma("unroll") for (int t = 0; t < 4; ++t) { \
+            float8 g = gate[t], u = up[t]; \
+            _Pragma("unroll") for (int r = 0; r < 8; ++r) \
+                if (t * 8 + r < rows) output[t * 8 + r][tid] = xmx_situ_act(g[r], u[r]); \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        const int sg = get_sub_group_id(), half32 = sg % (XMX_MOE_N_TILE / 32); \
+        const int col = half32 * 32 + lane; \
+        for (int r = sg / (XMX_MOE_N_TILE / 32); r < rows; r += 2) { \
+            global MoeActI8* dst = hq + (ulong)sh_pids[r] * 36 + (j0 >> 5) + half32; \
+            xmx_moe_quant_pair(dst, output[r][col], output[r][col + 16], lane); \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+    } \
+}
+
+XMX_MOE_GU_BM32(xmx_moe_gu_bm32_iq3xxs_sg16, 98, 16, INIT_IQ3XXS_SLM, false, XMX_UNPACK_IQ3XXS)
+XMX_MOE_GU_BM32(xmx_moe_gu_bm32_iq2xxs_sg16, 66, 32, INIT_IQ2XXS_SLM, false, XMX_UNPACK_IQ2XXS)
+XMX_MOE_GU_BM32(xmx_moe_gu_bm32_iq2xs_sg16, 74, 32, INIT_IQ2XS_SLM, true, XMX_UNPACK_IQ2XS)
+XMX_MOE_GU_BM32(xmx_moe_gu_bm32_iq2s_sg16, 82, 32, INIT_IQ2S_SLM, true, XMX_UNPACK_IQ2S)
+XMX_MOE_GU_BM32(xmx_moe_gu_bm32_iq1s_sg16, 50, 32, INIT_IQ1S_NONE, false, XMX_UNPACK_IQ1S)
+XMX_MOE_GU_BM32(xmx_moe_gu_bm32_iq1m_sg16, 56, 32, INIT_IQ1S_NONE, true, XMX_UNPACK_IQ1M)
+
+#define XMX_MOE_DN_BM32(NAME, ...) \
+SG16 __attribute__((reqd_work_group_size(XMX_MOE_THREADS, 1, 1))) \
+kernel void NAME( \
+    global const uchar* exps_base, \
+    global const int* u_exp, global const int* u_off, global const int* u_cnt, \
+    global const int* sorted_pids, global const float* topk_w, \
+    global const MoeActI8* X, global float* y_pairs, global const int* n_uniq_buf, \
+    ulong exp_bytes, ulong row_bytes) \
+{ \
+    const bool use_i8 = true, packed = true; \
+    const int ug = get_group_id(0), gz = get_group_id(2), nz = get_num_groups(2); \
+    if (ug >= n_uniq_buf[0]) return; \
+    const int cnt = u_cnt[ug], off = u_off[ug]; \
+    if (gz * XMX_MOE_BM32 >= cnt) return; \
+    const int tid = get_local_id(0), lane = get_sub_group_local_id(); \
+    const int r0 = get_group_id(1) * XMX_MOE_N_TILE, qp = tid & 3; \
+    global const uchar* eb = exps_base + (ulong)u_exp[ug] * exp_bytes + (ulong)r0 * row_bytes; \
+    local int sh_pids[XMX_MOE_BM32]; \
+    local short a_bank[2][XMX_MOE_BM32][18]; \
+    local float da_bank[2][XMX_MOE_BM32]; \
+    local int b_bank[2][8][130]; \
+    local float dw_bank[2][1][130]; \
+    for (int c0 = gz * XMX_MOE_BM32; c0 < cnt; c0 += nz * XMX_MOE_BM32) { \
+        const int rows = min(XMX_MOE_BM32, cnt - c0); \
+        if (tid < XMX_MOE_BM32) sh_pids[tid] = tid < rows ? sorted_pids[off + c0 + tid] : -1; \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        float8 out[4] = {0, 0, 0, 0}; \
+        for (int sub32 = 0; sub32 < 36; ++sub32) { \
+            int bank = sub32 & 1; \
+            local short (*A_slm)[18] = a_bank[bank]; \
+            local float* A_scale = da_bank[bank]; \
+            local int (*B_slm)[130] = b_bank[bank]; \
+            local float (*D_slm)[130] = dw_bank[bank]; \
+            XMX_MOE_TILE32_LOAD(36, sub32, MoeActI8, pid) \
+            _Pragma("unroll") for (int panel = 0; panel < 4; ++panel) { \
+                    const int row_l = (tid >> 2) + panel * (XMX_MOE_N_TILE / 4); \
+                global const uchar* row = eb + (ulong)(row_l & ~15) * row_bytes; \
+                __VA_ARGS__ \
+            } \
+            barrier(CLK_LOCAL_MEM_FENCE); \
+            int8 b = xmx_moe_i8_b(B_slm, tid); \
+            float dw = D_slm[0][tid]; \
+            _Pragma("unroll") for (int t = 0; t < 4; ++t) { \
+                const int m = t * 8; \
+                if (m < rows) out[t] += xmx_moe_i8_dot(XMX_MOE_ACT_I8(m), b, vload8(0, A_scale + m), dw, 0, false, lane); \
+            } \
+        } \
+        _Pragma("unroll") for (int t = 0; t < 4; ++t) { \
+            float8 acc = out[t]; \
+            _Pragma("unroll") for (int r = 0; r < 8; ++r) { \
+                if (t * 8 + r < rows) { \
+                    int pid = sh_pids[t * 8 + r]; \
+                    y_pairs[(ulong)pid * 2304 + r0 + tid] = acc[r] * topk_w[pid]; \
+                } \
+            } \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+    } \
+}
+
+XMX_MOE_DN_BM32(xmx_moe_dn_bm32_iq4nl_sg16, XMX_UNPACK_IQ4NL)
+XMX_MOE_DN_BM32(xmx_moe_dn_bm32_q2_0_sg16, XMX_UNPACK_Q2_0)
 
 // ---- Tableless NVFP4 (GGML_TYPE_NVFP4 = 40, 36 B/64 elems + per-expert F32 scale) ----
 // Exact register-only UE4M3*0.5 micro-scale + 2x-scaled FP4 E2M1 decode (zero LUT!).
@@ -2494,6 +2660,35 @@ SG16 kernel void xmx_attn_qkvg_q8p_##TAG##_sg16( \
 
 DEFINE_XMX_DENSE_KERNELS(m8, 0)
 DEFINE_XMX_DENSE_KERNELS(m12, 1)
+
+SG16 kernel void xmx_lin_q8p_bm32_sg16(
+    global const uchar* W, global const DraftActQ8* Xq, global float* Y,
+    int N, int K, int M, ulong row_bytes, float softcap)
+{
+    const int lane = get_sub_group_local_id();
+    const int col = get_group_id(0) * 64 + get_sub_group_id() * 16 + lane;
+    const int m0 = get_group_id(1) * 32;
+    const int row = min(col, N - 1), slot = row & 31, nb = K / 32;
+    global const ushort* base = (global const ushort*)(W + (ulong)(row - slot) * row_bytes);
+    float8 result[4] = {0, 0, 0, 0};
+    for (int b = 0; b < nb; ++b) {
+        global const ushort* blk = base + (ulong)b * 544;
+        const float wd = (float)as_half(blk[slot]);
+        const int8 wt = vload8(0, (global const int*)(blk + 32 + slot * 16));
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int tm = m0 + t * 8, count = min(8, M - tm);
+            if (count <= 0) continue;
+            XMX_LOAD_ACT_NO_S(Xq, nb, b, tm, count, 0, 0, a0, d0, a1, d1)
+            result[t] += convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, wt, (int8)(0))) * (d0 * wd);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int tm = m0 + t * 8, count = min(8, M - tm);
+        XMX_STORE_OUT(Y, N, tm, count, 0, 0, col, col < N, softcap, result[t], result[t])
+    }
+}
 #undef IQ4_SHUF_4
 #undef XMX_STORE_OUT
 #undef XMX_LOAD_ACT_NO_S

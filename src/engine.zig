@@ -24,6 +24,7 @@ pub const KV_TOKENS_PER_PAGE_WHT4: usize = mp.ELASTIC_PAGE_BYTES / KV_TOK_BYTES_
 pub const KV_TOK_BYTES: usize = KV_TOK_BYTES_WHT6;
 pub const KV_TOKENS_PER_PAGE: usize = KV_TOKENS_PER_PAGE_WHT6;
 pub const MAX_KV_PAGES_PER_LAYER: usize = 64; // 493,440 tok (FP8) / 1,016,768 tok (WHT-KV4)
+pub const MAX_KVQ_CONTEXT: usize = 340_000;
 pub const WHT_PAGE_TOKS: usize = 64;
 pub const WHT_MAX_PAGES: usize = 3125; // 200K sparse summary capacity
 pub const WHT_MASK_WORDS: usize = 100;
@@ -315,6 +316,7 @@ pub const Engine = struct {
     k_moe_gu_grp_iq3xxs: ze.ZeKernelHandle = undefined,
     k_moe_gu_grp_iq2xxs: ze.ZeKernelHandle = undefined,
     k_moe_gu_grp_iq2xs: ze.ZeKernelHandle = undefined,
+    k_moe_gu_grp_zeink_iq3xxs: ze.ZeKernelHandle = undefined,
     k_moe_gu_grp_zeink_iq2xxs: ze.ZeKernelHandle = undefined,
     k_moe_gu_grp_zeink_iq2xs: ze.ZeKernelHandle = undefined,
     k_moe_gu_grp_zeink_iq1s: ze.ZeKernelHandle = undefined,
@@ -360,8 +362,11 @@ pub const Engine = struct {
     k_xmx_moe_dn_iq4nl: ze.ZeKernelHandle = undefined,
     k_xmx_moe_dn_q2_0: ze.ZeKernelHandle = undefined,
     k_xmx_moe_dn_nvfp4: ze.ZeKernelHandle = undefined,
+    k_xmx_moe_gu_bm32: [6]ze.ZeKernelHandle = undefined,
+    k_xmx_moe_dn_bm32: [2]ze.ZeKernelHandle = undefined,
     k_xmx_q8p_m8: ze.ZeKernelHandle = undefined,
     k_xmx_q8p_m12: ze.ZeKernelHandle = undefined,
+    k_xmx_q8p_bm32: ze.ZeKernelHandle = undefined,
     k_xmx_q8_m8: ze.ZeKernelHandle = undefined,
     k_xmx_q8_m12: ze.ZeKernelHandle = undefined,
     k_xmx_q4k_m8: ze.ZeKernelHandle = undefined,
@@ -542,6 +547,7 @@ pub const Engine = struct {
     turbo_fast: bool = true,
     cur_seq_len: usize = 0,
     fast_prefill: bool = true,
+    bm32_prefill: bool = false,
     prompt_state: ?[]u8 = null,
     prompt_state_seq_len: usize = 0,
     cold_split_mode: u8 = 3, // 0=100%CPU, 1=75%CPU/25%GPU, 2=50%CPU/50%GPU, 3=100%GPU Ping-Pong DMA!
@@ -729,6 +735,7 @@ pub const Engine = struct {
             self.k_kv_store_wht6,     self.k_attn_gqa_wht6,      self.k_xmx_paged_wht6_fa,  self.k_attn_merge_wht6,
         };
         for (ks) |k| self.driver.destroyKernel(k);
+        self.driver.destroyKernel(self.k_moe_gu_grp_zeink_iq3xxs);
         self.driver.destroyKernel(self.k_moe_gu_grp_zeink_iq2xxs);
         self.driver.destroyKernel(self.k_moe_gu_grp_zeink_iq2xs);
         self.driver.destroyKernel(self.k_moe_gu_grp_zeink_iq1s);
@@ -748,6 +755,9 @@ pub const Engine = struct {
         self.driver.destroyKernel(self.k_xmx_moe_dn_nvfp4);
         self.driver.destroyKernel(self.k_xmx_q8p_m8);
         self.driver.destroyKernel(self.k_xmx_q8p_m12);
+        self.driver.destroyKernel(self.k_xmx_q8p_bm32);
+        for (self.k_xmx_moe_gu_bm32) |k| self.driver.destroyKernel(k);
+        for (self.k_xmx_moe_dn_bm32) |k| self.driver.destroyKernel(k);
         self.driver.destroyKernel(self.k_xmx_q8_m8);
         self.driver.destroyKernel(self.k_xmx_q8_m12);
         self.driver.destroyKernel(self.k_xmx_q4k_m8);
@@ -867,6 +877,7 @@ pub const Engine = struct {
         self.k_moe_gu_grp_iq3xxs = try self.driver.createKernel(md, "moe_gu_grp_iq3xxs_sg16");
         self.k_moe_gu_grp_iq2xxs = try self.driver.createKernel(md, "moe_gu_grp_iq2xxs_sg16");
         self.k_moe_gu_grp_iq2xs = try self.driver.createKernel(md, "moe_gu_grp_iq2xs_sg16");
+        self.k_moe_gu_grp_zeink_iq3xxs = try self.driver.createKernel(md, "moe_gu_grp_zeink_iq3xxs");
         self.k_moe_gu_grp_zeink_iq2xxs = try self.driver.createKernel(md, "moe_gu_grp_zeink_iq2xxs");
         self.k_moe_gu_grp_zeink_iq2xs = try self.driver.createKernel(md, "moe_gu_grp_zeink_iq2xs");
         self.k_moe_gu_grp_zeink_iq1s = try self.driver.createKernel(md, "moe_gu_grp_zeink_iq1s");
@@ -903,9 +914,7 @@ pub const Engine = struct {
         self.k_xmx_paged_fa = try self.driver.createKernel(mx, "xmx_paged_fp8_flash_attn_relpos_sg16");
         self.k_xmx_paged_wht4_fa = try self.driver.createKernel(mx, "xmx_paged_wht4_flash_attn_relpos_sg16");
         self.k_xmx_paged_wht6_fa = try self.driver.createKernel(mx, "xmx_paged_wht6_flash_attn_relpos_sg16");
-        // INT8 prefill MoE experiment removed: its XMX_MOE_LOAD_I8 lane layout was
-        // incorrect (4/32 spec match, 1e30 logit divergence) and it measured slower
-        // than the FP16 XMX path on B580. FP16 is the only prefill MoE path.
+        // Native GGUF and v1-only layouts keep the FP16 grouped path.
         self.k_xmx_moe_gu_iq3s = try self.driver.createKernel(mx, "xmx_moe_gu_grp_iq3s_sg16");
         self.k_xmx_moe_gu_iq3xxs = try self.driver.createKernel(mx, "xmx_moe_gu_grp_iq3xxs_sg16");
         self.k_xmx_moe_gu_iq2xxs = try self.driver.createKernel(mx, "xmx_moe_gu_grp_iq2xxs_sg16");
@@ -916,8 +925,15 @@ pub const Engine = struct {
         self.k_xmx_moe_dn_iq4nl = try self.driver.createKernel(mx, "xmx_moe_dn_grp_iq4nl_sg16");
         self.k_xmx_moe_dn_q2_0 = try self.driver.createKernel(mx, "xmx_moe_dn_grp_q2_0_sg16");
         self.k_xmx_moe_dn_nvfp4 = try self.driver.createKernel(mx, "xmx_moe_dn_grp_nvfp4_sg16");
+        inline for (.{ "iq2s", "iq2xxs", "iq2xs", "iq1s", "iq1m", "iq3xxs" }, 0..) |codec, i| {
+            self.k_xmx_moe_gu_bm32[i] = try self.driver.createKernel(mx, "xmx_moe_gu_bm32_" ++ codec ++ "_sg16");
+        }
+        inline for (.{ "q2_0", "iq4nl" }, 0..) |codec, i| {
+            self.k_xmx_moe_dn_bm32[i] = try self.driver.createKernel(mx, "xmx_moe_dn_bm32_" ++ codec ++ "_sg16");
+        }
         self.k_xmx_q8p_m8 = try self.driver.createKernel(mx, "xmx_lin_q8p_m8_sg16");
         self.k_xmx_q8p_m12 = try self.driver.createKernel(mx, "xmx_lin_q8p_m12_sg16");
+        self.k_xmx_q8p_bm32 = try self.driver.createKernel(mx, "xmx_lin_q8p_bm32_sg16");
         self.k_xmx_q8_m8 = try self.driver.createKernel(mx, "xmx_lin_q8_m8_sg16");
         self.k_xmx_q8_m12 = try self.driver.createKernel(mx, "xmx_lin_q8_m12_sg16");
         self.k_xmx_q4k_m8 = try self.driver.createKernel(mx, "xmx_lin_q4k_m8_sg16");
@@ -1674,6 +1690,7 @@ pub const Engine = struct {
     }
 
     pub fn enableKvq(self: *Engine, context: usize) !void {
+        if (context > MAX_KVQ_CONTEXT) return error.InvalidContextLength;
         if (self.kvq_cache != null) return error.KvqAlreadyEnabled;
         self.kvq_cache = try kvq_runtime.Runtime.init(self.alloc, self.pool, self.model, context, MAX_PREFILL_M);
         self.setKvMode(.kvq);
@@ -2147,7 +2164,7 @@ pub const Engine = struct {
         // When `fp32_routing_glue` is ON (default), keep tiny N<=64 inter-pass routing glue
         // (ctrl_down, wsink, wk_dyn, wv_dyn) in exact FP32 so end-of-Pass-0/1 spikes never clip!
         const min_xmx_n: u32 = if (self.fp32_routing_glue) 65 else 16;
-        const xmx_ok = (self.xmx_max_m > 0) and (m >= 32) and (m <= self.xmx_max_m) and (n >= min_xmx_n) and (k % 256 == 0) and (@as(usize, n) * @as(usize, k) <= self.xmx_max_wk) and (k <= 4608) and switch (mat.ggml_type) {
+        const xmx_ok = !(mat.q8p_prefill and self.bm32_prefill) and (self.xmx_max_m > 0) and (m >= 32) and (m <= self.xmx_max_m) and (n >= min_xmx_n) and (k % 256 == 0) and (@as(usize, n) * @as(usize, k) <= self.xmx_max_wk) and (k <= 4608) and switch (mat.ggml_type) {
             .q8_0, .q4_k, .q5_k, .q6_k, .iq4_xs, .iq3_xxs, .bf16, .f16, .f32 => true,
             else => false,
         };
@@ -3832,6 +3849,33 @@ pub const Engine = struct {
         try self.driver.launch(cl, self.k_f32_f16, (n_elem + 255) / 256, 1, 1, 256, 1, 1);
     }
 
+    fn moeBm32Kernels(self: *Engine, lw: *const mdl.LayerWeights, m: usize) ?struct { gu: ze.ZeKernelHandle, dn: ze.ZeKernelHandle } {
+        if (!self.bm32_prefill or m < 64) return null;
+        const gu: usize = switch (lw.gu_type) {
+            .z_gu_iq2_s => 0,
+            .z_gu_iq2_xxs => 1,
+            .z_gu_iq2_xs => 2,
+            .z_gu_iq1_s => 3,
+            .z_gu_iq1_m => 4,
+            .z_gu_iq3xxs => 5,
+            else => return null,
+        };
+        const dn: usize = switch (lw.dn_type) {
+            .z_dn_q2_0 => 0,
+            .z_dn_iq4_nl => 1,
+            else => return null,
+        };
+        return .{ .gu = self.k_xmx_moe_gu_bm32[gu], .dn = self.k_xmx_moe_dn_bm32[dn] };
+    }
+
+    fn prepareGroupedMoeInput(self: *Engine, cl: ze.ZeCommandListHandle, lw: *const mdl.LayerWeights, m: usize) !void {
+        if (self.moeBm32Kernels(lw, m) != null) {
+            try self.quantizeX(cl, self.b_mlp_in, self.b_xq, m, mdl.H);
+        } else {
+            try self.prepareXmxMoeInput(cl, m);
+        }
+    }
+
     /// Grouped prefill uses the same expert plan for both projections.
     fn launchGroupedMoeXmx(
         self: *Engine,
@@ -3843,39 +3887,42 @@ pub const Engine = struct {
         max_ug: u32,
         m: usize,
     ) !void {
+        const bm32 = self.moeBm32Kernels(lw, m);
         const gz: u32 = @min(4, @as(u32, @intCast((m + 63) / 64)));
-        const kgu = self.xmxMoeGuKernelFor(lw.gu_type.native());
+        const n_tile: u32 = 128;
+        const threads: u32 = if (bm32 != null) 128 else 256;
+        const kgu = if (bm32) |k| k.gu else self.xmxMoeGuKernelFor(lw.gu_type.native());
         try self.driver.setArg(kgu, 0, gu_ptr);
         try self.driver.setArg(kgu, 1, self.b_u_exp);
         try self.driver.setArg(kgu, 2, self.b_u_off);
         try self.driver.setArg(kgu, 3, self.b_u_cnt);
         try self.driver.setArg(kgu, 4, self.b_sorted_pids);
-        try self.driver.setArg(kgu, 5, self.d_a_f16);
+        try self.driver.setArg(kgu, 5, if (bm32 != null) self.b_xq else self.d_a_f16);
         try self.driver.setArg(kgu, 6, self.model.iq_grids_dev);
-        try self.driver.setArg(kgu, 7, self.b_moe_h);
+        try self.driver.setArg(kgu, 7, if (bm32 != null) self.b_hq else self.b_moe_h);
         try self.driver.setArg(kgu, 8, self.b_n_uniq);
         try self.driver.setArg(kgu, 9, lw.gu_exp_bytes);
-        try self.driver.setArg(kgu, 10, lw.gu_row_bytes | (@as(u64, @intFromBool(lw.gu_type.packedExpert())) << 63));
-        try self.driver.setArg(kgu, 11, @as(i32, 0));
-        try self.driver.launch(cl, kgu, max_ug, @as(u32, @intCast(mdl.I)) / 128, gz, 256, 1, 1);
+        try self.driver.setArg(kgu, 10, lw.gu_row_bytes | (@as(u64, @intFromBool(bm32 == null and lw.gu_type.packedExpert())) << 63));
+        if (bm32 == null) try self.driver.setArg(kgu, 11, @as(i32, 0));
+        try self.driver.launch(cl, kgu, max_ug, @as(u32, @intCast(mdl.I)) / n_tile, gz, threads, 1, 1);
 
-        const kdn = self.xmxMoeDnKernelFor(lw.dn_type.native());
+        const kdn = if (bm32) |k| k.dn else self.xmxMoeDnKernelFor(lw.dn_type.native());
         try self.driver.setArg(kdn, 0, dn_ptr);
         try self.driver.setArg(kdn, 1, self.b_u_exp);
         try self.driver.setArg(kdn, 2, self.b_u_off);
         try self.driver.setArg(kdn, 3, self.b_u_cnt);
         try self.driver.setArg(kdn, 4, self.b_sorted_pids);
         try self.driver.setArg(kdn, 5, self.b_topk_w);
-        try self.driver.setArg(kdn, 6, self.b_moe_h);
+        try self.driver.setArg(kdn, 6, if (bm32 != null) self.b_hq else self.b_moe_h);
         try self.driver.setArg(kdn, 7, self.b_moe_yp);
         try self.driver.setArg(kdn, 8, self.b_n_uniq);
         try self.driver.setArg(kdn, 9, lw.dn_exp_bytes);
-        try self.driver.setArg(kdn, 10, lw.dn_row_bytes | (@as(u64, @intFromBool(lw.dn_type.packedExpert())) << 63));
+        try self.driver.setArg(kdn, 10, lw.dn_row_bytes | (@as(u64, @intFromBool(bm32 == null and lw.dn_type.packedExpert())) << 63));
         if (lw.dn_type.native() == .nvfp4) {
             const sc_ptr: usize = if (dn_scale_ptr) |p| @intFromPtr(p) else 0;
             try self.driver.setArg(kdn, 11, sc_ptr);
         }
-        try self.driver.launch(cl, kdn, max_ug, @as(u32, @intCast(mdl.H)) / 128, gz, 256, 1, 1);
+        try self.driver.launch(cl, kdn, max_ug, @as(u32, @intCast(mdl.H)) / n_tile, gz, threads, 1, 1);
     }
 
     fn launchMoeGu(
@@ -3887,6 +3934,7 @@ pub const Engine = struct {
         micro: bool,
     ) !void {
         const kgu = switch (lw.gu_type) {
+            .z_gu_iq3xxs => self.k_moe_gu_grp_zeink_iq3xxs,
             .z_gu_iq2_s => self.k_moe_gu_grp_zeink_iq2s,
             .z_gu_iq2_xxs => self.k_moe_gu_grp_zeink_iq2xxs,
             .z_gu_iq2_xs => self.k_moe_gu_grp_zeink_iq2xs,
@@ -4001,7 +4049,7 @@ pub const Engine = struct {
         const P = m * mdl.TOPK;
         const use_xmx_moe = (self.xmx_max_m >= m and m >= 64);
         if (use_xmx_moe) {
-            try self.prepareXmxMoeInput(cl, m);
+            try self.prepareGroupedMoeInput(cl, lw, m);
 
             const max_ug: u32 = @intCast(@min(mdl.N_EXP, P));
             try self.enqueueMoePlan(cl, P, 0, mdl.N_EXP);
@@ -4061,7 +4109,7 @@ pub const Engine = struct {
         const P = m * mdl.TOPK;
         const coda_slot = ip -| mdl.CORE_END;
         if (ip >= mdl.CORE_END and self.coda_copy_lists[coda_slot][0] != null) {
-            try self.prepareXmxMoeInput(cl, m);
+            try self.prepareGroupedMoeInput(cl, lw, m);
             const next_cold = self.firstColdCoda(ip + 1);
             for (0..2) |half| {
                 const first_exp = half * coda_stage_exps;
@@ -4102,7 +4150,7 @@ pub const Engine = struct {
         const use_xmx_moe = (!use_cpu and self.xmx_max_m >= m and m >= 64);
         const tp0 = if (self.prof_io) |pio| std.Io.Clock.awake.now(pio) else undefined;
         if (use_xmx_moe) {
-            try self.prepareXmxMoeInput(cl, m);
+            try self.prepareGroupedMoeInput(cl, lw, m);
         } else {
             if (!ffn_quantized) try self.quantizeX(cl, self.b_mlp_in, self.b_xq, m, mdl.H);
         }
@@ -5131,7 +5179,8 @@ pub const Engine = struct {
         softcap: f32,
     ) !bool {
         const use_m8 = m <= 8;
-        const tile_m: usize = if (use_m8) 8 else 12;
+        const use_bm32 = mat.q8p_prefill and self.bm32_prefill and m >= 32;
+        const tile_m: usize = if (use_bm32) 32 else if (use_m8) 8 else 12;
         const gy: u32 = @intCast((m + tile_m - 1) / tile_m);
         const m_i32: i32 = @intCast(m);
         // Use Xe2 XMX INT8 DPAS for Q8_0 (32-row packed & unpacked), Q6_K, and IQ3_XXS where DPAS
@@ -5141,7 +5190,7 @@ pub const Engine = struct {
             .q8_0 => blk: {
                 if (k % 32 != 0) return false;
                 break :blk if (mat.draft_packed_q8)
-                    (if (use_m8) self.k_xmx_q8p_m8 else self.k_xmx_q8p_m12)
+                    (if (use_bm32) self.k_xmx_q8p_bm32 else if (use_m8) self.k_xmx_q8p_m8 else self.k_xmx_q8p_m12)
                 else
                     (if (use_m8) self.k_xmx_q8_m8 else self.k_xmx_q8_m12);
             },

@@ -9,9 +9,10 @@ Original design and implementation: **Stanislav Erokhin** and
 **Vladimir Sotnikov** at JetBrains, MIT License. The Zig codec in
 `src/kvq.zig` follows their transform, water-filling and packing rules.
 
-`--kvq --ctx 400000` enables KVQ for the eight Global visits. Prefill streams
+`--kvq` enables KVQ for the eight Global visits and defaults to the 340,000-token cap. Prefill streams
 exact Q8_0 pages through XMX attention. Decode and DFlash verification share
-the SG16 packet path across three query heads per KV head. The resident tier
+the SG16 packet path across three query heads per KV head. DFlash verification
+also shares packet loads across pairs of query rows. The resident tier
 holds four sinks and 4,096 exact rows per visit and KV head, combining
 rows ranked by final prefill queries, rare token matches, and rows spread
 across the prefix. The
@@ -69,17 +70,18 @@ Decode and verify (`M = 1..12`) merge three disjoint sets: nonresident
 sealed rows from K2V1 packets, resident rows in Q8_0, and exact open-chunk
 and recent RelPos rows. The inverse value transform runs once per chunk.
 
-## 3. KVQ allocation at 400,000 tokens
+## 3. KVQ allocation at 340,000 tokens
 
-Inkling-2-Mini has 8 Global visits and 8 KV heads per visit. At 400,000
-tokens the cache can hold 48 sealed chunks and one unsealed chunk.
+Inkling-2-Mini has 8 Global visits and 8 KV heads per visit. At 340,000
+tokens the cache can hold 41 sealed chunks and one unsealed chunk. The following
+values are capacities calculated from the chunk layout.
 
 | Allocation | Size |
 |---|---:|
-| Exact Q8_0 host capacity, rounded to 49 chunks | 6,664 MiB |
-| Sampled Q/gate rows for 49 chunks | 588 MiB |
-| Sealed packet and table payload | 1,402.5 MiB |
-| Elastic VRAM pages occupied by the packet payload | 1,536 MiB |
+| Exact Q8_0 host capacity, rounded to 42 chunks | 5,712 MiB |
+| Sampled Q/gate rows for 42 chunks | 504 MiB |
+| Sealed packet and table payload | 1,198.0 MiB |
+| Elastic VRAM pages occupied by the packet payload | 1,312 MiB |
 | Resident tier | 68.1 MiB |
 | Exact active-tail and RelPos rings | 153.3 MiB |
 
@@ -132,6 +134,5 @@ and model weights. `zeink bench --kvq` prints the actual allocations.
 1. `zig build test` (codec, page pool, and GPU parity).
 2. `zeink check spec --kvq`, `zeink check prefix --kvq`, and
    `zeink check needle --kvq`.
-3. `zeink bench --kvq --ctx 400000 --depth 65536 --depth 131072 --depth 399988`
-   reports prefill, verify throughput, and memory with one cumulative
-   prefill. The final 12 verification rows reach 400,000.
+3. `zeink bench --kvq --ctx 340000 --depth 16384 --depth 65536` reports
+   prefill, verify latency, and memory at the two checkpoints.

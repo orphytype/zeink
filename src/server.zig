@@ -13,8 +13,12 @@ const api = @import("openai.zig");
 
 pub const SLOT_TOKENS: usize = 256;
 pub const ANCHOR_MAX_TOKENS: usize = 24576; // 0..24K pinned system/tools anchor
-pub const DEFAULT_CONTEXT: usize = 200_000;
+pub const DEFAULT_CONTEXT: usize = 190_000;
 pub const MAX_CONTEXT: usize = eng.KV_TOKENS_PER_PAGE * eng.MAX_KV_PAGES_PER_LAYER;
+
+pub fn defaultContext(mode: eng.KvMode) usize {
+    return if (mode == .kvq) eng.MAX_KVQ_CONTEXT else DEFAULT_CONTEXT;
+}
 pub const MAX_PROMPT_SNAPSHOTS: usize = 6;
 
 /// Exact in-memory PromptState snapshot captured at the end of a clean prefill

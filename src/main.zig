@@ -13,6 +13,7 @@ const img = @import("image.zig");
 const chat = @import("chat.zig");
 const srv = @import("server.zig");
 
+const FLAGSHIP_MODEL_FILE = "Inkling-2-Mini-Q2_K_XL-AntiLoop-v3.zeink";
 const IQ2S_ANTILOOP_MODEL_FILE = "Inkling-2-Mini-IQ2S-AntiLoop-v3.gguf";
 const ANTILOOP_MODEL_FILE = "Inkling-2-Mini-Ora-AntiLoop-v3.gguf";
 const ORA_MODEL_FILE = "Inkling-2-Mini-Ora-2.6bpw.gguf";
@@ -34,18 +35,19 @@ const HELP_TEXT =
     \\  zeink bench [--depth N] [--decode]                 Run GPU verify profiler or decode bench
     \\
     \\Options:
-    \\  --model <path>        Model .zeink or .gguf (auto: IQ2S-AntiLoop-v3 -> Ora-AntiLoop-v3 -> Ora-2.6bpw -> IQ2_S)
+    \\  --model <path>        Model .zeink or .gguf (auto: Q2_K_XL-AntiLoop-v3, then IQ2S-AntiLoop-v3, Ora, IQ2_S)
     \\  --draft <path|none>   DFlash 2 drafter GGUF, or 'none' to disable
     \\  --mmproj <path|none>  Vision projector GGUF (auto: BF16 -> F16 -> Q8_0), or 'none'
     \\  --host <ip>           Bind address for serve (default: 127.0.0.1)
     \\  --port <u16>          HTTP port for serve (default: 8080)
-    \\  --ctx <tokens>        Max context window (default: 190000)
+    \\  --ctx <tokens>        Context window (default: 190000, or 340000 with --kvq)
     \\  --vram-cap <mib>      GDDR6 allocation cap in MiB (default: auto, up to 8800)
     \\  --kv8                 FP8 Global KV (7,710 tok/page)
     \\  --dense-kv           Force dense WHT Global attention at any depth
     \\  --kv6                WHT-KV6 Global KV (default, sparse above 18,432 tokens)
     \\  --kv4                 Compact DC-centered WHT-KV4 Global KV (15,887 tok/page, 2x GDDR6 depth)
     \\  --kvq                 Two-tier Global KVQ with exact Q8_0 tail and 8K packet chunks
+    \\  --bm32-prefill        Experimental INT8 BM32 prefill for packed Q2_K_XL
     \\  --turbo               Opt-in speed preset (WS3P + L17-Coda 5.0; KV mode unchanged)
     \\  --exact               Strict uncompromised reference mode (default)
     \\  --think-scale <f32>   L17-Coda thinking steering scale (default: 0.0; 5.0 under --turbo)
@@ -77,7 +79,10 @@ pub fn main(init: std.process.Init) !void {
     const paths = config.Paths.fromEnv(init.environ_map);
     const arena = init.arena.allocator();
 
-    var default_model = try paths.find(io, arena, IQ2S_ANTILOOP_MODEL_FILE, true);
+    var default_model = try paths.find(io, arena, FLAGSHIP_MODEL_FILE, false);
+    if (!config.exists(io, default_model)) {
+        default_model = try paths.find(io, arena, IQ2S_ANTILOOP_MODEL_FILE, true);
+    }
     if (!config.exists(io, default_model)) {
         default_model = try paths.find(io, arena, ANTILOOP_MODEL_FILE, true);
     }
@@ -97,10 +102,11 @@ pub fn main(init: std.process.Init) !void {
     var mmproj_path: ?[]const u8 = if (config.exists(io, default_mmproj)) default_mmproj else null;
     var host: []const u8 = "127.0.0.1";
     var port: u16 = 8080;
-    var context_len: usize = 190_000;
+    var context_opt: ?usize = null;
     var vram_cap_mib: usize = 0; // 0 = auto (8800 MiB on Arc B580)
     var turbo_mode: bool = false;
     var kv_mode_opt: ?eng.KvMode = null;
+    var bm32_prefill = false;
     var think_scale_opt: ?f32 = null;
     var debug_trace: bool = false;
     var adaptive_verify: bool = true;
@@ -187,8 +193,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--port")) {
             port = try std.fmt.parseInt(u16, args.next() orelse return error.MissingPort, 10);
         } else if (std.mem.eql(u8, a, "--ctx")) {
-            context_len = try std.fmt.parseInt(usize, args.next() orelse return error.MissingContextLength, 10);
-            if (context_len < 1024 or context_len > eng.KV_TOKENS_PER_PAGE_WHT4 * eng.MAX_KV_PAGES_PER_LAYER) return error.InvalidContextLength;
+            context_opt = try std.fmt.parseInt(usize, args.next() orelse return error.MissingContextLength, 10);
         } else if (std.mem.eql(u8, a, "--vram-cap")) {
             const miB = try std.fmt.parseInt(usize, args.next() orelse return error.MissingVramCap, 10);
             if (miB > 16384) return error.InvalidVramCap;
@@ -211,6 +216,8 @@ pub fn main(init: std.process.Init) !void {
             kv_mode_opt = .wht4;
         } else if (std.mem.eql(u8, a, "--kvq")) {
             kv_mode_opt = .kvq;
+        } else if (std.mem.eql(u8, a, "--bm32-prefill")) {
+            bm32_prefill = true;
         } else if (std.mem.eql(u8, a, "--debug") or std.mem.eql(u8, a, "--trace")) {
             debug_trace = true;
         } else if (std.mem.eql(u8, a, "-p") or std.mem.eql(u8, a, "--prompt")) {
@@ -303,6 +310,14 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    const eff_kv_mode: eng.KvMode = kv_mode_opt orelse eng.DEFAULT_KV_MODE;
+    const context_len = context_opt orelse srv.defaultContext(eff_kv_mode);
+    const max_context = if (eff_kv_mode == .kvq) eng.MAX_KVQ_CONTEXT else eng.KV_TOKENS_PER_PAGE_WHT4 * eng.MAX_KV_PAGES_PER_LAYER;
+    if (context_len < 1024 or context_len > max_context) {
+        std.debug.print("Invalid context length for {s}: {d}\n", .{ @tagName(eff_kv_mode), context_len });
+        return error.InvalidContextLength;
+    }
+
     var drv = try ze.ZeDriver.init();
     defer drv.deinit();
     try drv.loadEmbeddedModules();
@@ -326,7 +341,6 @@ pub fn main(init: std.process.Init) !void {
     defer model.deinit();
 
     // Exact Top-8 routing and FP32 inter-pass glue are independent of Global KV selection.
-    const eff_kv_mode: eng.KvMode = kv_mode_opt orelse eng.DEFAULT_KV_MODE;
     const eff_think_scale: f32 = think_scale_opt orelse (if (turbo_mode) @as(f32, 5.0) else @as(f32, 0.0));
     const eff_sparse_kv: bool = !dense_kv and (eff_kv_mode == .wht6 or (turbo_mode and eff_kv_mode == .wht4));
 
@@ -344,6 +358,7 @@ pub fn main(init: std.process.Init) !void {
     engine.think_steer_scale = eff_think_scale;
     engine.fp32_routing_glue = true;
     engine.fast_prefill = true;
+    engine.bm32_prefill = bm32_prefill;
     engine.prefill_trace = debug_trace;
 
     var spec_eng = spec.SpecEngine.init(io, &model, &engine);
@@ -1078,7 +1093,10 @@ fn checkTreeVerify(engine: *eng.Engine, tokens: []const i32, opts: eng.ForwardOp
             if ((masks[row] & (@as(u8, 1) << @intCast(ancestor))) == 0) continue;
             try engine.forward(rows[ancestor..][0..1], positions[ancestor..][0..1], record, &top);
         }
-        if (!std.mem.eql(i32, &top[0].idx, &batched[row].idx)) return error.TreeShortlistMismatch;
+        if (!std.mem.eql(i32, &top[0].idx, &batched[row].idx)) {
+            std.debug.print("[spec-check] Tree row {d} at position {d}: top1 sequential={d}, batched={d}\n", .{ row, positions[row], top[0].idx[0], batched[row].idx[0] });
+            return error.TreeShortlistMismatch;
+        }
         for (top[0].val, batched[row].val) |p, q| max_dlogit = @max(max_dlogit, @abs(p - q));
         if (row == 7) {
             try engine.forward(&.{tokens[0]}, &next_pos, record, &top);

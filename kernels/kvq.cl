@@ -879,6 +879,237 @@ kernel void kvq_fast_part_sg16(
     }
 }
 
+
+#define KVQ_GQA_NIBBLES (KVQ_K_PACKETS * 32 * 3)
+#define KVQ_GQA_MOMENTS (KVQ_V_PACKETS * 8 * 3)
+#define KVQ_GQA_SGS (KVQ_GQA_THREADS / 16)
+
+inline float3 kvq_gqa_nibble_score(local const float* nibble, int byte, int raw) {
+    return vload3(byte * 32 + (raw & 15), nibble) + vload3(byte * 32 + 16 + (raw >> 4), nibble);
+}
+
+inline void kvq_gqa_tile_scores(
+    global const uchar* k, local float (*nibble)[KVQ_GQA_NIBBLES], int nk,
+    private float3* score)
+{
+    float3 a[2] = { score[0], score[1] };
+    float3 b[2] = {0, 0}, c[2] = {0, 0}, e[2] = {0, 0};
+    const int full = min(nk, KVQ_GQA_LUT);
+    int i = 0;
+    for (; i + 8 <= full; i += 8) {
+        const uchar8 raw = intel_sub_group_block_read_uc8(k + i * KVQ_TILE);
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            local const float* lut = nibble[q];
+            a[q] += kvq_gqa_nibble_score(lut, i + 0, raw.s0) + kvq_gqa_nibble_score(lut, i + 4, raw.s4);
+            b[q] += kvq_gqa_nibble_score(lut, i + 1, raw.s1) + kvq_gqa_nibble_score(lut, i + 5, raw.s5);
+            c[q] += kvq_gqa_nibble_score(lut, i + 2, raw.s2) + kvq_gqa_nibble_score(lut, i + 6, raw.s6);
+            e[q] += kvq_gqa_nibble_score(lut, i + 3, raw.s3) + kvq_gqa_nibble_score(lut, i + 7, raw.s7);
+        }
+    }
+    for (; i + 4 <= full; i += 4) {
+        const uchar4 raw = intel_sub_group_block_read_uc4(k + i * KVQ_TILE);
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            local const float* lut = nibble[q];
+            a[q] += kvq_gqa_nibble_score(lut, i + 0, raw.s0);
+            b[q] += kvq_gqa_nibble_score(lut, i + 1, raw.s1);
+            c[q] += kvq_gqa_nibble_score(lut, i + 2, raw.s2);
+            e[q] += kvq_gqa_nibble_score(lut, i + 3, raw.s3);
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < 2; ++q) score[q] = (a[q] + b[q]) + (c[q] + e[q]);
+    for (; i < nk; ++i) {
+        const uchar raw = intel_sub_group_block_read_uc(k + i * KVQ_TILE);
+        score[0] += kvq_gqa_nibble_score(nibble[0], i, raw);
+        score[1] += kvq_gqa_nibble_score(nibble[1], i, raw);
+    }
+}
+
+SG16 __attribute__((reqd_work_group_size(KVQ_GQA_THREADS, 1, 1)))
+kernel void kvq_verify_part_pair_sg16(
+    global const uchar* kc, global const uchar* vc, global const char* tab,
+    global const float* projected, global float* part_m, global float* part_l,
+    global float* part_y, int total_rows, int chunk_rows, int n_head, int G, int n_rep, int v_gain,
+    global const ulong* pages, global const uint* resident_mask, int mask_words,
+    global const StepState* st, int rel_extent, int queries)
+{
+    const int d = get_local_id(0), lane = get_sub_group_local_id(), sg = get_sub_group_id();
+    const int g = get_group_id(0) % G;
+    const int qrow = (get_group_id(0) / G) * 2;
+    const int qcount = min(2, queries - qrow);
+    const int ph = (qrow * G + g) * 3;
+    const int q_pitch = G * 3;
+    const int part = get_group_id(1), n_parts = get_num_groups(1);
+    const int parts_per_chunk = (chunk_rows + KVQ_FAST_ROWS - 1) / KVQ_FAST_ROWS;
+    const int chunk = part / parts_per_chunk;
+    const int offset = (part % parts_per_chunk) * KVQ_FAST_ROWS;
+    const int rows = min(KVQ_FAST_ROWS, min(chunk_rows, total_rows - chunk * chunk_rows) - offset);
+    const int tiles = (rows + KVQ_TILE - 1) / KVQ_TILE;
+    const int page_rows = (chunk_rows + KVQ_TILE - 1) & -KVQ_TILE;
+    if (pages) {
+        tab = (global const char*)pages[chunk];
+        kc = (global const uchar*)tab + 2 * G * KVQ_PACKET_SLOT;
+        vc = kc + G * page_rows * KVQ_K_PACKETS;
+    }
+    const int page_chunk = pages ? 0 : chunk;
+    const int nk = *(global const int*)(kvq_packet_table(tab, page_chunk, G, g, 0) + KVQ_TABLE_BYTES);
+    global const char* vt = kvq_packet_table(tab, page_chunk, G, g, 1);
+    const int nv = *(global const int*)(vt + KVQ_TABLE_BYTES);
+    const int v_stride = nv + 2 * v_gain;
+    const long page = (long)page_chunk * G + g;
+    kc += page * page_rows * KVQ_K_PACKETS + offset * nk;
+    vc += page * page_rows * (KVQ_V_PACKETS + 2 * v_gain) + offset * v_stride;
+    const int pitch = KVQ_K_PACKETS * 8 + 1;
+    projected += ((long)chunk * queries * q_pitch + ph) * pitch;
+
+    local float nibble[2][KVQ_GQA_NIBBLES];
+    local float weights[2][KVQ_FAST_ROWS * 3];
+    local float moments[2][2][KVQ_GQA_MOMENTS];
+    local float maxima[2][KVQ_GQA_SGS * 3];
+    local float sums[2][KVQ_GQA_SGS * 3];
+    float3 center[2], mx[2] = {-INFINITY, -INFINITY};
+    int exact_begin[2];
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const int row = min(q, qcount - 1);
+        global const float* query = projected + row * q_pitch * pitch;
+        center[q] = (float3)(query[pitch - 1], query[2 * pitch - 1], query[3 * pitch - 1]);
+        exact_begin[q] = st ? max(0, st->positions[qrow + row] + 1 - rel_extent) : total_rows;
+        for (int i = d; i < nk * 32; i += KVQ_GQA_THREADS) {
+            const int value = i & 15;
+            const int bit = (i >> 5) * 8 + ((i >> 4) & 1) * 4;
+            float3 acc = 0.0f;
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const float3 w = (float3)(query[bit + b], query[pitch + bit + b], query[2 * pitch + bit + b]);
+                acc += (value & (1 << b)) ? w : (float3)(0.0f);
+            }
+            vstore3(acc, i, nibble[q]);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int tile = sg; tile < tiles; tile += KVQ_GQA_SGS) {
+        float3 score[2] = { center[0], center[1] };
+        kvq_gqa_tile_scores(kc + tile * KVQ_TILE * nk, nibble, nk, score);
+        const int r = tile * KVQ_TILE + lane;
+        const int pos = chunk * chunk_rows + offset + r;
+        const bool promoted = resident_mask && r < rows && ((resident_mask[g * mask_words + (pos >> 5)] >> (pos & 31)) & 1);
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const float3 s = r < rows && pos < exact_begin[q] && !promoted ? score[q] : (float3)(-INFINITY);
+            vstore3(s, r, weights[q]);
+            mx[q] = fmax(mx[q], s);
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const float3 x = mx[q];
+        const float3 group = (float3)(sub_group_reduce_max(x.s0), sub_group_reduce_max(x.s1), sub_group_reduce_max(x.s2));
+        if (lane == 0) vstore3(group, sg, maxima[q]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float3 sum[2] = {0, 0}, gain_sum[2] = {0, 0};
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        mx[q] = -INFINITY;
+        for (int i = 0; i < KVQ_GQA_SGS; ++i) mx[q] = fmax(mx[q], vload3(i, maxima[q]));
+    }
+    for (int r = d; r < tiles * KVQ_TILE; r += KVQ_GQA_THREADS) {
+        float gain = 1.0f;
+        if (v_gain && r < rows) {
+            const int tile = r / KVQ_TILE;
+            global const uchar* v = vc + tile * KVQ_TILE * v_stride + nv * KVQ_TILE + r % KVQ_TILE;
+            gain = (float)as_half((ushort)(v[0] | ((ushort)v[KVQ_TILE] << 8)));
+        }
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const float3 s = vload3(r, weights[q]);
+            const float3 p = select(native_exp(s - mx[q]), (float3)(0.0f), s == -INFINITY);
+            const float3 pg = p * gain;
+            sum[q] += p;
+            gain_sum[q] += pg;
+            vstore3(pg, r, weights[q]);
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const float3 s = sum[q], g = gain_sum[q];
+        const float3 rs = (float3)(sub_group_reduce_add(s.s0), sub_group_reduce_add(s.s1), sub_group_reduce_add(s.s2));
+        const float3 rg = (float3)(sub_group_reduce_add(g.s0), sub_group_reduce_add(g.s1), sub_group_reduce_add(g.s2));
+        if (lane == 0) {
+            vstore3(rs, sg, sums[q]);
+            vstore3(rg, sg, maxima[q]);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Keep the even/odd tile reductions of the single-query kernel.
+    const int half_sgs = KVQ_GQA_SGS / 2;
+    const int parity = sg / half_sgs;
+    for (int byte = (sg % half_sgs) * 2; byte < nv; byte += half_sgs * 2) {
+        for (int sub = 0; sub < min(2, nv - byte); ++sub) {
+            float3 mass[2][8] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
+            for (int tile = parity; tile < tiles; tile += 2) {
+                const uchar raw = intel_sub_group_block_read_uc(vc + (tile * v_stride + byte + sub) * KVQ_TILE);
+                const float3 p0 = vload3(tile * KVQ_TILE + lane, weights[0]);
+                const float3 p1 = vload3(tile * KVQ_TILE + lane, weights[1]);
+#pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    const bool on = (raw & (1 << b)) != 0;
+                    mass[0][b] += on ? p0 : (float3)(0.0f);
+                    mass[1][b] += on ? p1 : (float3)(0.0f);
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+#pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    const float3 x = mass[q][b];
+                    const float3 v = (float3)(sub_group_reduce_add(x.s0), sub_group_reduce_add(x.s1), sub_group_reduce_add(x.s2));
+                    if (lane == 0) vstore3(v, (byte + sub) * 8 + b, moments[q][parity]);
+                }
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int q = 0; q < qcount; ++q) {
+        float3 z = 0.0f, gain = 0.0f;
+        for (int i = 0; i < KVQ_GQA_SGS; ++i) {
+            z += vload3(i, sums[q]);
+            gain += vload3(i, maxima[q]);
+        }
+        const int idx = (ph + q * q_pitch) * n_parts + part;
+        if (d == 0) {
+#pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                part_m[idx + h * n_parts] = mx[q][h];
+                part_l[idx + h * n_parts] = z[h];
+            }
+        }
+        if (d < KVQ_D) {
+            global const float* va = (global const float*)(vt + KVQ_D * KVQ_D);
+            global const ushort* field = (global const ushort*)(vt + KVQ_TABLE_BYTES + 4);
+            const int bits = (int)va[2 * KVQ_D + d];
+            float3 y = 0.0f;
+            if (bits) {
+                y = -gain * ((float)(1 << (bits - 1)) - 0.5f);
+                for (int b = 0; b < bits; ++b) {
+                    const int bit = field[d] + b;
+                    y = fma(vload3(bit, moments[q][0]) + vload3(bit, moments[q][1]), (float3)((float)(1 << b)), y);
+                }
+            }
+            y *= va[d];
+#pragma unroll
+            for (int h = 0; h < 3; ++h) part_y[(long)(idx + h * n_parts) * KVQ_D + d] = y[h];
+        }
+    }
+}
+
 // Combine row partitions in the chunk's code space before applying its
 // inverse transform. Each chunk has a different inverse and mean.
 SG16 __attribute__((reqd_work_group_size(KVQ_THREADS, 1, 1)))

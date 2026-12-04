@@ -3,10 +3,11 @@ param(
     [ValidateSet('Serve', 'Debug', 'Turbo', 'Exact', 'Check', 'Bench', 'Pack')]
     [string]$Mode = 'Serve',
 
-    # 'Iq2sAntiLoop' (default -> Inkling-2-Mini-IQ2S-AntiLoop-v3.zeink),
+    # 'Q2XlAntiLoop' (default -> Inkling-2-Mini-Q2_K_XL-AntiLoop-v3.zeink),
+    # 'Iq2sAntiLoop' (IQ2S-AntiLoop-v3.zeink),
     # 'OraAntiLoop' / 'AntiLoop' (Ora-AntiLoop-v3.zeink), 'Ora' (Ora-2.6bpw.zeink),
     # 'Iq2s' (IQ2_S.zeink), or a custom file path.
-    [string]$Model = 'Iq2sAntiLoop',
+    [string]$Model = 'Q2XlAntiLoop',
 
     # Shortcuts for -Model AntiLoop / -Model Ora.
     [switch]$AntiLoop,
@@ -80,8 +81,8 @@ function Show-Help {
 Start-Zeink.ps1 - Launcher for zeink (Inkling-2-Mini on Intel Arc B580)
 
 Usage:
-  .\Start-Zeink.ps1 [-Mode Serve|Debug|Turbo|Exact|Check|Bench|Pack] [-Model Iq2sAntiLoop|OraAntiLoop|AntiLoop|Ora|Iq2s|<path>] [-AntiLoop] [-Ora] [-MaxImages 6] [-KeepImages 2]
-                    [-Port 8080] [-Ctx 190000] [-VramCap 0 (auto, up to 8800 MiB)] [-KvMode Auto|Kv8|Kv6|Kv4|Kvq]
+  .\Start-Zeink.ps1 [-Mode Serve|Debug|Turbo|Exact|Check|Bench|Pack] [-Model Q2XlAntiLoop|Iq2sAntiLoop|OraAntiLoop|AntiLoop|Ora|Iq2s|<path>] [-AntiLoop] [-Ora] [-MaxImages 6] [-KeepImages 2]
+                    [-Port 8080] [-Ctx 190000 (340000 with Kvq)] [-VramCap 0 (auto, up to 8800 MiB)] [-KvMode Auto|Kv8|Kv6|Kv4|Kvq]
                     [-ThinkScale 0.0] [-DenseKv] [-NoDraft] [-NoVision] [-Rebuild] [-LogFile <path>]
                     [-DryRun] [extra args...]
 
@@ -95,7 +96,7 @@ Modes:
   Pack     Pack a .gguf model into 64B-aligned .zeink (-Model <in.gguf> [out.zeink])
 
 Examples:
-  .\Start-Zeink.ps1                                   # Serve IQ2S-AntiLoop-v3 (Exact + WHT-KV6) on :8080
+  .\Start-Zeink.ps1                                   # Serve Q2_K_XL AntiLoop v3 (Exact + WHT-KV6) on :8080
   .\Start-Zeink.ps1 -Ora                              # Serve the base Ora-2.6bpw instead
   .\Start-Zeink.ps1 -Mode Debug -Rebuild              # Rebuild & trace to logs\zeink-debug.log
   .\Start-Zeink.ps1 -Mode Turbo                       # Serve with --turbo (WS3P + WHT-KV6 + Sparse)
@@ -164,6 +165,18 @@ $modelPath = $null
 $modelChoice = if ($AntiLoop) { 'AntiLoop' } elseif ($Ora) { 'Ora' } else { $Model }
 if ($Mode -eq 'Pack' -and $ExtraArgs -and $ExtraArgs.Count -ge 1 -and -not $PSBoundParameters.ContainsKey('Model')) {
     $modelPath = Resolve-ModelFile -Spec $ExtraArgs[0] -Dirs $modelDirs -PreferPacked $false
+} elseif ($modelChoice -ieq 'Q2XlAntiLoop') {
+    if ($preferPacked) {
+        $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-Q2_K_XL-AntiLoop-v3.zeink' -Dirs $modelDirs -PreferPacked $true
+    } else {
+        $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-GSQ-RCO-Q2_K_XL-AntiLoop-v3-F16-attn.gguf' -Dirs $modelDirs -PreferPacked $false
+    }
+    if (-not $modelPath) {
+        foreach ($fallback in @('Inkling-2-Mini-IQ2S-AntiLoop-v3', 'Inkling-2-Mini-Ora-AntiLoop-v3', 'Inkling-2-Mini-Ora-2.6bpw', 'Inkling-2-Mini-GSQ-RCO-IQ2_S')) {
+            $modelPath = Resolve-ModelFile -Spec $fallback -Dirs $modelDirs -PreferPacked $preferPacked
+            if ($modelPath) { break }
+        }
+    }
 } elseif ($modelChoice -ieq 'Iq2sAntiLoop') {
     $modelPath = Resolve-ModelFile -Spec 'Inkling-2-Mini-IQ2S-AntiLoop-v3' -Dirs $modelDirs -PreferPacked $preferPacked
     if (-not $modelPath) {
@@ -214,6 +227,10 @@ if (-not $NoVision -and ($Mode -in @('Serve', 'Debug', 'Turbo', 'Exact', 'Check'
 $zeinkArgs = @()
 $extra = @(if ($ExtraArgs) { $ExtraArgs })
 $effKv = if ($KvMode -ne 'Auto') { $KvMode } else { 'Kv6' }
+if ($effKv -eq 'Kvq') {
+    if (-not $PSBoundParameters.ContainsKey('Ctx')) { $Ctx = 340000 }
+    if ($Ctx -gt 340000) { throw 'KVQ supports a maximum context of 340000 tokens.' }
+}
 
 switch ($Mode) {
     'Pack' {
@@ -228,6 +245,9 @@ switch ($Mode) {
             } elseif ($modelPath) {
                 $zeinkArgs += $modelPath
             }
+        }
+        if ($zeinkArgs.Count -eq 2 -and (Split-Path $zeinkArgs[1] -Leaf) -ieq 'Inkling-2-Mini-GSQ-RCO-Q2_K_XL-AntiLoop-v3-F16-attn.gguf') {
+            $zeinkArgs += Join-Path (Split-Path $zeinkArgs[1] -Parent) 'Inkling-2-Mini-Q2_K_XL-AntiLoop-v3.zeink'
         }
     }
     'Check' {
@@ -342,11 +362,17 @@ Push-Location -LiteralPath $repo
 try {
     $needsBuild = $Rebuild -or -not (Test-Path -LiteralPath $exe -PathType Leaf)
     if ($needsBuild) {
-        if (-not $env:OCLOC) {
-            $defaultOcloc = 'C:\Program Files (x86)\Intel\oneAPI\2025.1\bin\ocloc.exe'
+        $ocloc = $env:OCLOC
+        if (-not $ocloc) {
+            $defaultOcloc = 'C:\Program Files (x86)\Intel\oneAPI\ocloc\2025.1\bin\ocloc.exe'
             if (Test-Path -LiteralPath $defaultOcloc -PathType Leaf) {
-                $env:OCLOC = $defaultOcloc
+                $ocloc = $defaultOcloc
+            } else {
+                $ocloc = (Get-Command ocloc.exe -CommandType Application -ErrorAction SilentlyContinue).Source
             }
+        }
+        if (-not $ocloc) {
+            throw 'Intel ocloc was not found. Set OCLOC to the full path of ocloc.exe.'
         }
         $zig = (Get-Command zig.exe -CommandType Application -ErrorAction SilentlyContinue).Source
         if (-not $zig) {
@@ -358,8 +384,8 @@ try {
         if (-not $zig) {
             throw 'Zig was not found on PATH or under .toolchain\zig-*\zig.exe.'
         }
-        Write-Host "  Building ReleaseFast: $zig build -Doptimize=ReleaseFast" -ForegroundColor Yellow
-        & $zig build -Doptimize=ReleaseFast
+        Write-Host "  Building ReleaseFast with $ocloc" -ForegroundColor Yellow
+        & $zig build -Doptimize=ReleaseFast "-Docloc=$ocloc"
         if ($LASTEXITCODE -ne 0) { throw "zig build failed with exit code $LASTEXITCODE." }
         if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Build succeeded but $exe is missing." }
         Write-Host ''

@@ -2108,21 +2108,26 @@ MOE_GU_GRP4_BODY(moe_gu_grp_iq3s_sg16, DP_SLM_IQ3S,
     int wu3 = apply_sign4_swar(gt[(q4u >> 24) | (((uint)qhu << (5 - 2 * l0)) & 256u)], su1, 4);
 )
 
-MOE_GU_GRP4_BODY(moe_gu_grp_iq3xxs_sg16, DP_SLM_IQ3XXS,
-    global const uchar* bg = rg + (ulong)sb * 98;
-    uint auxg = ld_u32_u16(bg + 66 + ib * 4), q4g = ld_u32_u16(bg + 2 + lane * 4);
-    float dbg = ld_f16_al(bg) * (0.5f + (float)(auxg >> 28)) * 0.5f;
-    uchar s0g = ks[(auxg >> (7 * l0)) & 127u], s1g = ks[(auxg >> (7 * (l0 + 1))) & 127u];
-    int wg0 = apply_sign4_swar(gt[q4g & 0xFFu], s0g, 0), wg1 = apply_sign4_swar(gt[(q4g >> 8) & 0xFFu], s0g, 4);
-    int wg2 = apply_sign4_swar(gt[(q4g >> 16) & 0xFFu], s1g, 0), wg3 = apply_sign4_swar(gt[q4g >> 24], s1g, 4);
-
-    global const uchar* bu = ru + (ulong)sb * 98;
-    uint auxu = ld_u32_u16(bu + 66 + ib * 4), q4u = ld_u32_u16(bu + 2 + lane * 4);
-    float dbu = ld_f16_al(bu) * (0.5f + (float)(auxu >> 28)) * 0.5f;
-    uchar s0u = ks[(auxu >> (7 * l0)) & 127u], s1u = ks[(auxu >> (7 * (l0 + 1))) & 127u];
-    int wu0 = apply_sign4_swar(gt[q4u & 0xFFu], s0u, 0), wu1 = apply_sign4_swar(gt[(q4u >> 8) & 0xFFu], s0u, 4);
-    int wu2 = apply_sign4_swar(gt[(q4u >> 16) & 0xFFu], s1u, 0), wu3 = apply_sign4_swar(gt[q4u >> 24], s1u, 4);
+#define ZEINK_GU_IQ3XXS(NAME, PACKED) \
+MOE_GU_GRP4_BODY(NAME, DP_SLM_IQ3XXS, \
+    global const uchar* bg = (PACKED) ? eb + ((ulong)(j) & ~15ul) * row_bytes + (ulong)sb * 1568 : rg + (ulong)sb * 98; \
+    uint auxg = ld_u32_u16(bg + ((PACKED) ? 1056 + (j & 15) * 32 : 66) + ib * 4); uint q4g = ld_u32_u16(bg + ((PACKED) ? 32 + (j & 15) * 64 : 2) + lane * 4); \
+    float dbg = ld_f16_al(bg + ((PACKED) ? 2 * (j & 15) : 0)) * (0.5f + (float)(auxg >> 28)) * 0.5f; \
+    uchar s0g = ks[(auxg >> (7 * l0)) & 127u], s1g = ks[(auxg >> (7 * (l0 + 1))) & 127u]; \
+    int wg0 = apply_sign4_swar(gt[q4g & 0xFFu], s0g, 0), wg1 = apply_sign4_swar(gt[(q4g >> 8) & 0xFFu], s0g, 4); \
+    int wg2 = apply_sign4_swar(gt[(q4g >> 16) & 0xFFu], s1g, 0), wg3 = apply_sign4_swar(gt[q4g >> 24], s1g, 4); \
+ \
+    global const uchar* bu = (PACKED) ? eb + ((ulong)(1152 + j) & ~15ul) * row_bytes + (ulong)sb * 1568 : ru + (ulong)sb * 98; \
+    uint auxu = ld_u32_u16(bu + ((PACKED) ? 1056 + (j & 15) * 32 : 66) + ib * 4); uint q4u = ld_u32_u16(bu + ((PACKED) ? 32 + (j & 15) * 64 : 2) + lane * 4); \
+    float dbu = ld_f16_al(bu + ((PACKED) ? 2 * (j & 15) : 0)) * (0.5f + (float)(auxu >> 28)) * 0.5f; \
+    uchar s0u = ks[(auxu >> (7 * l0)) & 127u], s1u = ks[(auxu >> (7 * (l0 + 1))) & 127u]; \
+    int wu0 = apply_sign4_swar(gt[q4u & 0xFFu], s0u, 0), wu1 = apply_sign4_swar(gt[(q4u >> 8) & 0xFFu], s0u, 4); \
+    int wu2 = apply_sign4_swar(gt[(q4u >> 16) & 0xFFu], s1u, 0), wu3 = apply_sign4_swar(gt[q4u >> 24], s1u, 4); \
 )
+
+ZEINK_GU_IQ3XXS(moe_gu_grp_iq3xxs_sg16, false)
+ZEINK_GU_IQ3XXS(moe_gu_grp_zeink_iq3xxs, true)
+#undef ZEINK_GU_IQ3XXS
 
 #define ZEINK_GU_IQ2XXS(NAME, PACKED) \
 MOE_GU_GRP4_BODY(NAME, DP_SLM_IQ2XXS, \
