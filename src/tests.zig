@@ -36,6 +36,7 @@ fn openTestGpu() !ze.ZeDriver {
 }
 
 test {
+    _ = @import("kvq.zig");
     _ = @import("spec.zig");
     _ = @import("chat.zig");
     _ = @import("image.zig");

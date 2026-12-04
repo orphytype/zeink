@@ -87,7 +87,7 @@ pub const Top128Result = struct {
 };
 
 pub const RoutingMode = enum { exact, turbo };
-pub const KvMode = enum(u8) { fp8 = 0, wht4 = 1, wht6 = 2 };
+pub const KvMode = enum(u8) { fp8 = 0, wht4 = 1, wht6 = 2, kvq = 3 };
 pub const DEFAULT_KV_MODE: KvMode = .wht6;
 
 /// A contiguous run of image embedding rows starting at absolute token position
@@ -1587,6 +1587,8 @@ pub const Engine = struct {
             .fp8 => KV_TOK_BYTES_FP8,
             .wht4 => KV_TOK_BYTES_WHT4,
             .wht6 => KV_TOK_BYTES_WHT6,
+            // KVQ's host tier is exact Q8_0: 8 K + 8 V rows of 136 B = 2,176 B/token.
+            .kvq => KV_TOK_BYTES_FP8,
         };
     }
 
@@ -1595,6 +1597,7 @@ pub const Engine = struct {
             .fp8 => KV_TOKENS_PER_PAGE_FP8,
             .wht4 => KV_TOKENS_PER_PAGE_WHT4,
             .wht6 => KV_TOKENS_PER_PAGE_WHT6,
+            .kvq => KV_TOKENS_PER_PAGE_FP8,
         };
     }
 

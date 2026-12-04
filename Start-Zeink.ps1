@@ -21,7 +21,7 @@ param(
     [ValidateRange(0, 16384)]
     [int]$VramCap = 0,
 
-    [ValidateSet('Auto', 'Kv8', 'Kv6', 'Kv4')]
+    [ValidateSet('Auto', 'Kv8', 'Kv6', 'Kv4', 'Kvq')]
     [string]$KvMode = 'Auto',
 
     [ValidateRange(0.0, 20.0)]
@@ -81,7 +81,7 @@ Start-Zeink.ps1 - Launcher for zeink (Inkling-2-Mini on Intel Arc B580)
 
 Usage:
   .\Start-Zeink.ps1 [-Mode Serve|Debug|Turbo|Exact|Check|Bench|Pack] [-Model Iq2sAntiLoop|OraAntiLoop|AntiLoop|Ora|Iq2s|<path>] [-AntiLoop] [-Ora] [-MaxImages 6] [-KeepImages 2]
-                    [-Port 8080] [-Ctx 190000] [-VramCap 0 (auto, up to 8800 MiB)] [-KvMode Auto|Kv8|Kv6|Kv4]
+                    [-Port 8080] [-Ctx 190000] [-VramCap 0 (auto, up to 8800 MiB)] [-KvMode Auto|Kv8|Kv6|Kv4|Kvq]
                     [-ThinkScale 0.0] [-DenseKv] [-NoDraft] [-NoVision] [-Rebuild] [-LogFile <path>]
                     [-DryRun] [extra args...]
 

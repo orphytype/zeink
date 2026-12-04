@@ -246,7 +246,7 @@ zeink запускает Inkling-2-Mini на Intel Arc B580 12 ГБ через Z
 
 [GPL-3.0-or-later](LICENSE) for Zeink.
 
-Portions of the long-context KV compression, sparse retrieval, stage-differential routing, and thinking-only effort-circuit steering are ported from [Eriskii/erisinky](https://github.com/Eriskii/erisinky) (Copyright (C) 2026 Eris, GPL-3.0-or-later), including `assets/think_effort_l17.f32` and the `WHT-KV4`, `WHT-2bit-sketch` + page centroids, `WS3P`, and `L17-Coda` algorithms. See [LICENSE-ggml](LICENSE-ggml) for the GGML-derived quantization tables and [stb_image.h](src/third_party/stb_image.h) for the vendored image decoder's license. Model downloads carry their own terms.
+Portions of the long-context KV compression, sparse retrieval, stage-differential routing, and thinking-only effort-circuit steering are ported from [Eriskii/erisinky](https://github.com/Eriskii/erisinky) (Copyright (C) 2026 Eris, GPL-3.0-or-later), including `assets/think_effort_l17.f32` and the `WHT-KV4`, `WHT-2bit-sketch` + page centroids, `WS3P`, and `L17-Coda` algorithms. See [LICENSE-ggml](LICENSE-ggml) for the GGML-derived quantization tables and [stb_image.h](src/third_party/stb_image.h) for the vendored image decoder's license. The KVQ two-tier KV codec is a native Zig port of [JetBrains-Hardware/llama.cpp](https://github.com/JetBrains-Hardware/llama.cpp)'s `--kvq` (MIT; original work by Stanislav Erokhin and Vladimir Sotnikov at JetBrains); see [docs/kvq.md](docs/kvq.md). Model downloads carry their own terms.
 
 
 ## Opt-in `--turbo` and prompt snapshots
