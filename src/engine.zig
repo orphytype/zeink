@@ -1154,6 +1154,7 @@ pub const Engine = struct {
 
     /// Borrow a single contiguous Ephemeral Elastic Arena sized for prefill batch `M` (up to `MAX_PREFILL_M = 1024`).
     /// Zero permanent Tier 1 VRAM cost; aliases non-overlapping Attention & MoE buffers to keep borrow <= ~688 MiB at M=1024!
+    /// Under memory pressure the bound batch can be smaller: callers must check `prefill_arena_m`.
     pub fn enterPrefillArena(self: *Engine, max_m: usize) !void {
         _ = try self.enterArenaImpl(max_m);
     }
@@ -1221,16 +1222,28 @@ pub const Engine = struct {
         if (self.prefill_arena_run != null) self.exitPrefillArena(false);
         self.clearDecodeElastic();
 
-        const M = @max(max_m, 16);
-        const kv_capacity = xmxKvCapacity(M);
-        var stg_exps: usize = if (M < 256) 32 else if (self.fast_prefill) mdl.N_EXP else 64;
-        const run = while (true) {
-            const pages = std.math.divCeil(usize, self.arenaBytes(M, stg_exps, kv_capacity), mp.ELASTIC_PAGE_BYTES) catch unreachable;
-            if (self.model.borrowContiguousElasticPages(pages, .prefill_ephemeral, 0)) |available| break available;
-            if (stg_exps != mdl.N_EXP) return error.ElasticPoolExhausted;
-            stg_exps = 64;
-        };
-        self.bindArena(run, M, stg_exps, kv_capacity);
+        const requested_m = @max(max_m, 16);
+        // Keep the KV staging capacity of the requested batch: callers rely on
+        // it even when the activation scratch is reduced.
+        const kv_capacity = xmxKvCapacity(requested_m);
+        var M = requested_m;
+        while (true) {
+            var stg_exps: usize = if (M < 256) 32 else if (self.fast_prefill) mdl.N_EXP else 64;
+            while (true) {
+                const pages = std.math.divCeil(usize, self.arenaBytes(M, stg_exps, kv_capacity), mp.ELASTIC_PAGE_BYTES) catch unreachable;
+                if (self.model.borrowContiguousElasticPages(pages, .prefill_ephemeral, 0)) |available| {
+                    self.bindArena(available, M, stg_exps, kv_capacity);
+                    return;
+                }
+                if (stg_exps != mdl.N_EXP) break;
+                stg_exps = 64;
+            }
+            // Don't fail the request: halve the prefill batch and retry. It is
+            // slower, but it fits. 16 rows is the same floor as before.
+            if (M <= 16) return error.ElasticPoolExhausted;
+            M = @max(M / 2, 16);
+            if (self.prefill_trace) std.debug.print("[prefill] arena borrow failed; retrying with M={d}\n", .{M});
+        }
     }
 
     fn bindArena(self: *Engine, run: mdl.Model.ContigElasticRun, M: usize, stg_exps: usize, kv_capacity: usize) void {
@@ -4526,6 +4539,9 @@ pub const Engine = struct {
         const local_arena = m > MAX_DECODE_M and self.prefill_arena_run == null;
         if (local_arena) try self.enterPrefillArena(m);
         defer if (local_arena) self.exitPrefillArena(true);
+        // The arena can shrink under memory pressure; never run more rows than
+        // the scratch it actually bound.
+        if (local_arena and self.prefill_arena_m < m) return error.ElasticPoolExhausted;
         defer self.releaseCodaPrestage() catch {};
         errdefer {
             self.driver.syncImm() catch {};
@@ -5460,6 +5476,10 @@ pub const Engine = struct {
 
         // Prefill M=1024 micro-profile on L9 inside Ephemeral Elastic Arena (256-GRF Xe2 XMX FP16 DPAS!)
         try self.enterPrefillArena(1024);
+        if (self.prefill_arena_m < 1024) {
+            self.exitPrefillArena(false);
+            return error.ElasticPoolExhausted;
+        }
         self.step_state.m = 1024;
         self.step_state.pos0 = 0;
         // Uniform synthetic routing across all 128 experts (64 tokens/expert -> realistic pp1024 load!)
@@ -6015,7 +6035,8 @@ pub const Engine = struct {
             // tiny dense query budget at high context depth. The old 8/32 MiB cap
             // shrank chunks to M=32..128 past 128K tokens (~200 tok/s); with the
             // arena in place we run the full M=1024 chunk (~1,200+ tok/s).
-            const step = @min(rem, MAX_PREFILL_M);
+            const step_cap = if (self.prefill_arena_run != null) @min(MAX_PREFILL_M, self.prefill_arena_m) else MAX_PREFILL_M;
+            const step = @min(rem, step_cap);
             const is_last = (off + step == tokens.len);
             if (self.prefill_trace) std.debug.print("[prefill] chunk start pos={d} m={d}\n", .{ start_pos + off, step });
             for (0..step) |j| pos_buf[j] = @intCast(start_pos + off + j);
