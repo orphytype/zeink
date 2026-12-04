@@ -9,11 +9,15 @@ Original design and implementation: **Stanislav Erokhin** and
 **Vladimir Sotnikov** at JetBrains, MIT License. The Zig codec in
 `src/kvq.zig` follows their transform, water-filling and packing rules.
 
-Status: **Phase A**. The codec, the 8K chunk fitter, the memory-budget
-model, the paged host tier and their tests are implemented. The Xe2
-attention/store kernels and the engine integration are Phase B; `--kvq`
-is accepted by the CLI but refuses to run until those kernels are
-qualified (`--kv6` remains the default).
+Status: **Phase B1**. The codec, the 8K chunk fitter, the memory-budget
+model, the paged host tier, the `KvqCache` chunk store, and two SG16
+kernels (`kvq_coarse_attn_sg16`, `kvq_q8_attn_sg16`) are implemented and
+tested. The coarse kernel matches its packed CPU reference at 1.5e-7 and
+the Q8_0 kernel matches direct attention at 1.2e-7. The kernels are
+correctness-first scalar versions; the MMA code-domain kernel, the engine
+graph integration, the resident/prefetch worker and the 500K
+qualification are Phase B2. `--kvq` is accepted by the CLI but refuses to
+run until that integration is qualified (`--kv6` remains the default).
 
 ## 1. What the codec actually is
 
@@ -129,17 +133,21 @@ question, not an assumption.
 - `src/kvq.zig` (done): `eigh` (tred2/tql2), `allocBits`, `fitCov`,
   `fitBits`, `encodeRow`/`decodeRow`, `packRow`/`unpackRow`,
   `packTable`, Q8_0 row helpers, `vMetric`, `fitChunk`, `budget`,
-  `PagePool` (lazy, holder-counted host pages).
-- Phase B store: Q8_0 rows in pinned host USM (reuse `MemPool` host
+  `PagePool` (lazy, holder-counted host pages), `ResidentPlanner`, the
+  code-space attention reference and `KvqCache` (chunk pages holding the
+  exact rows, K2V1 codes and tables, with `fitAndStoreChunk`).
+- `kernels/kvq.cl` (done): `kvq_coarse_attn_sg16` and
+  `kvq_q8_attn_sg16`, validated in `src/tests.zig`.
+- Phase B2 store: Q8_0 rows in pinned host USM (reuse `MemPool` host
   pages), codes and tables in Elastic pages, a per-sequence page table,
   and the resident LRU/prefetch worker.
-- Phase B kernels (`kernels/kernels_light.cl` / `kernels_xmx.cl`):
-  `kvq_store` (Q8_0 + host mirror), `kvq_fit` (CPU AVX2 or XMX),
-  `kvq_prep`, `kvq_coarse`, `kvq_precise` (Q8_0), `kvq_merge`,
-  `kvq_combine`, `kvq_final`, and a fused `kvq_score_topk`.
-- Phase B engine: `KvMode.kvq`, 8K-boundary invalidation for the prefix
-  cache and `ReasoningCache`, a precise active tail for the partial
-  chunk, and prefetch overlapped with the intervening SWA+MoE visits.
+- Phase B2 kernels: `kvq_store` (Q8_0 + host mirror), GPU `kvq_fit`, an
+  MMA/tiled `kvq_coarse`, `kvq_precise`, `kvq_merge`, `kvq_combine`,
+  `kvq_final`, and a fused `kvq_score_topk`.
+- Phase B2 engine: `KvMode.kvq` graph wiring, 8K-boundary invalidation
+  for the prefix cache and `ReasoningCache`, a precise active tail for
+  the partial chunk, and prefetch overlapped with the intervening
+  SWA+MoE visits.
 
 ## 6. Qualification plan (not yet run)
 

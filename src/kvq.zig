@@ -1078,6 +1078,25 @@ pub const PagePool = struct {
         const off = (layer * self.lay.G + head) * stride + pos * 2 * @sizeOf(Q8Row);
         return p.q8[off..][0 .. 2 * @sizeOf(Q8Row)];
     }
+    /// Packed K/V code row of (layer, head, position) in its page.
+    pub fn kcPtr(self: *PagePool, page: usize, layer: usize, head: usize, pos: usize) []u8 {
+        const p = self.pages[page].?;
+        const row = self.lay.nwk * @sizeOf(u32);
+        const off = (layer * self.lay.G + head) * self.lay.rows * row + pos * row;
+        return p.kc[off..][0..row];
+    }
+    pub fn vcPtr(self: *PagePool, page: usize, layer: usize, head: usize, pos: usize) []u8 {
+        const p = self.pages[page].?;
+        const row = (self.lay.nwv + @intFromBool(self.lay.v_gain)) * @sizeOf(u32);
+        const off = (layer * self.lay.G + head) * self.lay.rows * row + pos * row;
+        return p.vc[off..][0..row];
+    }
+    /// Table slot (int8 inverse then aux floats) of (layer, head, K|V).
+    pub fn tabPtr(self: *PagePool, page: usize, layer: usize, head: usize, is_v: bool) []u8 {
+        const p = self.pages[page].?;
+        const off = ((layer * 2 * self.lay.G) + 2 * head + @intFromBool(is_v)) * table_slot_bytes;
+        return p.tab[off..][0..table_slot_bytes];
+    }
 };
 
 test "page pool allocates lazily and frees at zero holders" {
@@ -1534,4 +1553,181 @@ test "code-space attention equals direct attention on decoded rows" {
         }
     }
     try testing.expect(max_diff < 2e-4);
+}
+
+// ---------------------------------------------------------------------------
+// KVQ cache: chunk pages, Q8_0 rows, K2V1 codes and tables
+// ---------------------------------------------------------------------------
+
+/// The per-sequence two-tier store on top of `PagePool`.
+/// A chunk maps to one page holding the exact Q8_0 rows, the packed K2V1
+/// codes and the per-(layer, head, K|V) tables. Pages are allocated lazily
+/// on first use and released with `trim` when no holder remains.
+pub const KvqCache = struct {
+    allocator: std.mem.Allocator,
+    lay: StoreLayout,
+    pool: PagePool,
+    page_of: []i32,
+    fitted: []bool,
+
+    pub fn init(allocator: std.mem.Allocator, lay: StoreLayout, n_chunks: usize) !KvqCache {
+        const page_of = try allocator.alloc(i32, n_chunks);
+        errdefer allocator.free(page_of);
+        @memset(page_of, -1);
+        const fitted = try allocator.alloc(bool, n_chunks);
+        errdefer allocator.free(fitted);
+        @memset(fitted, false);
+        var pool = try PagePool.init(allocator, lay, n_chunks);
+        errdefer pool.deinit();
+        return .{ .allocator = allocator, .lay = lay, .pool = pool, .page_of = page_of, .fitted = fitted };
+    }
+
+    pub fn deinit(self: *KvqCache) void {
+        self.pool.deinit();
+        self.allocator.free(self.page_of);
+        self.allocator.free(self.fitted);
+        self.* = undefined;
+    }
+
+    /// The page of a chunk, allocated on first use.
+    pub fn reserve(self: *KvqCache, chunk: usize) !usize {
+        if (chunk >= self.page_of.len) return error.ChunkOutOfRange;
+        if (self.page_of[chunk] < 0) {
+            try self.pool.take(chunk);
+            self.page_of[chunk] = @intCast(chunk);
+        }
+        return @intCast(self.page_of[chunk]);
+    }
+
+    pub fn release(self: *KvqCache, chunk: usize) void {
+        if (chunk >= self.page_of.len or self.page_of[chunk] < 0) return;
+        self.pool.give(@intCast(self.page_of[chunk]));
+        self.page_of[chunk] = -1;
+        self.fitted[chunk] = false;
+    }
+
+    pub fn trim(self: *KvqCache) usize {
+        return self.pool.trim();
+    }
+
+    pub fn q8(self: *KvqCache, chunk: usize, layer: usize, head: usize, pos: usize) []u8 {
+        const pg = self.page_of[chunk];
+        std.debug.assert(pg >= 0);
+        return self.pool.rowPtr(@intCast(pg), layer, head, pos);
+    }
+
+    pub fn kc(self: *KvqCache, chunk: usize, layer: usize, head: usize, pos: usize) []u8 {
+        const pg = self.page_of[chunk];
+        std.debug.assert(pg >= 0);
+        return self.pool.kcPtr(@intCast(pg), layer, head, pos);
+    }
+
+    pub fn vc(self: *KvqCache, chunk: usize, layer: usize, head: usize, pos: usize) []u8 {
+        const pg = self.page_of[chunk];
+        std.debug.assert(pg >= 0);
+        return self.pool.vcPtr(@intCast(pg), layer, head, pos);
+    }
+
+    pub fn tab(self: *KvqCache, chunk: usize, layer: usize, head: usize, is_v: bool) []u8 {
+        const pg = self.page_of[chunk];
+        std.debug.assert(pg >= 0);
+        return self.pool.tabPtr(@intCast(pg), layer, head, is_v);
+    }
+
+    fn u32Slice(buf: []u8) []u32 {
+        std.debug.assert(buf.len % 4 == 0);
+        return @as([*]u32, @ptrCast(@alignCast(buf.ptr)))[0 .. buf.len / 4];
+    }
+
+    /// Fit and encode one 8K chunk of one attention layer: K/V tables from
+    /// the exact rows and the chunk metrics, then the Q8_0 rows, the packed
+    /// codes and the int8 tables into the page.
+    pub fn fitAndStoreChunk(
+        self: *KvqCache,
+        chunk: usize,
+        layer: usize,
+        k_rows: []const Q8Row,
+        v_rows: []const Q8Row,
+        n_rows: usize,
+        k_metric: *const [G][D * D]f64,
+        wo_gram: *const [G][n_rep][D * D]f32,
+        gate_mean: *const [G][n_rep * D]f32,
+        v_gain: bool,
+    ) !void {
+        if (n_rows > self.lay.rows or k_rows.len < n_rows * self.lay.G or v_rows.len < n_rows * self.lay.G) return error.NoRows;
+        var tables: ChunkTables = .{};
+        try fitChunk(self.allocator, k_rows, v_rows, n_rows, k_metric, wo_gram, gate_mean, v_gain, &tables);
+        _ = try self.reserve(chunk);
+        var x: [D]f32 = undefined;
+        var code: [D]i8 = undefined;
+        var gain: f32 = 1;
+        for (0..self.lay.G) |g| {
+            for (0..n_rows) |r| {
+                const q8k = self.q8(chunk, layer, g, r);
+                @memcpy(q8k[0..@sizeOf(Q8Row)], std.mem.asBytes(&k_rows[r * self.lay.G + g]));
+                @memcpy(q8k[@sizeOf(Q8Row)..][0..@sizeOf(Q8Row)], std.mem.asBytes(&v_rows[r * self.lay.G + g]));
+
+                dequantQ8(&k_rows[r * self.lay.G + g], &x);
+                encodeRow(&tables.k[g], &x, &code, null);
+                packRow(&tables.k[g], &code, 1, u32Slice(self.kc(chunk, layer, g, r)));
+
+                dequantQ8(&v_rows[r * self.lay.G + g], &x);
+                encodeRow(&tables.v[g], &x, &code, if (v_gain) &gain else null);
+                packRow(&tables.v[g], &code, gain, u32Slice(self.vc(chunk, layer, g, r)));
+            }
+            packTable(&tables.k[g], @ptrCast(self.tab(chunk, layer, g, false)[0 .. D * D]), @ptrCast(@alignCast(self.tab(chunk, layer, g, false)[D * D ..].ptr)));
+            packTable(&tables.v[g], @ptrCast(self.tab(chunk, layer, g, true)[0 .. D * D]), @ptrCast(@alignCast(self.tab(chunk, layer, g, true)[D * D ..].ptr)));
+        }
+        self.fitted[chunk] = true;
+    }
+};
+
+test "KVQ cache stores exact rows, codes and tables per chunk" {
+    const lay = StoreLayout{ .n_layers = 1, .G = G, .rows = 16, .nwk = 8, .nwv = 4, .v_gain = false };
+    var cache = try KvqCache.init(testing.allocator, lay, 2);
+    defer cache.deinit();
+
+    const n_rows = 16;
+    var k_rows: [n_rows * G]Q8Row = undefined;
+    var v_rows: [n_rows * G]Q8Row = undefined;
+    var prng = std.Random.DefaultPrng.init(0x4242);
+    const rnd = prng.random();
+    var x: [D]f32 = undefined;
+    for (0..n_rows) |r| for (0..G) |g| {
+        for (0..D) |i| x[i] = rnd.floatNorm(f32) * (if (i < 8) @as(f32, 2) else 0.5);
+        quantQ8(&x, &k_rows[r * G + g]);
+        for (0..D) |i| x[i] = rnd.floatNorm(f32);
+        quantQ8(&x, &v_rows[r * G + g]);
+    };
+    var k_metric: [G][D * D]f64 = undefined;
+    for (0..G) |g| {
+        k_metric[g] = @splat(0);
+        for (0..D) |i| k_metric[g][i * D + i] = 1;
+    }
+    var wo: [G][n_rep][D * D]f32 = undefined;
+    for (0..G) |g| for (0..n_rep) |r| {
+        wo[g][r] = @splat(0);
+        for (0..D) |i| wo[g][r][i * D + i] = 1;
+    };
+    var gate: [G][n_rep * D]f32 = undefined;
+    for (0..G) |g| for (0..n_rep * D) |i| {
+        gate[g][i] = 0.5;
+    };
+
+    try cache.fitAndStoreChunk(0, 0, &k_rows, &v_rows, n_rows, &k_metric, &wo, &gate, false);
+    try testing.expect(cache.fitted[0]);
+    try testing.expect(cache.pool.allocated(0));
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&k_rows[0]), cache.q8(0, 0, 0, 0)[0..@sizeOf(Q8Row)]);
+
+    var nz: usize = 0;
+    for (cache.kc(0, 0, 0, 0)) |b| nz += @intFromBool(b != 0);
+    try testing.expect(nz > 0);
+    const aux = @as([*]f32, @ptrCast(@alignCast(cache.tab(0, 0, 0, false)[D * D ..].ptr)))[0 .. 3 * D];
+    var bits: f32 = 0;
+    for (0..D) |i| bits += aux[2 * D + i];
+    try testing.expectApproxEqAbs(@as(f32, 2 * D), bits, 1e-3);
+
+    cache.release(0);
+    try testing.expectEqual(@as(usize, 1), cache.trim());
+    try testing.expectEqual(@as(usize, 0), cache.pool.hostBytes());
 }

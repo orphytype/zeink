@@ -45,7 +45,7 @@ const HELP_TEXT =
     \\  --dense-kv           Force dense WHT Global attention at any depth
     \\  --kv6                WHT-KV6 Global KV (default, sparse above 18,432 tokens)
     \\  --kv4                 Compact DC-centered WHT-KV4 Global KV (15,887 tok/page, 2x GDDR6 depth)
-    \\  --kvq                 Two-tier KVQ (Phase A: codec/fitter/paged host tier; Xe2 attention kernels pending)
+    \\  --kvq                 Two-tier KVQ (Phase B1: codec, 8K fitter, SG16 kernels, chunk cache; engine integration pending)
     \\  --turbo               Opt-in speed preset (WS3P + L17-Coda 5.0; KV mode unchanged)
     \\  --exact               Strict uncompromised reference mode (default)
     \\  --think-scale <f32>   L17-Coda thinking steering scale (default: 0.0; 5.0 under --turbo)
@@ -304,7 +304,7 @@ pub fn main(init: std.process.Init) !void {
         // Phase A ships the exact codec, the 8K chunk fitter, the paged host tier
         // and its tests (src/kvq.zig). The Xe2 two-tier attention/store kernels are
         // Phase B; refuse instead of silently running a different KV format.
-        std.debug.print("[kvq] Phase A only: metric-weighted K2V1 codec, 8K chunk fitter and paged host tier are implemented; the Xe2 two-tier attention kernels are not qualified yet. Use --kv6.\n", .{});
+        std.debug.print("[kvq] Phase B1 only: codec, 8K fitter, KvqCache and the SG16 coarse/Q8_0 attention kernels are implemented and validated; the engine graph integration and 500K qualification are not. Use --kv6.\n", .{});
         return error.KvqNotQualified;
     }
 
