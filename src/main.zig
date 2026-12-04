@@ -45,7 +45,7 @@ const HELP_TEXT =
     \\  --dense-kv           Force dense WHT Global attention at any depth
     \\  --kv6                WHT-KV6 Global KV (default, sparse above 18,432 tokens)
     \\  --kv4                 Compact DC-centered WHT-KV4 Global KV (15,887 tok/page, 2x GDDR6 depth)
-    \\  --kvq                 Two-tier KVQ (Phase B1: codec, 8K fitter, SG16 kernels, chunk cache; engine integration pending)
+    \\  --kvq                 Two-tier Global KVQ with exact Q8_0 tail and 8K packet chunks
     \\  --turbo               Opt-in speed preset (WS3P + L17-Coda 5.0; KV mode unchanged)
     \\  --exact               Strict uncompromised reference mode (default)
     \\  --think-scale <f32>   L17-Coda thinking steering scale (default: 0.0; 5.0 under --turbo)
@@ -53,7 +53,7 @@ const HELP_TEXT =
     \\  --keep-images <n>    Active screenshots kept after compaction (default: 2)
     \\  --debug, --trace      Verbose request, sampling, prefix-cache, tool, and step diagnostics
     \\  -p, --prompt <text>   Prompt text for 'run' (with --max-tokens, --temperature)
-    \\  --depth <tokens>      KV depth for bench or prefix length for check spec
+    \\  --depth <tokens>      KV depth for bench or prefix length for check spec (repeat for verify checkpoints)
     \\  -h, --help            Show this help screen
     \\
 ;
@@ -107,6 +107,8 @@ pub fn main(init: std.process.Init) !void {
     var max_tokens: usize = 256;
     var temperature: f32 = 0.0;
     var depth_opt: ?usize = null;
+    var bench_depths: std.ArrayList(usize) = .empty;
+    defer bench_depths.deinit(alloc);
     var bench_decode: bool = false;
     var bench_profile: bool = false;
     var max_images: usize = 6;
@@ -222,6 +224,7 @@ pub fn main(init: std.process.Init) !void {
             const d = try std.fmt.parseInt(usize, args.next() orelse return error.MissingDepth, 10);
             if (d < 256 or d > srv.MAX_CONTEXT - 128) return error.InvalidDepth;
             depth_opt = d;
+            try bench_depths.append(alloc, d);
         } else if (std.mem.eql(u8, a, "--decode")) {
             bench_decode = true;
         } else if (std.mem.eql(u8, a, "--profile")) {
@@ -300,14 +303,6 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (kv_mode_opt == .kvq) {
-        // Phase A ships the exact codec, the 8K chunk fitter, the paged host tier
-        // and its tests (src/kvq.zig). The Xe2 two-tier attention/store kernels are
-        // Phase B; refuse instead of silently running a different KV format.
-        std.debug.print("[kvq] Phase B1 only: codec, 8K fitter, KvqCache and the SG16 coarse/Q8_0 attention kernels are implemented and validated; the engine graph integration and 500K qualification are not. Use --kv6.\n", .{});
-        return error.KvqNotQualified;
-    }
-
     var drv = try ze.ZeDriver.init();
     defer drv.deinit();
     try drv.loadEmbeddedModules();
@@ -340,7 +335,7 @@ pub fn main(init: std.process.Init) !void {
     engine.torque_enabled = true;
     engine.routing_mode = if (turbo_mode) .turbo else .exact;
     engine.turbo_fast = turbo_mode;
-    engine.setKvMode(eff_kv_mode);
+    if (eff_kv_mode == .kvq) try engine.enableKvq(context_len) else engine.setKvMode(eff_kv_mode);
     if (eff_sparse_kv) try engine.enableSparseKv();
     // Reserve the ~84 MiB sparse-KV summary/score buffers before initElastic claims every
     // remaining 16 MiB page. At 128K the KV window leaves only a few MiB free, so a lazy
@@ -396,7 +391,7 @@ pub fn main(init: std.process.Init) !void {
         .kvq => "KVQ",
     };
     const mode_label: []const u8 = if (turbo_mode) "turbo" else "exact";
-    std.debug.print(
+    if (eff_kv_mode == .kvq) std.debug.print("[zeink] KVQ context={d} | packet reserve={d} Elastic pages\n", .{ context_len, engine.reservedGlobalKvPages() }) else std.debug.print(
         "[zeink] {s} GDDR6 KV: {d} free pages ({d}/layer -> ~{d} tok zero-spill) | mode={s} | sparse={} | L17-Coda={d:.1} | fp32-glue={} | adaptive-M={}\n",
         .{ kv_label, free_elastic, kv_pages, resident_kv_toks, mode_label, engine.sparse_kv, engine.think_steer_scale, engine.fp32_routing_glue, spec_eng.adaptive_verify },
     );
@@ -425,7 +420,7 @@ pub fn main(init: std.process.Init) !void {
             } else if (bench_decode) {
                 try benchDecode(alloc, io, &engine, &spec_eng, &tokenizer, if (temperature > 0) temperature else 0.7, depth_opt orelse 2048);
             } else {
-                try profileVerify(alloc, io, &engine, &spec_eng, false, depth_opt orelse 16384);
+                try profileVerify(alloc, io, &engine, &spec_eng, false, if (bench_depths.items.len == 0) &.{16384} else bench_depths.items);
             }
         },
         .run => try runGenerate(alloc, io, &engine, &spec_eng, &tokenizer, prompt_arg, context_len, max_tokens, temperature),
@@ -1038,6 +1033,7 @@ fn runNeedle64k(
         .{ prompt_toks.len, @as(f64, @floatFromInt(prompt_toks.len)) / p64_s, gen64, d64_s, @as(f64, @floatFromInt(gen64)) / d64_s, engine.kv_tail_pages_used, hits, hit1, hit2, hit3 },
     );
     std.debug.print("[needle-64k] response:\n{s}\n", .{out_text.items});
+    engine.printKvqUsage();
     if (hits != 3) return error.Needle64kRecallFailed;
     std.debug.print("[needle-64k] PASS: 3/3 exact verbatim recall at 10% / 50% / 90% depth inside {d} tokens!\n", .{prompt_toks.len});
 }
@@ -1094,16 +1090,34 @@ fn checkTreeVerify(engine: *eng.Engine, tokens: []const i32, opts: eng.ForwardOp
     if (max_dlogit != 0) return error.TreeLogitMismatch;
 }
 
-fn profileVerify(alloc: std.mem.Allocator, io: Io, engine: *eng.Engine, drafter: *spec.SpecEngine, loopcd: bool, depth: usize) !void {
-    const tokens = try alloc.alloc(i32, depth + eng.MAX_DECODE_M);
+fn profileVerify(alloc: std.mem.Allocator, io: Io, engine: *eng.Engine, drafter: *spec.SpecEngine, loopcd: bool, depths: []const usize) !void {
+    var last: usize = 0;
+    for (depths) |depth| {
+        if (depth <= last or depth > engine.maxContextTokens() -| eng.MAX_DECODE_M) return error.InvalidBenchmarkDepth;
+        last = depth;
+    }
+    const tokens = try alloc.alloc(i32, last + eng.MAX_DECODE_M);
     defer alloc.free(tokens);
     for (tokens, 0..) |*token, i| token.* = @intCast(100 + i % 500);
     const opts = eng.ForwardOpts{ .record_draft = true, .loopcd = loopcd };
     try engine.resetState();
-    const prefill_start = Io.Clock.awake.now(io);
-    try engine.prefill(tokens[0..depth], 0, opts, null);
-    const prefill_s = @as(f64, @floatFromInt(prefill_start.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
-    std.debug.print("profile depth={d} prefill_s={d:.3} ONCE={d}/12 host_kv_pages={d}\n", .{ depth, prefill_s, engine.model.once_resident_count, engine.kv_tail_pages_used });
+    var completed: usize = 0;
+    var prefill_s: f64 = 0;
+    for (depths) |depth| {
+        const prefill_start = Io.Clock.awake.now(io);
+        try engine.prefill(tokens[completed..depth], completed, opts, null);
+        prefill_s += @as(f64, @floatFromInt(prefill_start.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
+        std.debug.print("profile depth={d} prefill_s={d:.3} prefill_tps={d:.1} ONCE={d}/12 host_kv_pages={d}\n", .{
+            depth, prefill_s, @as(f64, @floatFromInt(depth)) / prefill_s, engine.model.once_resident_count, engine.kv_tail_pages_used,
+        });
+        try profileVerifyAtDepth(io, engine, drafter, opts, tokens, depth);
+        try engine.transferPromptState(true);
+        engine.cur_seq_len = depth;
+        completed = depth;
+    }
+}
+
+fn profileVerifyAtDepth(io: Io, engine: *eng.Engine, drafter: *spec.SpecEngine, opts: eng.ForwardOpts, tokens: []const i32, depth: usize) !void {
     if (engine.canDraftDflash(depth)) try drafter.checkDflashBlock(tokens[depth], depth);
     try engine.transferPromptState(false);
     for ([_]usize{ 1, 8, 6, eng.MAX_DECODE_M }) |m| {
@@ -1125,6 +1139,7 @@ fn profileVerify(alloc: std.mem.Allocator, io: Io, engine: *eng.Engine, drafter:
             const start = Io.Clock.awake.now(io);
             try engine.forward(tokens[depth..][0..m], positions[0..m], verify, tops[0..m]);
             const ms = @as(f64, @floatFromInt(start.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
+            if (m == 1 and sample == 0) engine.printKvqUsage();
             std.debug.print("verify depth={d} M={d} sample={d} ms={d:.2} draft_ms={d:.2} DevAlloc={d:.1} MiB ONCE={d}/12 host_kv_pages={d}\n", .{
                 depth, m, sample + 1, ms, draft_ms, engine.pool.vramAllocatedMiB(), engine.model.once_resident_count, engine.kv_tail_pages_used,
             });

@@ -2923,28 +2923,7 @@ fn checkKvqPacketAttention(comptime v_gain: bool, comptime n_rep: usize, comptim
         kdec[i] = row[0];
         vdec[i] = row[1];
     }
-    for (0..n_pos * n_head) |ph| {
-        var logits: [coarse_rows + n_tail]f32 = undefined;
-        const qh = q[ph * kvq.D ..][0..kvq.D];
-        const sink_h = sink[ph % n_head];
-        var mx = sink_h;
-        for (&logits, kdec) |*logit, *key| {
-            var dot: f32 = 0;
-            for (qh, key) |a, b| dot += a * b;
-            logit.* = dot * scale;
-            mx = @max(mx, logit.*);
-        }
-        var z = @exp(sink_h - mx);
-        for (&logits) |*w| {
-            w.* = @exp(w.* - mx);
-            z += w.*;
-        }
-        for (0..kvq.D) |i| {
-            var acc: f32 = 0;
-            for (logits, vdec) |w, *value| acc += w * value[i];
-            ref[ph * kvq.D + i] = acc / z;
-        }
-    }
+    try kvqPacketCpuReference(alloc, q, &sink, kdec, vdec, coarse_rows, &.{}, scale, ref);
 
     const d_q = try pool.allocDevice(q.len * 4, 64);
     defer pool.freeDevice(d_q, q.len * 4);
@@ -3022,7 +3001,66 @@ fn checkKvqPacketAttention(comptime v_gain: bool, comptime n_rep: usize, comptim
     }
     std.debug.print("  [KVQ {d}:1 GQA, V gain={}] max_diff packet/fused={e:.6}, packet/CPU={e:.6}, fused/CPU={e:.6}\n", .{ n_rep, v_gain, packet_diff, direct_diff, fused_diff });
     try std.testing.expect(packet_diff < 1e-5 and direct_diff < 1e-5 and fused_diff < 1e-5);
+    if (n_rep == 3) {
+        var mask: [(coarse_rows + 31) / 32]u32 = @splat(0);
+        for (0..@min(rows, kvq.part_rows)) |i| mask[i / 32] |= @as(u32, 1) << @as(u5, @truncate(i));
+        mask[rows / 32] |= @as(u32, 1) << @as(u5, @truncate(rows));
+        try kvqPacketCpuReference(alloc, q, &sink, kdec, vdec, coarse_rows, &mask, scale, ref);
+        var masked_run = run;
+        masked_run.mask = &mask;
+        try masked_run.run(&drv, &pool, &packet_k, &packet_v, &packet_tab, q, tail, &sink, &packet_out);
+        var masked_diff: f32 = 0;
+        for (packet_out, ref) |actual, expected| {
+            try std.testing.expect(std.math.isFinite(actual));
+            masked_diff = @max(masked_diff, @abs(actual - expected));
+        }
+        std.debug.print("  [KVQ fully masked partition vs packed CPU] max_diff={e:.6}\n", .{masked_diff});
+        try std.testing.expect(masked_diff < 1e-5);
+    }
 }
+
+fn kvqPacketCpuReference(
+    alloc: std.mem.Allocator,
+    q: []const f32,
+    sink: []const f32,
+    kdec: []const [kvq.D]f32,
+    vdec: []const [kvq.D]f32,
+    coarse_rows: usize,
+    mask: []const u32,
+    scale: f32,
+    ref: []f32,
+) !void {
+    const n_head = sink.len;
+    for (0..ref.len / kvq.D) |ph| {
+        const logits = try alloc.alloc(f32, kdec.len);
+        defer alloc.free(logits);
+        const qh = q[ph * kvq.D ..][0..kvq.D];
+        const sink_h = sink[ph % n_head];
+        var mx = sink_h;
+        for (logits, kdec, 0..) |*logit, *key, row| {
+            if (row < coarse_rows and mask.len != 0 and mask[row / 32] & (@as(u32, 1) << @as(u5, @truncate(row))) != 0) {
+                logit.* = -std.math.inf(f32);
+                continue;
+            }
+            var dot: f32 = 0;
+            for (qh, key) |a, b| dot += a * b;
+            logit.* = dot * scale;
+            mx = @max(mx, logit.*);
+        }
+        var z = @exp(sink_h - mx);
+        for (logits) |*w| {
+            w.* = @exp(w.* - mx);
+            z += w.*;
+        }
+        for (0..kvq.D) |i| {
+            var acc: f32 = 0;
+            for (logits, vdec) |w, *value| acc += w * value[i];
+            ref[ph * kvq.D + i] = acc / z;
+        }
+    }
+
+}
+
 
 fn decodeKvqPacked(
     t: *const kvq.Table,
@@ -3053,6 +3091,7 @@ const KvqPacketRun = struct {
     chunk_rows: u32 = kvq.chunk_rows,
     v_gain: bool = false,
     repeats: u32 = 1,
+    mask: []const u32 = &.{},
 
     fn run(
         self: KvqPacketRun,
@@ -3075,7 +3114,7 @@ const KvqPacketRun = struct {
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(kvq.D)));
         const sizes = [_]usize{
             kc.len,                                            vc.len,         tab.len,        q.len * 4,              tail.len,        sink.len * 4,    out.len * 4,
-            chunks * ph * (kvq.k_packet_capacity * 8 + 1) * 4, parts * ph * 4, parts * ph * 4, parts * ph * kvq.D * 4, chunks * ph * 4, chunks * ph * 4, chunks * ph * kvq.D * 4,
+            chunks * ph * (kvq.k_packet_capacity * 8 + 1) * 4, parts * ph * 4, parts * ph * 4, parts * ph * kvq.D * 4, chunks * ph * 4, chunks * ph * 4, chunks * ph * kvq.D * 4, self.mask.len * 4,
         };
         var ptrs: [sizes.len][*]u8 = undefined;
         var allocated: usize = 0;
@@ -3097,10 +3136,10 @@ const KvqPacketRun = struct {
         const pm, const pl, const py = .{ ptrs[8], ptrs[9], ptrs[10] };
         const cm, const cl, const co = .{ ptrs[11], ptrs[12], ptrs[13] };
         const args = .{
-            .{ dq, ptrs[2], ptrs[7], G, self.n_head, self.n_rep, scale },
+            .{ dq, ptrs[2], ptrs[7], G, self.n_head, self.n_rep, scale, @as(usize, 0) },
             .{ ptrs[0], ptrs[1], ptrs[2], ptrs[7], pm, pl, py, self.rows, self.chunk_rows, self.n_head, G, self.n_rep, @as(u32, @intFromBool(self.v_gain)) },
-            .{ pm, pl, py, ptrs[2], cm, cl, co, parts, parts_per_chunk, self.n_head, G, self.n_rep },
-            .{ cm, cl, co, dq, dt, ds, dout, chunks, self.n_head, self.n_rep, G, self.n_tail, scale },
+            .{ pm, pl, py, ptrs[2], cm, cl, co, parts, parts_per_chunk, self.n_head, G, self.n_rep, @as(usize, 0), @as(u32, 0) },
+            .{ cm, cl, co, dq, dt, ds, dout, chunks, self.n_head, self.n_rep, G, self.n_tail, scale, @as(usize, 0) },
         };
         var kernels: [names.len]ze.ZeKernelHandle = undefined;
         var created: usize = 0;
@@ -3109,6 +3148,12 @@ const KvqPacketRun = struct {
             k.* = try drv.createKernel(drv.mod_light.?, name);
             created += 1;
             inline for (argv, 0..) |arg, i| try drv.setArg(k.*, i, arg);
+        }
+        if (share_gqa) {
+            const dmask = if (self.mask.len > 0) @intFromPtr(ptrs[14]) else 0;
+            if (dmask != 0) try drv.copySync(ptrs[14], self.mask.ptr, self.mask.len * 4);
+            const runtime_args = .{ @as(usize, 0), dmask, @as(u32, @intCast(self.mask.len)), @as(usize, 0), @as(u32, 0) };
+            inline for (runtime_args, 13..) |arg, i| try drv.setArg(kernels[1], i, arg);
         }
         var times: [6]f64 = undefined;
         std.debug.assert(self.repeats <= times.len);

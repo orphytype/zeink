@@ -439,13 +439,21 @@ pub fn fitTable(t: *Table, x: []const f32, n_rows: usize, metric: *const [D * D]
 
     var cov: [D * D]f64 = @splat(0);
     for (0..n_rows) |r| {
+        var centered: [D]f64 = undefined;
+        for (&centered, mu, x[r * D ..][0..D]) |*v, mean, value| v.* = @as(f64, value) - mean;
         for (0..D) |i| {
-            const xi = @as(f64, x[r * D + i]) - mu[i];
-            for (0..D) |j| {
-                const xj = @as(f64, x[r * D + j]) - mu[j];
-                cov[i * D + j] += xi * xj;
+            const xi: @Vector(8, f64) = @splat(centered[i]);
+            const begin = i / 8 * 8;
+            var j = begin;
+            while (j < D) : (j += 8) {
+                const y: @Vector(8, f64) = centered[j..][0..8].*;
+                const acc: @Vector(8, f64) = cov[i * D + j ..][0..8].*;
+                cov[i * D + j ..][0..8].* = acc + xi * y;
             }
         }
+    }
+    for (0..D) |i| {
+        for (0..i) |j| cov[i * D + j] = cov[j * D + i];
     }
     var mu32: [D]f32 = undefined;
     for (0..D) |i| mu32[i] = @floatCast(mu[i]);
@@ -460,12 +468,16 @@ pub fn fitTable(t: *Table, x: []const f32, n_rows: usize, metric: *const [D * D]
 /// Transform `x`, split the V gain, and quantize to `code` in
 /// [-2^(b-1), 2^(b-1)-1] (0 for b == 0). `gain` receives the V row gain.
 pub fn encodeRow(t: *const Table, x: *const [D]f32, code: *[D]i8, gain: ?*f32) void {
-    var y: [D]f32 = undefined;
-    for (0..D) |c| {
-        var acc: f32 = 0;
-        for (0..D) |i| acc += (x[i] - t.mu[i]) * t.fwd[i * D + c];
-        y[c] = acc;
+    var accumulators: [D / 8]@Vector(8, f32) = @splat(@splat(0));
+    for (0..D) |i| {
+        const centered: @Vector(8, f32) = @splat(x[i] - t.mu[i]);
+        for (&accumulators, 0..) |*acc, block| {
+            const coeff: @Vector(8, f32) = t.fwd[i * D + block * 8 ..][0..8].*;
+            acc.* += centered * coeff;
+        }
     }
+    var y: [D]f32 = undefined;
+    for (accumulators, 0..) |acc, block| y[block * 8 ..][0..8].* = acc;
     var g: f32 = 1;
     if (t.is_v and gain != null) {
         var ss: f64 = 0;
@@ -1092,6 +1104,7 @@ pub const StoreLayout = struct {
     G: usize = G,
     rows: usize = chunk_rows,
     v_gain: bool = false,
+    lazy_packets: bool = false,
 
     fn tileRows(self: StoreLayout) usize {
         return std.mem.alignForward(usize, self.rows, tile_rows);
@@ -1128,7 +1141,7 @@ pub const HostPage = struct {
 
 /// A pool of chunk pages. Pages are allocated on first take and their
 /// memory is returned by `trim` once the last holder gives them back.
-/// The engine passes a pinned host allocator; tests use the testing one.
+/// The engine transfers these pageable rows through reusable GPU buffers.
 pub const PagePool = struct {
     allocator: std.mem.Allocator,
     lay: StoreLayout,
@@ -1168,7 +1181,7 @@ pub const PagePool = struct {
     pub fn hostBytes(self: *const PagePool) usize {
         var n: usize = 0;
         for (self.pages) |pg| {
-            if (pg != null) n += self.lay.pageBytes();
+            if (pg) |p| n += p.q8.len + p.kc.len + p.vc.len + p.tab.len;
         }
         return n;
     }
@@ -1179,14 +1192,33 @@ pub const PagePool = struct {
         if (self.pages[page] == null) {
             const q8 = try self.allocator.alloc(u8, self.lay.q8Bytes());
             errdefer self.allocator.free(q8);
-            const kc = try self.allocator.alloc(u8, self.lay.kcBytes());
-            errdefer self.allocator.free(kc);
-            const vc = try self.allocator.alloc(u8, self.lay.vcBytes());
-            errdefer self.allocator.free(vc);
-            const tab = try self.allocator.alignedAlloc(u8, .of(f32), self.lay.tabBytes());
-            self.pages[page] = .{ .q8 = q8, .kc = kc, .vc = vc, .tab = tab };
+            self.pages[page] = .{ .q8 = q8, .kc = &.{}, .vc = &.{}, .tab = &.{} };
+            errdefer self.pages[page] = null;
+            if (!self.lay.lazy_packets) try self.takePackets(page);
         }
         self.hold[page] += 1;
+    }
+
+    pub fn takePackets(self: *PagePool, page: usize) !void {
+        const p = &self.pages[page].?;
+        if (p.kc.len != 0) return;
+        const kc = try self.allocator.alloc(u8, self.lay.kcBytes());
+        errdefer self.allocator.free(kc);
+        const vc = try self.allocator.alloc(u8, self.lay.vcBytes());
+        errdefer self.allocator.free(vc);
+        p.tab = try self.allocator.alignedAlloc(u8, .of(f32), self.lay.tabBytes());
+        p.kc = kc;
+        p.vc = vc;
+    }
+
+    pub fn dropPackets(self: *PagePool, page: usize) void {
+        const p = &self.pages[page].?;
+        self.allocator.free(p.kc);
+        self.allocator.free(p.vc);
+        self.allocator.free(p.tab);
+        p.kc = &.{};
+        p.vc = &.{};
+        p.tab = &.{};
     }
 
     pub fn give(self: *PagePool, page: usize) void {
@@ -1287,6 +1319,13 @@ pub const ResidentPlanner = struct {
     pub fn init(allocator: std.mem.Allocator, n_heads: usize, cap: usize, sinks: usize, n_coarse: usize) !ResidentPlanner {
         const cap_tot = sinks + cap + 1;
         const words = (n_coarse + 63) / 64;
+        const ridx = try allocator.alloc(i32, n_heads * cap_tot);
+        errdefer allocator.free(ridx);
+        const res = try allocator.alloc(u64, n_heads * words);
+        errdefer allocator.free(res);
+        const req = try allocator.alloc(u64, n_heads * words);
+        errdefer allocator.free(req);
+        const stamp_of = try allocator.alloc(u32, n_heads * cap_tot);
         var self = ResidentPlanner{
             .allocator = allocator,
             .G = n_heads,
@@ -1295,10 +1334,10 @@ pub const ResidentPlanner = struct {
             .cap_tot = cap_tot,
             .n_coarse = n_coarse,
             .words = words,
-            .ridx = try allocator.alloc(i32, n_heads * cap_tot),
-            .res = try allocator.alloc(u64, n_heads * words),
-            .req = try allocator.alloc(u64, n_heads * words),
-            .stamp_of = try allocator.alloc(u32, n_heads * cap_tot),
+            .ridx = ridx,
+            .res = res,
+            .req = req,
+            .stamp_of = stamp_of,
             .miss = std.ArrayList(i32).empty,
             .free_s = std.ArrayList(usize).empty,
             .free_age = std.ArrayList(u8).empty,
@@ -1460,6 +1499,19 @@ test "resident planner dedups, keeps hot rows and evicts oldest" {
     try testing.expectEqual(@as(i32, 5), out[0].row);
     try testing.expectEqual(@as(usize, 0), out[0].slot);
     try testing.expectEqualSlices(i32, &.{ 5, 2, 3, 4 }, p.ridx[0..4]);
+}
+
+test "KVQ can release staged packets without changing the exact rows" {
+    var cache = try KvqCache.init(testing.allocator, .{ .n_layers = 1, .rows = 16, .lazy_packets = true }, 2);
+    defer cache.deinit();
+    const page = try cache.reserve(0);
+    @memset(cache.q8(0, 0, 0, 4), 0x3f);
+    try testing.expectEqual(cache.lay.q8Bytes(), cache.pool.hostBytes());
+    try cache.pool.takePackets(page);
+    try testing.expectEqual(cache.lay.pageBytes(), cache.pool.hostBytes());
+    cache.pool.dropPackets(page);
+    try testing.expectEqual(cache.lay.q8Bytes(), cache.pool.hostBytes());
+    try testing.expectEqual(@as(u8, 0x3f), cache.q8(0, 0, 0, 4)[0]);
 }
 
 test "resident planner unions positions and cuts by max score" {
@@ -1768,6 +1820,30 @@ pub const KvqCache = struct {
         return self.pool.tabPtr(@intCast(pg), layer, head, is_v);
     }
 
+    /// Fit a single head and plane directly from the exact tier of a full chunk.
+    pub fn fitStoredHead(self: *KvqCache, chunk: usize, layer: usize, head: usize, value: bool, metric: *const [D * D]f64, x: []f32) !void {
+        std.debug.assert(x.len == self.lay.rows * D and !self.lay.v_gain);
+        const skip: usize = if (value) @sizeOf(Q8Row) else 0;
+        for (0..self.lay.rows) |i| {
+            const raw = self.q8(chunk, layer, head, i)[skip..][0..@sizeOf(Q8Row)];
+            const q: *const Q8Row = @ptrCast(@alignCast(raw.ptr));
+            dequantQ8(q, x[i * D ..][0..D]);
+        }
+        var table: Table = undefined;
+        try fitTable(&table, x, self.lay.rows, metric, @floatFromInt(if (value) bits_v else bits_k), false);
+        PacketLayout.fit(&table, value);
+        const layout = packPacketTable(&table, value, self.tab(chunk, layer, head, value));
+        const packet = if (value) self.vc(chunk, layer, head) else self.kc(chunk, layer, head);
+        @memset(packet, 0);
+        var perm: [D]u8 = undefined;
+        var code: [D]i8 = undefined;
+        packPerm(&table, &perm);
+        for (0..self.lay.rows) |i| {
+            encodeRow(&table, x[i * D ..][0..D], &code, null);
+            layout.pack(&table, &perm, &code, null, packet, i);
+        }
+    }
+
     /// Fit and encode one 8K chunk of one attention layer: K/V tables from
     /// the exact rows and the chunk metrics, then the Q8_0 rows, the packed
     /// codes and the int8 tables into the page.
@@ -1788,6 +1864,7 @@ pub const KvqCache = struct {
         var tables: ChunkTables = .{};
         try fitChunk(self.allocator, k_rows, v_rows, n_rows, k_metric, wo_gram, gate_mean, v_gain, &tables);
         _ = try self.reserve(chunk);
+        try self.pool.takePackets(@intCast(self.page_of[chunk]));
         var x: [D]f32 = undefined;
         var code: [D]i8 = undefined;
         var gain: f32 = 1;

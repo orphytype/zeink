@@ -5,6 +5,8 @@ const gguf = @import("gguf.zig");
 const mdl = @import("model.zig");
 const cpu_pool = @import("cpu_pool.zig");
 const qc = @import("quant_cpu.zig");
+const kvq = @import("kvq.zig");
+const kvq_runtime = @import("kvq_runtime.zig");
 
 pub const MAX_DECODE_M: usize = mdl.VERIFY_MAX_ROWS;
 const MAX_TREE_M: usize = mdl.DFLASH_BLOCK;
@@ -99,6 +101,7 @@ pub const ImageSpan = struct {
 };
 
 pub const ForwardOpts = struct {
+    kvq_capture_prompt: bool = false,
     save_ring: bool = false,
     record_draft: bool = false,
     loopcd: bool = false,
@@ -239,6 +242,8 @@ pub const Engine = struct {
     b_ret_mask: ?[*]u8 = null,
     /// Global KV precision mode. SWA always uses FP8.
     kv_mode: KvMode = DEFAULT_KV_MODE,
+    kvq_cache: ?kvq_runtime.Runtime = null,
+    kvq_graph_key: u32 = 0,
     /// Sparse WHT-2bit-sketch + background centroid Global attention (kv_mode == .wht4, kv_len > 9216).
     sparse_kv: bool = false,
     /// Keep inter-pass loop routing glue (ctrl_down, ctrl_apply, wsink, wk_dyn, wv_dyn) in exact FP32
@@ -663,6 +668,7 @@ pub const Engine = struct {
             }
         }
         // Release any Global KV elastic pages
+        if (self.kvq_cache) |*cache| cache.deinit();
         for (0..8) |g| {
             for (0..self.kv_pages_allocated[g]) |p| {
                 if (self.kv_page_is_vram[g][p]) {
@@ -1352,7 +1358,8 @@ pub const Engine = struct {
     }
 
     fn invalidateOnceGraphsIfNeeded(self: *Engine) void {
-        if (self.graphs_once_gen == self.model.once_vram_gen and self.graphs_split_decode == self.split_decode and self.graph_parts == self.active_parts and self.graphs_legacy_full44 == self.legacy_full44_profile) return;
+        const kvq_key = if (self.kvq_cache) |*cache| cache.graphKey() else 0;
+        if (self.graphs_once_gen == self.model.once_vram_gen and self.graphs_split_decode == self.split_decode and self.graph_parts == self.active_parts and self.graphs_legacy_full44 == self.legacy_full44_profile and self.kvq_graph_key == kvq_key) return;
         for (0..MAX_DECODE_M + 1) |mi| {
             if (self.merged_graphs[mi]) |cl| {
                 _ = self.driver.f.zeCommandListDestroy(cl);
@@ -1371,6 +1378,7 @@ pub const Engine = struct {
         self.graphs_split_decode = self.split_decode;
         self.graph_parts = self.active_parts;
         self.graphs_legacy_full44 = self.legacy_full44_profile;
+        self.kvq_graph_key = kvq_key;
     }
 
     pub fn resetState(self: *Engine) !void {
@@ -1379,6 +1387,7 @@ pub const Engine = struct {
     }
 
     fn resetSequence(self: *Engine) !void {
+        if (self.kvq_cache) |*cache| try cache.rewind(0);
         self.kv_bounds_verified_blk = @splat(0);
         self.cur_seq_len = 0;
         self.dflash_context_start = 0;
@@ -1466,8 +1475,17 @@ pub const Engine = struct {
         }
     }
 
+    pub fn rewind(self: *Engine, new_len: usize) !void {
+        if (self.kv_mode == .kvq) try self.kvq_cache.?.rewind(new_len);
+        self.clampKvBounds(new_len);
+        self.truncateDflashContext(new_len);
+        self.cur_seq_len = new_len;
+    }
+
     pub const PromptStateSnapshot = struct {
         data: []u8 = &.{},
+        kvq_rows: []i32 = &.{},
+        kvq_anchor: usize = 0,
         seq_len: usize = 0,
         dflash_context_start: usize = 0,
         dflash_context_end: usize = 0,
@@ -1475,7 +1493,10 @@ pub const Engine = struct {
 
         pub fn deinit(self: *PromptStateSnapshot, alloc: std.mem.Allocator) void {
             if (self.data.len > 0) alloc.free(self.data);
+            if (self.kvq_rows.len > 0) alloc.free(self.kvq_rows);
             self.data = &.{};
+            self.kvq_rows = &.{};
+            self.kvq_anchor = 0;
             self.seq_len = 0;
             self.dflash_context_start = 0;
             self.dflash_context_end = 0;
@@ -1502,6 +1523,16 @@ pub const Engine = struct {
         dst.dflash_context_start = self.dflash_context_start;
         dst.dflash_context_end = self.dflash_context_end;
         dst.dc_mean_calibrated = self.dc_mean_calibrated;
+        if (self.kvq_cache) |*cache| {
+            const selection = cache.snapshotSelection();
+            if (dst.kvq_rows.len != selection.rows.len) {
+                const rows = try alloc.alloc(i32, selection.rows.len);
+                alloc.free(dst.kvq_rows);
+                dst.kvq_rows = rows;
+            }
+            @memcpy(dst.kvq_rows, selection.rows);
+            dst.kvq_anchor = selection.pos;
+        }
     }
 
     /// Restore an exact in-memory PromptState snapshot captured by `savePromptSnapshot`.
@@ -1513,7 +1544,8 @@ pub const Engine = struct {
         }
         @memcpy(self.prompt_state.?[0..bytes], src.data);
         try self.transferPromptStateBuffer(self.prompt_state.?, true);
-        self.cur_seq_len = src.seq_len;
+        try self.rewind(src.seq_len);
+        if (self.kvq_cache) |*cache| try cache.restoreSelection(src.kvq_anchor, src.kvq_rows);
         self.dflash_context_start = src.dflash_context_start;
         self.dflash_context_end = src.dflash_context_end;
         self.dc_mean_calibrated = src.dc_mean_calibrated;
@@ -1527,11 +1559,14 @@ pub const Engine = struct {
     pub const SideRequestState = struct {
         prompt: PromptStateSnapshot = .{},
         kv: []u8 = &.{},
+        kvq_sequence: ?kvq_runtime.Sequence = null,
 
         pub fn deinit(self: *SideRequestState, engine: *Engine) void {
             self.prompt.deinit(engine.alloc);
             if (self.kv.len != 0) engine.pool.freeHostPinned(self.kv.ptr, self.kv.len);
+            if (self.kvq_sequence) |*seq| seq.deinit(engine.pool);
             self.kv = &.{};
+            self.kvq_sequence = null;
         }
     };
 
@@ -1540,6 +1575,10 @@ pub const Engine = struct {
     pub fn saveSideRequestState(self: *Engine, max_rows: usize, state: *SideRequestState) !void {
         std.debug.assert(max_rows <= self.kvTokensPerPage() and max_rows <= self.cur_seq_len);
         try self.savePromptSnapshot(self.alloc, &state.prompt);
+        if (self.kvq_cache) |*cache| {
+            state.kvq_sequence = try cache.suspendSequence();
+            return;
+        }
         const row_bytes = max_rows * self.kvTokBytes();
         const bytes = row_bytes * mdl.GLOBAL_KV_LAYERS;
         state.kv = (try self.pool.allocHostPinned(bytes, 4096))[0..bytes];
@@ -1550,8 +1589,15 @@ pub const Engine = struct {
         try self.resetSequence();
     }
 
-    pub fn restoreSideRequestState(self: *Engine, state: *const SideRequestState) !void {
-        try self.transferSideRequestKv(state.kv, true);
+    pub fn restoreSideRequestState(self: *Engine, state: *SideRequestState) !void {
+        if (self.kvq_cache) |*cache| {
+            if (state.kvq_sequence) |seq| {
+                state.kvq_sequence = null;
+                try cache.resumeSequence(seq);
+            }
+        } else {
+            try self.transferSideRequestKv(state.kv, true);
+        }
         try self.restorePromptSnapshot(&state.prompt);
         // The side sequence can replace summaries even though its KV rows are restored.
         self.kv_bounds_verified_blk = @splat(0);
@@ -1585,7 +1631,7 @@ pub const Engine = struct {
         if (restore) {
             self.dflash_context_start, self.dflash_context_end = self.dflash_checkpoint;
             self.coda_prediction = null;
-            self.clampKvBounds(self.prompt_state_seq_len);
+            if (self.kv_mode == .kvq) try self.rewind(self.prompt_state_seq_len) else self.clampKvBounds(self.prompt_state_seq_len);
         } else {
             self.dflash_checkpoint = .{ self.dflash_context_start, self.dflash_context_end };
             self.prompt_state_seq_len = self.cur_seq_len;
@@ -1610,23 +1656,39 @@ pub const Engine = struct {
             .fp8 => KV_TOKENS_PER_PAGE_FP8,
             .wht4 => KV_TOKENS_PER_PAGE_WHT4,
             .wht6 => KV_TOKENS_PER_PAGE_WHT6,
-            .kvq => KV_TOKENS_PER_PAGE_FP8,
+            .kvq => kvq.chunk_rows,
         };
     }
 
     pub fn maxContextTokens(self: *const Engine) usize {
+        if (self.kv_mode == .kvq) return self.kvq_cache.?.context;
         const capacity = self.kvTokensPerPage() * MAX_KV_PAGES_PER_LAYER;
         return if (self.sparse_kv) @min(capacity, WHT_PAGE_TOKS * WHT_MAX_PAGES) else capacity;
     }
 
     pub fn setKvMode(self: *Engine, mode: KvMode) void {
+        std.debug.assert(mode != .kvq or self.kvq_cache != null);
         self.kv_mode = mode;
         self.step_state.kv_tokens_per_page = @intCast(self.kvTokensPerPage());
         self.sparse_kv = false;
     }
 
+    pub fn enableKvq(self: *Engine, context: usize) !void {
+        if (self.kvq_cache != null) return error.KvqAlreadyEnabled;
+        self.kvq_cache = try kvq_runtime.Runtime.init(self.alloc, self.pool, self.model, context, MAX_PREFILL_M);
+        self.setKvMode(.kvq);
+    }
+
+    pub fn kvqBatchLimit(self: *const Engine, pos: usize) usize {
+        return if (self.kv_mode == .kvq) kvq.chunk_rows - pos % kvq.chunk_rows else std.math.maxInt(usize);
+    }
+
+    pub fn printKvqUsage(self: *const Engine) void {
+        if (self.kvq_cache) |*cache| cache.printUsage();
+    }
+
     pub fn enableSparseKv(self: *Engine) !void {
-        if (self.kv_mode == .fp8) return;
+        if (self.kv_mode == .fp8 or self.kv_mode == .kvq) return;
         try self.ensureSparseBuffers();
         self.sparse_kv = true;
     }
@@ -1642,6 +1704,7 @@ pub const Engine = struct {
     }
 
     pub fn reservedGlobalKvPages(self: *const Engine) usize {
+        if (self.kv_mode == .kvq) return self.kvq_cache.?.reservedPages();
         const resident_tokens = 128_000 + 192 + MAX_DECODE_M;
         return mdl.GLOBAL_KV_LAYERS * (std.math.divCeil(usize, resident_tokens, self.kvTokensPerPage()) catch unreachable);
     }
@@ -1661,6 +1724,58 @@ pub const Engine = struct {
             if (self.model.acquireFreeElasticPage(.global_kv, tag, 0, limit)) |p| return p;
         }
         return null;
+    }
+
+    fn prepareKvq(self: *Engine, pos0: usize, end: usize, m: usize, tree: bool, capture: bool) !void {
+        if (self.kv_mode != .kvq) return;
+        const cache = &self.kvq_cache.?;
+        try cache.validate(pos0, end);
+        if (pos0 < cache.sequence.len) try cache.rewind(pos0);
+        try self.sealKvqPrefix(pos0);
+        try cache.prepare(pos0, m, tree, m <= MAX_DECODE_M, capture);
+    }
+
+    fn sealKvqPrefix(self: *Engine, pos0: usize) !void {
+        if (self.kv_mode != .kvq) return;
+        const cache = &self.kvq_cache.?;
+        while (cache.sequence.sealed < pos0 / kvq.chunk_rows) {
+            const chunk = cache.sequence.sealed;
+            var pages: kvq_runtime.Runtime.Claims = @splat(null);
+            {
+                errdefer for (pages) |page| if (page) |p| self.pool.releaseElasticPage(p);
+                for (&pages, 0..) |*page, i| {
+                    const tag: u32 = @intCast(0x80000000 | (chunk * pages.len + i));
+                    page.* = self.claimGlobalKvPage(tag) orelse attempt: {
+                        self.clearHotExperts();
+                        break :attempt self.claimGlobalKvPage(tag) orelse return error.ElasticPoolExhausted;
+                    };
+                }
+            }
+            try cache.seal(chunk, pages);
+        }
+    }
+
+    fn storeKvq(self: *Engine, cl: ze.ZeCommandListHandle, global: i32, m: usize) !void {
+        try self.kvq_cache.?.store(cl, @intCast(global), m, self.b_k, self.b_v, self.b_q, self.b_gate_attn, self.step_state);
+    }
+
+    fn attendKvq(self: *Engine, cl: ze.ZeCommandListHandle, lw: *const mdl.LayerWeights, global: i32, m: usize) !void {
+        var attention = kvq_runtime.Runtime.Attention{
+            .q = self.b_q,
+            .r = self.b_r,
+            .rel = lw.rel_pad,
+            .gate = self.b_gate_attn,
+            .sink = self.b_sinks,
+            .out = self.b_attn_out,
+        };
+        if (m <= MAX_DECODE_M) return self.kvq_cache.?.decode(cl, @intCast(global), m, attention, self.step_state);
+        const n: u32 = @intCast(m * mdl.NH * mdl.HD);
+        try self.driver.setArg(self.k_f32_f16, 0, self.b_q);
+        try self.driver.setArg(self.k_f32_f16, 1, self.d_q_f16);
+        try self.driver.setArg(self.k_f32_f16, 2, n);
+        try self.driver.launch(cl, self.k_f32_f16, (n + 255) / 256, 1, 1, 256, 1, 1);
+        attention.q = self.d_q_f16;
+        try self.kvq_cache.?.prefill(@intCast(global), @intCast(self.step_state.pos0), m, attention);
     }
 
     fn recycleGlobalKvPage(self: *Engine, g: usize, new_page: usize, tag: u32) !?usize {
@@ -1684,6 +1799,7 @@ pub const Engine = struct {
     /// Tier 2 leaves a contiguous region available for prefill and uses pinned host memory for the tail.
     pub fn ensureGlobalKvCapacity(self: *Engine, max_pos: usize) !void {
         if (max_pos >= self.maxContextTokens()) return error.ContextLimitExceeded;
+        if (self.kv_mode == .kvq) return;
         const tpp = self.kvTokensPerPage();
         self.step_state.kv_tokens_per_page = @intCast(tpp);
         const need_pages = (max_pos / tpp) + 1;
@@ -1964,9 +2080,9 @@ pub const Engine = struct {
             if (row == depth) continue;
             const src = pos0 + row;
             const dst = pos0 + depth;
-            for (0..8) |g| {
+            if (self.kv_mode != .kvq) for (0..8) |g| {
                 try self.d2d(cl, self.globalKvRow(g, dst), self.globalKvRow(g, src), self.kvTokBytes());
-            }
+            };
             for (self.swa_kv) |maybe_ring| {
                 const ring = maybe_ring orelse continue;
                 try self.d2d(cl, ring + (dst % SWA_SLOTS) * SWA_KV_TOK_BYTES, ring + (src % SWA_SLOTS) * SWA_KV_TOK_BYTES, SWA_KV_TOK_BYTES);
@@ -1980,6 +2096,7 @@ pub const Engine = struct {
             }
         }
         try self.driver.syncImm();
+        if (self.kv_mode == .kvq) try self.kvq_cache.?.commit(pos0, self.step_state.tok_ids[0..@intCast(self.step_state.m)], rows);
         try self.restoreShortConvRow(rows[rows.len - 1]);
         @memcpy(self.committed_tree_rows[0..rows.len], rows);
         self.committed_tree_len = rows.len;
@@ -2870,7 +2987,16 @@ pub const Engine = struct {
         const end_pos = pos0 + m;
 
         if (!lw.is_swa) {
-            if (self.kv_mode != .fp8) {
+            if (self.kv_mode == .kvq) {
+                try self.driver.setArg(self.k_qr, 0, self.b_q);
+                try self.driver.setArg(self.k_qr, 1, lw.q_clip);
+                try self.driver.setArg(self.k_qr, 2, self.b_r);
+                try self.driver.setArg(self.k_qr, 3, lw.r_clip);
+                try self.driver.setArg(self.k_qr, 4, self.step_state);
+                try self.driver.setArg(self.k_qr, 5, @as(i32, 0));
+                try self.driver.launch(cl, self.k_qr, @intCast(m), mdl.NH, 1, mdl.HD, 1, 1);
+                try self.storeKvq(cl, g_idx, m);
+            } else if (self.kv_mode != .fp8) {
                 // One-shot per-head clipped key DC mean calibration over first 256 tokens at pos0 == 0.
                 if (self.calibrating_dc_mean) {
                     try self.driver.setArg(self.k_compute_dc_mean, 0, self.b_k);
@@ -2949,7 +3075,9 @@ pub const Engine = struct {
 
         try self.verifyMark(cl, .kv_write);
         try self.profilePrefillMark(cl, visit, 2);
-        if (use_xmx_fa and is_prefill and self.xmx_max_m > 0) {
+        if (!lw.is_swa and self.kv_mode == .kvq) {
+            try self.attendKvq(cl, lw, g_idx, m);
+        } else if (use_xmx_fa and is_prefill and self.xmx_max_m > 0) {
             const q_elems: u32 = @intCast(m * 24 * 128);
             try self.driver.setArg(self.k_f32_f16, 0, self.b_q);
             try self.driver.setArg(self.k_f32_f16, 1, self.d_q_f16);
@@ -3446,7 +3574,7 @@ pub const Engine = struct {
         const g_idx = mdl.globalIndexForVisit(visit);
         try self.launchSconv(cl, self.b_k_raw, lw.sc_k, if (lw.is_swa) null else self.b_kd_taps, self.sc_hist_k[visit], self.sc_ring_k[visit], self.b_k, 1024, !lw.is_swa, m, false);
         try self.launchSconv(cl, self.b_v_raw, lw.sc_v, if (lw.is_swa) null else self.b_vd_taps, self.sc_hist_v[visit], self.sc_ring_v[visit], self.b_v, 1024, !lw.is_swa, m, false);
-        if (!lw.is_swa and self.kv_mode != .fp8) {
+        if (!lw.is_swa and self.kv_mode != .fp8 and self.kv_mode != .kvq) {
             try self.driver.setArg(self.k_qr_wht, 0, self.b_q);
             try self.driver.setArg(self.k_qr_wht, 1, lw.q_clip);
             try self.driver.setArg(self.k_qr_wht, 2, self.b_r);
@@ -3470,7 +3598,9 @@ pub const Engine = struct {
         try self.verifyMark(cl, .shortconv);
         // KV Store -> WHT-2bit page summary tail update -> Attention -> QuantX -> Wo -> SConv(Wo)
         const swa_ptr: usize = if (self.swa_kv[visit]) |p| @intFromPtr(p) else 0;
-        if (!lw.is_swa and self.kv_mode != .fp8) {
+        if (!lw.is_swa and self.kv_mode == .kvq) {
+            try self.storeKvq(cl, g_idx, m);
+        } else if (!lw.is_swa and self.kv_mode != .fp8) {
             const store_wht = if (self.kv_mode == .wht6) self.k_kv_store_wht6 else self.k_kv_store_wht4;
             try self.driver.setArg(store_wht, 0, self.b_k);
             try self.driver.setArg(store_wht, 1, self.b_v);
@@ -3492,9 +3622,13 @@ pub const Engine = struct {
         }
 
         try self.verifyMark(cl, .kv_write);
-        const staged_decode = try self.stageDecodeKv(cl, g_idx);
-        if (staged_decode != 0) try self.driver.appendBarrier(cl);
-        try self.launchDecodeAttention(cl, lw, m, swa_ptr, g_idx, staged_decode);
+        if (!lw.is_swa and self.kv_mode == .kvq) {
+            try self.attendKvq(cl, lw, g_idx, m);
+        } else {
+            const staged_decode = try self.stageDecodeKv(cl, g_idx);
+            if (staged_decode != 0) try self.driver.appendBarrier(cl);
+            try self.launchDecodeAttention(cl, lw, m, swa_ptr, g_idx, staged_decode);
+        }
         try self.driver.appendBarrier(cl);
 
         try self.verifyMark(cl, if (lw.is_swa) .swa_attention else .global_attention);
@@ -4534,7 +4668,10 @@ pub const Engine = struct {
             max_pos = @as(usize, @intCast(positions[0])) + m - 1;
         }
         self.committed_tree_len = 0;
-        try self.ensureGlobalKvCapacity(max_pos);
+        const uses_kvq = self.kv_mode == .kvq;
+        try self.ensureGlobalKvCapacity(if (uses_kvq) max_logical_pos else max_pos);
+        const pos0: usize = @intCast(positions[0]);
+        try self.prepareKvq(pos0, max_logical_pos + 1, m, opts.tree_masks != null, opts.kvq_capture_prompt);
 
         const local_arena = m > MAX_DECODE_M and self.prefill_arena_run == null;
         if (local_arena) try self.enterPrefillArena(m);
@@ -4548,13 +4685,14 @@ pub const Engine = struct {
             self.releaseCodaPipeline(false) catch {};
         }
         const is_prefill = m > MAX_DECODE_M;
-        const calibrate_dc = (self.kv_mode != .fp8) and is_prefill and positions[0] == 0 and m >= 256 and !self.dc_mean_calibrated;
+        const use_wht = self.kv_mode == .wht4 or self.kv_mode == .wht6;
+        const calibrate_dc = use_wht and is_prefill and positions[0] == 0 and m >= 256 and !self.dc_mean_calibrated;
         self.calibrating_dc_mean = calibrate_dc;
         if (calibrate_dc) {
             self.dc_mean_calibrated = true;
             self.step_state.use_dc_mean = 1;
         } else {
-            self.step_state.use_dc_mean = @intFromBool(self.kv_mode != .fp8 and self.dc_mean_calibrated);
+            self.step_state.use_dc_mean = @intFromBool(use_wht and self.dc_mean_calibrated);
         }
         defer self.calibrating_dc_mean = false;
 
@@ -4575,7 +4713,7 @@ pub const Engine = struct {
             // Encode kv_mode + audit + sparse + both layer kinds so graph capture sees any grid/kernel change.
             self.active_parts = audit_bit | kv_bit | (sparse_active << 16) | (swa_parts << 8) | global_parts;
             self.split_decode = global_parts > 1;
-            self.prepareDecodeKvStage(max_pos + 1);
+            if (!uses_kvq) self.prepareDecodeKvStage(max_pos + 1);
         }
         self.invalidateOnceGraphsIfNeeded();
 
@@ -4904,6 +5042,7 @@ pub const Engine = struct {
             }
         }
         try self.releaseCodaPipeline(true);
+        if (uses_kvq and opts.tree_masks == null) try self.kvq_cache.?.commit(pos0, tok_ids, null);
         if (self.sparse_kv and self.kv_mode == .wht4 and opts.tree_masks == null) {
             const num_blocks = @min((max_pos + 1 + WHT_PAGE_TOKS - 1) / WHT_PAGE_TOKS, WHT_MAX_PAGES);
             if (num_blocks > 0) {
@@ -5928,7 +6067,7 @@ pub const Engine = struct {
         const incremental = self.prefill_arena_run == null and
             opts.img_spans == null and opts.img_mask == null and
             tokens.len <= 512;
-        if (incremental and self.fast_prefill and tokens.len >= 64 and
+        if (incremental and self.kv_mode != .kvq and self.fast_prefill and tokens.len >= 64 and
             self.model.once_resident_count == mdl.N_PHYS - (mdl.CORE_END - mdl.CORE_START))
         {
             try self.ensureGlobalKvCapacity(start_pos + tokens.len - 1);
@@ -5981,11 +6120,12 @@ pub const Engine = struct {
             var pos: [mdl.DFLASH_BLOCK]i32 = undefined;
             var off: usize = 0;
             while (off < tokens.len) {
-                const step = @min(tokens.len - off, pos.len);
+                const step = @min(tokens.len - off, pos.len, self.kvqBatchLimit(start_pos + off));
                 const is_last = off + step == tokens.len;
                 for (0..step) |j| pos[j] = @intCast(start_pos + off + j);
                 var sub_opts = opts;
                 sub_opts.compute_logits = is_last and last_top128 != null;
+                sub_opts.kvq_capture_prompt = is_last;
                 sub_opts.all_logits = false;
                 sub_opts.save_ring = false;
                 const slice = tokens[off .. off + step];
@@ -6029,6 +6169,16 @@ pub const Engine = struct {
         var pos_buf: [MAX_PREFILL_M]i32 = undefined;
         var off: usize = 0;
         while (off < tokens.len) {
+            if (hold_arena and self.kv_mode == .kvq and self.kvq_cache.?.sequence.len == start_pos + off) {
+                self.sealKvqPrefix(start_pos + off) catch |err| {
+                    if (err != error.ElasticPoolExhausted) return err;
+                    // Convert prefill scratch to permanent packet pages, then
+                    // rebind the largest prefill batch that still fits.
+                    self.exitPrefillArena(false);
+                    try self.sealKvqPrefix(start_pos + off);
+                    try self.enterPrefillArena(max_chunk);
+                };
+            }
             const rem = tokens.len - off;
             // Elastic Pool pages are borrowed by enterPrefillArena() for the whole
             // prefill session, so wide batches no longer need to be throttled by a
@@ -6036,13 +6186,14 @@ pub const Engine = struct {
             // shrank chunks to M=32..128 past 128K tokens (~200 tok/s); with the
             // arena in place we run the full M=1024 chunk (~1,200+ tok/s).
             const step_cap = if (self.prefill_arena_run != null) @min(MAX_PREFILL_M, self.prefill_arena_m) else MAX_PREFILL_M;
-            const step = @min(rem, step_cap);
+            const step = @min(rem, step_cap, self.kvqBatchLimit(start_pos + off));
             const is_last = (off + step == tokens.len);
             if (self.prefill_trace) std.debug.print("[prefill] chunk start pos={d} m={d}\n", .{ start_pos + off, step });
             for (0..step) |j| pos_buf[j] = @intCast(start_pos + off + j);
 
             var sub_opts = opts;
             sub_opts.compute_logits = is_last and (last_top128 != null);
+            sub_opts.kvq_capture_prompt = is_last;
             sub_opts.all_logits = false;
             sub_opts.save_ring = false;
             // For cancellable requests every completed chunk can become the

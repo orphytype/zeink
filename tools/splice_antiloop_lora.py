@@ -6,6 +6,8 @@ lora_alpha=32, native scale 1.0) only touches the 120 attention linears
 (24 layers x q/k/v/o/gate).  This tool dequantizes exactly those tensors to
 float64, adds `scale * (B @ A)`, re-quantizes each one back to its original
 GGML type, and patches the bytes in place inside a copy of the base file.
+Use `--attention-f16` to keep updates that low-bit requantization can erase.
+It rewrites the GGUF offsets and preserves non-target tensor payloads.
 
 When the base is a `.zeink` container, every other tensor -- including all
 48 packed MoE expert tensors -- is left BIT-FOR-BIT identical: the file is a
@@ -45,6 +47,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -77,6 +80,7 @@ _EXTRA_BLOCK = {
     40: (32, 36),   # nvfp4
     42: (64, 18),   # q2_0
 }
+_EXTRA_NAMES = {40: "NVFP4", 42: "Q2_0"}
 
 
 class Tensor:
@@ -198,6 +202,12 @@ class Gguf:
     def read(self, t, fh=None):
         start = self.data_base + t.offset
         return self.data[start : start + t.size]
+
+    def type_name(self, t):
+        qt = self.qtype(t)
+        native = _CUSTOM_TO_NATIVE.get(t.raw_type, t.raw_type)
+        name = qt.name if qt is not None else _EXTRA_NAMES.get(native, f"UNKNOWN_{native}")
+        return f"PACKED_{name}" if native != t.raw_type else name
 
     def close(self):
         try:
@@ -401,10 +411,14 @@ def quant_stats(gguf_file, tensor, values, raw):
     err = Wq - W_new
     W = dequant_tensor(gguf_file, tensor).astype(np.float64)
     w_norm = float(np.linalg.norm(W))
+    applied = Wq - W
+    requested = W_new - W
     return {
         "quant_rel_err": float(np.linalg.norm(err)) / max(float(np.linalg.norm(W_new)), 1e-12),
         "quant_max_abs_err": float(np.abs(err).max()),
-        "readback_rel_delta": float(np.linalg.norm(Wq - W)) / max(w_norm, 1e-12),
+        "readback_rel_delta": float(np.linalg.norm(applied)) / max(w_norm, 1e-12),
+        "retained_delta_projection": float(np.vdot(applied, requested)) /
+        max(float(np.vdot(requested, requested)), 1e-24),
     }
 
 
@@ -544,6 +558,43 @@ def compare_ranges(path_a, path_b, ranges, chunk=1 << 24):
             raise SystemExit("file sizes differ")
 
 
+def write_f16_attention(path, base, merged, verify):
+    """Change only the merged tensors to F16 and preserve every other payload."""
+    patched = {t.name: np.ascontiguousarray(values, dtype="<f2") for t, values in merged}
+    with tempfile.NamedTemporaryFile(dir=Path(path).parent, suffix=".gguf", delete=False) as tmp:
+        scratch = tmp.name
+    entries = []
+    try:
+        for t in base.tensors:
+            start = base.data_base + t.offset
+            data = (memoryview(patched[t.name]).cast("B") if t.name in patched else
+                    memoryview(base.data)[start:start + t.size])
+            if not t.size or (t.name not in patched and len(data) != t.size):
+                raise SystemExit(f"{t.name}: invalid source extent")
+            entries.append((t.name, t.dims, 1 if t.name in patched else t.raw_type, data))
+        write_gguf(scratch, base, entries)
+        staged = Gguf(scratch)
+        try:
+            for t, (_, _, qtype, data) in zip(staged.tensors, entries, strict=True):
+                orig = base.tensor_by_name[t.name]
+                if t.dims != orig.dims or t.raw_type != qtype or t.size != len(data):
+                    raise SystemExit(f"{t.name}: size, shape or quant type changed during write")
+                if verify or t.name in patched:
+                    start = staged.data_base + t.offset
+                    for off in range(0, t.size, 1 << 24):
+                        n = min(1 << 24, t.size - off)
+                        if staged.data[start + off:start + off + n] != data[off:off + n].tobytes():
+                            raise SystemExit(f"{t.name}: tensor bytes changed during write")
+        finally:
+            staged.close()
+        os.replace(scratch, path)
+    finally:
+        for _, _, _, data in entries:
+            data.release()
+        Path(scratch).unlink(missing_ok=True)
+    return patched
+
+
 def _compare_span(fa, fb, start, end, chunk):
     fa.seek(start)
     fb.seek(start)
@@ -602,6 +653,28 @@ def default_lora_dir():
     return None
 
 
+def inspect_tensors(path):
+    base = Gguf(path)
+    try:
+        counts = Counter()
+        families = defaultdict(Counter)
+        tensors = {}
+        for t in base.tensors:
+            name = base.type_name(t)
+            start = base.data_base + t.offset
+            if not t.size or start + t.size > base.file_size:
+                raise SystemExit(f"{t.name}: invalid type, shape or file extent")
+            family = re.sub(r"^blk\.\d+\.", "", t.name)
+            counts[name] += 1
+            families[family][name] += 1
+            tensors[t.name] = {"type": name, "type_id": t.raw_type, "shape": t.dims,
+                               "bytes": t.size, "file_offset": start}
+        return {"input": str(path), "size": base.file_size, "tensor_count": len(tensors),
+                "counts": counts, "families": dict(families), "tensors": tensors}
+    finally:
+        base.close()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--lora-dir", default=default_lora_dir(), help="PEFT adapter directory")
@@ -615,27 +688,43 @@ def main(argv=None):
     ap.add_argument("--no-byte-verify", action="store_true")
     ap.add_argument("--quantizer", choices=["auto", "python", "llama"], default="auto",
                     help="re-quantizer backend (auto: llama for non-Q8_0 types)")
+    ap.add_argument("--attention-f16", action="store_true",
+                    help="keep merged attention in F16 so low-bit requantization cannot erase the LoRA delta")
     ap.add_argument("--llama-quantize", default=None, help="path to llama-quantize")
     ap.add_argument("--keep-temp", action="store_true", help="keep llama-quantize temp files")
     ap.add_argument("--report", default=None)
+    ap.add_argument("--inspect", action="store_true", help="report every tensor and quant counts without splicing")
     ap.add_argument("--expect-mean", type=float, default=0.00168)
     ap.add_argument("--mean-tol", type=float, default=0.00040)
     ap.add_argument("--expect-max", type=float, default=0.00277)
     ap.add_argument("--max-tol", type=float, default=0.00120)
     args = ap.parse_args(argv)
 
+    if args.inspect:
+        report = json.dumps(inspect_tensors(find_input(args.input)), indent=2, sort_keys=True)
+        if args.report:
+            Path(args.report).write_text(report + "\n", encoding="utf-8")
+        else:
+            print(report)
+        return 0
+
     if not args.lora_dir:
         raise SystemExit("no LoRA directory found; pass --lora-dir")
+    if args.attention_f16 and (args.in_place or args.quantizer != "auto"):
+        ap.error("--attention-f16 requires a separate output and the default --quantizer")
     input_path = find_input(args.input)
     suffix = Path(input_path).suffix.lower()
     output_path = args.output
     if args.in_place:
         output_path = input_path
     elif output_path is None:
-        output_path = str(Path(input_path).with_name(Path(input_path).stem + "-AntiLoop-v3" + suffix))
+        ending = "-AntiLoop-v3-F16-attn" if args.attention_f16 else "-AntiLoop-v3"
+        output_path = str(Path(input_path).with_name(Path(input_path).stem + ending + suffix))
     if Path(output_path).suffix.lower() != suffix:
         raise SystemExit("output suffix must match input (pack a .gguf first if you want .zeink)")
     if not args.dry_run and not args.in_place:
+        if Path(output_path).resolve() == Path(input_path).resolve():
+            ap.error("choose a separate --output or use --in-place")
         if os.path.exists(output_path) and not args.overwrite:
             raise SystemExit(f"{output_path} exists; pass --overwrite")
     layer_filter = {int(x) for x in args.layers.split(",") if x.strip()}
@@ -659,18 +748,19 @@ def main(argv=None):
           f"scale={scale:g} targets={len(targets)}")
 
     types = {base.qtype(t).name for _, _, t, _, _ in targets}
-    use_llama = args.quantizer == "llama" or (args.quantizer == "auto" and bool(types - {"Q8_0"}))
+    use_llama = not args.attention_f16 and (args.quantizer == "llama" or (args.quantizer == "auto" and bool(types - {"Q8_0"})))
     quant_bin = find_llama_quantize(args.llama_quantize) if use_llama else None
     if use_llama and not quant_bin:
         raise SystemExit("llama-quantize not found; pass --llama-quantize or set LLAMA_QUANTIZE")
-    if not use_llama and types - {"Q8_0"}:
+    if not use_llama and not args.attention_f16 and types - {"Q8_0"}:
         raise SystemExit(f"{sorted(types - {'Q8_0'})} need llama-quantize "
                          "(the gguf python package only quantizes Q8_0)")
-    print(f"[splice] quantizer={'llama.cpp (' + quant_bin + ')' if use_llama else 'gguf python (Q8_0)'}")
+    backend = "fp16" if args.attention_f16 else ("llama.cpp" if use_llama else "gguf-python")
+    print(f"[splice] quantizer={backend}")
 
     if args.dry_run:
         print("[splice] DRY RUN: no bytes will be written")
-    elif not args.in_place:
+    elif not args.in_place and not args.attention_f16:
         print(f"[splice] copying base -> {output_path}")
         shutil.copyfile(input_path, output_path)
 
@@ -686,15 +776,33 @@ def main(argv=None):
             **stats,
         }
 
-    if use_llama:
+    if args.attention_f16:
+        patched = ({t.name: values.astype("<f2") for t, values in merged} if args.dry_run else
+                   write_f16_attention(output_path, base, merged, not args.no_byte_verify))
+        for tensor, values in merged:
+            W = dequant_tensor(base, tensor).astype(np.float64)
+            wanted = values.astype(np.float64)
+            written = patched[tensor.name].astype(np.float64)
+            delta = wanted - W
+            entries[tensor.name].update({
+                "output_type": "F16",
+                "quant_rel_err": float(np.linalg.norm(written - wanted)) / max(float(np.linalg.norm(wanted)), 1e-12),
+                "quant_max_abs_err": float(np.abs(written - wanted).max()),
+                "readback_rel_delta": float(np.linalg.norm(written - W)) / max(float(np.linalg.norm(W)), 1e-12),
+                "retained_delta_projection": float(np.vdot(written - W, delta)) / max(float(np.vdot(delta, delta)), 1e-24),
+            })
+        raw_by_name = None
+    elif use_llama:
         raw_by_name = quantize_batch_llama(base, merged, quant_bin, args.keep_temp)
     else:
         raw_by_name = {t.name: quant_tensor(base, t, v) for t, v in merged}
 
     target_ranges = []
-    fh = open(output_path, "r+b") if not args.dry_run else None
+    fh = open(output_path, "r+b") if not args.dry_run and not args.attention_f16 else None
     try:
         for idx, (tensor, values) in enumerate(merged, 1):
+            if raw_by_name is None:
+                continue
             raw = raw_by_name[tensor.name]
             entries[tensor.name].update(quant_stats(base, tensor, values, raw))
             start = base.data_base + tensor.offset
@@ -724,7 +832,9 @@ def main(argv=None):
     print(f"[splice] expected mean={args.expect_mean*100:.3f}% max={args.expect_max*100:.3f}% "
           f"(tolerance +/-{args.mean_tol*100:.2f}% mean)")
 
-    if not args.dry_run and not args.in_place and not args.no_byte_verify:
+    if args.attention_f16 and not args.dry_run and not args.no_byte_verify:
+        print("[verify] OK: all non-attention tensor payloads are byte-identical")
+    elif not args.dry_run and not args.in_place and not args.no_byte_verify:
         print("[verify] hashing every byte outside the spliced ranges ...")
         compare_ranges(input_path, output_path, target_ranges)
         print("[verify] OK: all non-attention tensors (MoE experts, routers, embeddings, "
@@ -737,7 +847,7 @@ def main(argv=None):
         "lora": lora_meta,
         "merge_scale": args.merge_scale,
         "effective_scale": scale,
-        "quantizer": "llama.cpp" if use_llama else "gguf-python",
+        "quantizer": backend,
         "quant_types": sorted(types),
         "spliced_tensors": len(entries),
         "mean_rel_delta": mean_rel,

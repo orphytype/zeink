@@ -467,7 +467,7 @@ pub const SpecEngine = struct {
     ) !usize {
         const auto = self.draft_depth == null;
         const started = std.Io.Clock.awake.now(self.io);
-        const max_chain = @min(self.selectDraftChainLimit(), limit -| 1);
+        const max_chain = @min(self.selectDraftChainLimit(), limit -| 1, self.engine.kvqBatchLimit(cur_pos) - 1);
         var timing: ?*DraftTiming = null;
         var draft: [eng.MAX_DECODE_M - 1]i32 = undefined;
         var q_slots: [eng.MAX_DECODE_M - 1]eng.Top128Result = undefined;
@@ -571,9 +571,7 @@ pub const SpecEngine = struct {
         } else {
             // Keep the last emitted token pending for the next decode step.
             try self.engine.rollbackShortConv(emitted - 1);
-            self.engine.truncateDflashContext(cur_pos + emitted);
-            self.engine.clampKvBounds(cur_pos + emitted);
-            self.engine.cur_seq_len = cur_pos + emitted;
+            try self.engine.rewind(cur_pos + emitted);
         }
         if (!accepted_boundary) out_tokens[accepted] = bonus_tok;
 

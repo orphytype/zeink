@@ -233,6 +233,7 @@ pub const ReasoningCache = struct {
             n += 1;
         }
         const owned_tokens = try self.alloc.dupe(i32, tokens);
+        errdefer self.alloc.free(owned_tokens);
         try self.entries.append(self.alloc, .{
             .reasoning = owned_reasoning,
             .tool_ids = owned_ids,
@@ -246,6 +247,8 @@ pub const ReasoningCache = struct {
         while (i > 0) {
             i -= 1;
             const e = &self.entries.items[i];
+            // A rewritten branch may reuse a tool ID with a different call.
+            if (fingerprint != 0 and e.fingerprint != fingerprint) continue;
             for (tool_ids) |want| {
                 for (e.tool_ids) |have| {
                     if (std.mem.eql(u8, want, have)) return e;
@@ -1542,7 +1545,9 @@ pub const HttpServer = struct {
 
         // Remember this step's reasoning so the next request can restore it even if
         // the client strips reasoning_content from the replayed assistant message.
-        if (n_tools > 0) {
+        // Isolated requests restore the main sequence on return. Their assistant
+        // segments are independent of the main prompt's reusable token prefix.
+        if (n_tools > 0 and !isolated) {
             const step_reasoning = chat_stream.finalReasoning();
             if (step_reasoning.len > 0) {
                 var ids_buf: [8][]const u8 = undefined;
@@ -1736,9 +1741,8 @@ pub const HttpServer = struct {
             const pos = verify_pos orelse return error.InvalidPrefixState;
             if (len <= pos) return error.InvalidPrefixState;
             try self.engine.rollbackShortConv(len - pos - 1);
-            self.engine.truncateDflashContext(len);
-            self.engine.clampKvBounds(len);
-            self.engine.cur_seq_len = len;
+            try self.engine.rewind(len);
+            self.snapshots.invalidateAfter(len);
         }
     }
 };
@@ -2256,6 +2260,7 @@ test "reasoning cache restores by tool id, then fingerprint" {
     const other = [_][]const u8{"call_b"};
     try std.testing.expect(cache.find(&other, 0x1234) != null);
     try std.testing.expect(cache.find(&other, 0x9999) == null);
+    try std.testing.expect(cache.find(&ids, 0x9999) == null);
     try std.testing.expectEqualStrings("plan A", cache.find(&ids, 0).?.reasoning);
     try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, cache.find(&ids, 0).?.tokens);
 }

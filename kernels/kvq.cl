@@ -18,6 +18,130 @@ inline uint kvq_field(global const uint* words, int nw, int w, int sh, int b) {
     return u & ((1u << b) - 1u);
 }
 
+#define KVQ_ROW_BYTES 272
+#define KVQ_EXACT_PART_ROWS 128
+
+SG16 kernel void kvq_store_q8_sg16(
+    global const float* k_in, global const float* v_in, global uchar* ring,
+    global uchar* mailbox, global const StepState* st, int pitch, int mail_pitch)
+{
+    local float reduce[8];
+    local float k_max[8], v_max[8];
+    const int row = get_group_id(0), head = get_group_id(1), d = get_local_id(0);
+    const int sg = d >> 4, block = d >> 5, lane = d & 15, offset = d & 31;
+    const long i = ((long)row * INK_NKV + head) * INK_HD + d;
+    float k = k_in[i], v = v_in[i];
+    k *= fmin(1.0f, 22.627416997969522f / (sqrt(wg_sum16(k * k, reduce)) + 1e-6f));
+    v *= rsqrt(wg_sum16(v * v, reduce) / 128.0f + INK_RMS_EPS);
+    const float km = sub_group_reduce_max(fabs(k));
+    const float vm = sub_group_reduce_max(fabs(v));
+    if (lane == 0) {
+        k_max[sg] = km;
+        v_max[sg] = vm;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const half ks = (half)(fmax(k_max[block * 2], k_max[block * 2 + 1]) / 127.0f);
+    const half vs = (half)(fmax(v_max[block * 2], v_max[block * 2 + 1]) / 127.0f);
+    const char kq = (char)(ks > 0 ? clamp(round(k / (float)ks), -127.0f, 127.0f) : 0.0f);
+    const char vq = (char)(vs > 0 ? clamp(round(v / (float)vs), -127.0f, 127.0f) : 0.0f);
+    const int pos = st->tree_active ? st->pos0 + row : st->positions[row];
+    global uchar* dst = ring + ((long)head * pitch + pos % pitch) * KVQ_ROW_BYTES + block * 34;
+    global uchar* mail = mailbox + ((long)head * mail_pitch + row) * KVQ_ROW_BYTES + block * 34;
+    if (offset == 0) {
+        *(global half*)dst = *(global half*)mail = ks;
+        *(global half*)(dst + 136) = *(global half*)(mail + 136) = vs;
+    }
+    dst[2 + offset] = mail[2 + offset] = as_uchar(kq);
+    dst[138 + offset] = mail[138 + offset] = as_uchar(vq);
+}
+
+SG16 kernel void kvq_sample_metric_sg16(
+    global const float* q, global const float* gate, global half* out,
+    global const StepState* st, int stride)
+{
+    const int row = st->tree_active ? get_group_id(0) : (-st->pos0 & (stride - 1)) + get_group_id(0) * stride;
+    const int head = get_group_id(1), d = get_local_id(0);
+    const long i = ((long)row * INK_NH + head) * INK_HD + d;
+    const long dst = ((long)get_group_id(0) * INK_NH + head) * (2 * INK_HD) + d;
+    out[dst] = (half)q[i];
+    out[dst + INK_HD] = (half)(1.0f / (1.0f + exp(-gate[i])));
+}
+
+inline float8 kvq_q8_octet(global const uchar* row, int lane)
+{
+    global const uchar* block = row + (lane >> 2) * 34;
+    return convert_float8(vload8(lane & 3, (global const char*)(block + 2))) * (float)*(global const half*)block;
+}
+
+SG16 kernel void kvq_exact_part_sg16(
+    global const float* q, global const float* r, global const float* rel,
+    global const uchar* ring, int pitch, global const uchar* resident,
+    global const int* resident_pos, int resident_pitch, int tail_parts, int chunks,
+    global const StepState* st, global float* part_m, global float* part_l, global float* part_o)
+{
+    const int ph = get_group_id(0), part = get_group_id(1), lane = get_sub_group_local_id(), sg = get_sub_group_id();
+    const int p = ph / INK_NH, head = ph % INK_NH, g = head / 3;
+    const int qpos = st->positions[p];
+    const int tail_begin = min(chunks * 8192, max(0, qpos + 1 - 1024));
+    const int is_resident = part >= tail_parts;
+    const int begin = is_resident ? (part - tail_parts) * KVQ_EXACT_PART_ROWS : tail_begin + part * KVQ_EXACT_PART_ROWS;
+    const int end = min(begin + KVQ_EXACT_PART_ROWS, is_resident ? resident_pitch : qpos + 1);
+    const float8 qq = vload8(lane, q + (long)ph * INK_HD) * 0.08838834764831845f;
+    const float rr = r[ph * 16 + lane];
+    float mx = -INFINITY, den = 0.0f;
+    float8 out = 0.0f;
+    for (int i = begin + sg; i < end; i += 8) {
+        int pos = i;
+        global const uchar* kv;
+        if (is_resident) {
+            pos = resident_pos[g * resident_pitch + i];
+            if (pos < 0 || pos >= tail_begin) continue;
+            kv = resident + ((long)g * resident_pitch + i) * KVQ_ROW_BYTES;
+        } else {
+            int stored = pos;
+            if (st->tree_active && pos >= st->pos0) {
+                uint ancestors = st->tree_masks[p];
+                for (int d = st->pos0; d < pos; ++d) ancestors &= ancestors - 1;
+                stored = st->pos0 + first_tree_row(ancestors);
+            }
+            kv = ring + ((long)g * pitch + stored % pitch) * KVQ_ROW_BYTES;
+        }
+        const float8 dot = qq * kvq_q8_octet(kv, lane);
+        const int distance = qpos - pos;
+        const float bias = distance < 1024 ? sub_group_reduce_add(rr * rel[distance * 16 + lane]) : 0.0f;
+        const float score = bias + sub_group_reduce_add(((dot.s0 + dot.s1) + (dot.s2 + dot.s3)) + ((dot.s4 + dot.s5) + (dot.s6 + dot.s7)));
+        const float next = fmax(mx, score);
+        const float decay = native_exp(mx - next), weight = native_exp(score - next);
+        out = fma(out, decay, weight * kvq_q8_octet(kv + 136, lane));
+        den = fma(den, decay, weight);
+        mx = next;
+    }
+
+    local float maxima[8], sums[8];
+    local float vectors[8 * INK_HD];
+    if (lane == 0) {
+        maxima[sg] = mx;
+        sums[sg] = den;
+    }
+    vstore8(out, lane, vectors + sg * INK_HD);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int d = get_local_id(0);
+    const int index = ph * (chunks + get_num_groups(1)) + chunks + part;
+    float hi = -INFINITY, z = 0.0f, o = 0.0f;
+    for (int j = 0; j < 8; ++j) hi = fmax(hi, maxima[j]);
+    for (int j = 0; j < 8; ++j) {
+        if (sums[j] == 0.0f) continue;
+        const float w = native_exp(maxima[j] - hi);
+        z += w * sums[j];
+        o += w * vectors[j * INK_HD + d];
+    }
+    if (d == 0) {
+        part_m[index] = hi;
+        part_l[index] = z;
+    }
+    part_o[(long)index * INK_HD + d] = o;
+}
+
 // Code-space coarse attention over one KVQ chunk.
 // One workgroup per (position, query head). K2V1 codes are unpacked on the
 // fly; V is accumulated in code space and F_V^-1 is applied once.
@@ -371,13 +495,13 @@ inline global const char* kvq_packet_table(global const char* tab, int chunk, in
 SG16 __attribute__((reqd_work_group_size(KVQ_THREADS, 1, 1)))
 kernel void kvq_packet_query_sg16(
     global const float* q, global const char* tab, global float* projected,
-    int G, int n_head, int n_rep, float scale)
+    int G, int n_head, int n_rep, float scale, global const ulong* pages)
 {
     const int d = get_local_id(0);
     const int ph = get_group_id(0);
     const int c = get_group_id(1);
     const int g = (ph % n_head) / n_rep;
-    global const char* kt = kvq_packet_table(tab, c, G, g, 0);
+    global const char* kt = kvq_packet_table(pages ? (global const char*)pages[c] : tab, pages ? 0 : c, G, g, 0);
     global const float* aux = (global const float*)(kt + KVQ_D * KVQ_D);
     global const ushort* field = (global const ushort*)(kt + KVQ_TABLE_BYTES + 4);
     global float* dst = projected + ((long)c * get_num_groups(0) + ph) * (KVQ_K_PACKETS * 8 + 1);
@@ -565,7 +689,9 @@ SG16 __attribute__((reqd_work_group_size(KVQ_GQA_THREADS, 1, 1)))
 kernel void kvq_fast_part_sg16(
     global const uchar* kc, global const uchar* vc, global const char* tab,
     global const float* projected, global float* part_m, global float* part_l,
-    global float* part_y, int total_rows, int chunk_rows, int n_head, int G, int n_rep, int v_gain)
+    global float* part_y, int total_rows, int chunk_rows, int n_head, int G, int n_rep, int v_gain,
+    global const ulong* pages, global const uint* resident_mask, int mask_words,
+    global const StepState* st, int rel_extent)
 {
     const int d = get_local_id(0);
     const int lane = get_sub_group_local_id();
@@ -583,11 +709,17 @@ kernel void kvq_fast_part_sg16(
     const int rows = min(KVQ_FAST_ROWS, chunk_size - offset);
     const int tiles = (rows + KVQ_TILE - 1) / KVQ_TILE;
     const int page_rows = (chunk_rows + KVQ_TILE - 1) & -KVQ_TILE;
-    const int nk = *(global const int*)(kvq_packet_table(tab, chunk, G, g, 0) + KVQ_TABLE_BYTES);
-    global const char* vt = kvq_packet_table(tab, chunk, G, g, 1);
+    if (pages) {
+        tab = (global const char*)pages[chunk];
+        kc = (global const uchar*)tab + 2 * G * KVQ_PACKET_SLOT;
+        vc = kc + G * page_rows * KVQ_K_PACKETS;
+    }
+    const int page_chunk = pages ? 0 : chunk;
+    const int nk = *(global const int*)(kvq_packet_table(tab, page_chunk, G, g, 0) + KVQ_TABLE_BYTES);
+    global const char* vt = kvq_packet_table(tab, page_chunk, G, g, 1);
     const int nv = *(global const int*)(vt + KVQ_TABLE_BYTES);
     const int v_stride = nv + 2 * v_gain;
-    const long page = (long)chunk * G + g;
+    const long page = (long)page_chunk * G + g;
     kc += (page * page_rows * KVQ_K_PACKETS) + offset * nk;
     vc += (page * page_rows * (KVQ_V_PACKETS + 2 * v_gain)) + offset * v_stride;
     const int pitch = KVQ_K_PACKETS * 8 + 1;
@@ -620,6 +752,7 @@ kernel void kvq_fast_part_sg16(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     float3 mx = -INFINITY;
+    const int exact_begin = st ? max(0, st->positions[ph / n_head] + 1 - rel_extent) : total_rows;
     for (int tile = sg; tile < tiles; tile += KVQ_GQA_THREADS / 16) {
         global const uchar* k = kc + tile * KVQ_TILE * nk;
         float3 a = center, b = 0.0f, c = 0.0f, e = 0.0f;
@@ -645,7 +778,9 @@ kernel void kvq_fast_part_sg16(
             score += vload3(i * 32 + (raw & 15), nibble) + vload3(i * 32 + 16 + (raw >> 4), nibble);
         }
         const int r = tile * KVQ_TILE + lane;
-        score = r < rows ? score : (float3)(-INFINITY);
+        const int pos = chunk * chunk_rows + offset + r;
+        const bool promoted = resident_mask && r < rows && ((resident_mask[g * mask_words + (pos >> 5)] >> (pos & 31)) & 1);
+        score = r < rows && pos < exact_begin && !promoted ? score : (float3)(-INFINITY);
         vstore3(score, r, weights);
         mx = fmax(mx, score);
     }
@@ -658,7 +793,8 @@ kernel void kvq_fast_part_sg16(
     float3 sum = 0.0f;
     float3 gain_sum = 0.0f;
     for (int r = d; r < tiles * KVQ_TILE; r += KVQ_GQA_THREADS) {
-        const float3 p = native_exp(vload3(r, weights) - mx);
+        const float3 s = vload3(r, weights);
+        const float3 p = select(native_exp(s - mx), (float3)(0.0f), s == -INFINITY);
         sum += p;
         float gain = 1.0f;
         if (v_gain && r < rows) {
@@ -749,7 +885,8 @@ SG16 __attribute__((reqd_work_group_size(KVQ_THREADS, 1, 1)))
 kernel void kvq_packet_chunk_sg16(
     global const float* part_m, global const float* part_l, global const float* part_y,
     global const char* tab, global float* chunk_m, global float* chunk_l, global float* chunk_o,
-    int n_parts, int parts_per_chunk, int n_head, int G, int n_rep)
+    int n_parts, int parts_per_chunk, int n_head, int G, int n_rep,
+    global const ulong* pages, int out_parts)
 {
     const int d = get_local_id(0);
     const int ph = get_group_id(0);
@@ -761,6 +898,7 @@ kernel void kvq_packet_chunk_sg16(
     for (int i = 0; i < count; ++i) mx = fmax(mx, part_m[first + i]);
     float sum = 0.0f, y = 0.0f;
     for (int i = 0; i < count; ++i) {
+        if (part_l[first + i] == 0.0f) continue;
         const float a = native_exp(part_m[first + i] - mx);
         sum += a * part_l[first + i];
         y += a * part_y[(long)(first + i) * KVQ_D + d];
@@ -768,11 +906,11 @@ kernel void kvq_packet_chunk_sg16(
     local float code[KVQ_D];
     code[d] = y;
     barrier(CLK_LOCAL_MEM_FENCE);
-    global const char* vt = kvq_packet_table(tab, c, G, g, 1);
+    global const char* vt = kvq_packet_table(pages ? (global const char*)pages[c] : tab, pages ? 0 : c, G, g, 1);
     global const float* va = (global const float*)(vt + KVQ_D * KVQ_D);
     float o = va[KVQ_D + d] * sum;
     for (int i = 0; i < KVQ_D; ++i) o = fma(code[i], (float)vt[i * KVQ_D + d], o);
-    const int idx = ph * get_num_groups(1) + c;
+    const int idx = ph * (out_parts ? out_parts : get_num_groups(1)) + c;
     chunk_o[(long)idx * KVQ_D + d] = o;
     if (d == 0) {
         chunk_m[idx] = mx;
@@ -790,7 +928,8 @@ SG16 kernel void kvq_lse_merge_sg16(
     global const uchar* tail,   // [n_tail][G][2][136], may be null
     global const float* sink,   // [n_head]
     global float* out,          // [n_pos][n_head][D]
-    int n_parts, int n_head, int n_rep, int G, int n_tail, float scale)
+    int n_parts, int n_head, int n_rep, int G, int n_tail, float scale,
+    global const float* gate)
 {
     const int ph = (int)get_group_id(0);
     const int h  = ph % n_head;
@@ -857,7 +996,9 @@ SG16 kernel void kvq_lse_merge_sg16(
 
     if (z_g > 0.0f) {
         const float lse = m_g + log(z_g);
-        out[ph * KVQ_D + d] = (o_g / z_g) / (1.0f + exp(-(lse - sink[h])));
+        const float bias = sink[gate ? ph : h];
+        const float gfac = gate ? (1.0f / (1.0f + exp(-gate[ph * KVQ_D + d]))) : 1.0f;
+        out[ph * KVQ_D + d] = ((o_g / z_g) / (1.0f + exp(-(lse - bias)))) * gfac;
     } else {
         out[ph * KVQ_D + d] = 0.0f;
     }

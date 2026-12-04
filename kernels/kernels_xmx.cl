@@ -637,6 +637,9 @@ static inline __attribute__((always_inline)) void xmx_flash_attn_relpos(
     global float* out_f32,          // [M, 24, 128]
     int M, int K_len, int pos0, int is_swa, int swa_win, int rel_extent,
     global const ulong* pages, int tokens_per_page,
+    global const uchar* q8, int q8_begin, int q8_pitch, int q8_wrap,
+    global float2* online, int q8_finish,
+    global uint2* probe, int probe_pitch,
     local short K_slm[16][130], local short V_slm[16][130])
 {
 
@@ -670,17 +673,30 @@ static inline __attribute__((always_inline)) void xmx_flash_attn_relpos(
         int qi = q0 + i;
         m_max[i] = (qi < M) ? sinks_f32[(ulong)qi * 24 + head] : -1e30f;
         l_sum[i] = 1.0f;
+        if (q8_begin && qi < M) {
+            const float2 state = online[qi * 24 + head];
+            m_max[i] = state.x;
+            l_sum[i] = state.y;
+        }
         r_lane[i] = (qi < M) ? R_f32[((ulong)qi * 24 + head) * 16 + lane] : 0.0f;
     }
 
     float8 o_tile[8];
     #pragma unroll
-    for (int d_blk = 0; d_blk < 8; ++d_blk) o_tile[d_blk] = (float8)(0.0f);
+    for (int d_blk = 0; d_blk < 8; ++d_blk) {
+        o_tile[d_blk] = (float8)(0.0f);
+        if (q8_begin) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (q0 + i < M) o_tile[d_blk][i] = out_f32[((ulong)(q0 + i) * 24 + head) * 128 + d_blk * 16 + lane];
+            }
+        }
+    }
 
     // Uniform WG K-tile bounds (100% barrier-safe across all 64 threads!)
     int wg_qmin = pos0 + q_wg;
     int wg_qmax = pos0 + min(M - 1, q_wg + 31);
-    int k_start = is_swa ? (max(0, wg_qmin - swa_win + 1) & ~15) : 0;
+    int k_start = is_swa ? (max(0, wg_qmin - swa_win + 1) & ~15) : q8_begin;
     int k_end = min(K_len, wg_qmax + 1);
     int clipped_until = wg_qmin - rel_extent;
     float clipped_rel[8];
@@ -704,7 +720,17 @@ static inline __attribute__((always_inline)) void xmx_flash_attn_relpos(
 
     for (int k0 = k_start; k0 < k_end; k0 += 16) {
         int gk = k0 + k_l;
-        if (gk < k_end && pages != 0) {
+        if (gk < k_end && q8 != 0) {
+            const int slot = q8_wrap ? gk % q8_pitch : gk - q8_begin;
+            global const uchar* kb = q8 + ((ulong)kh * q8_pitch + slot) * 272 + (tid & 3) * 34;
+            global const uchar* vb = kb + 136;
+            float ks = (float)as_half(*(global const ushort*)kb);
+            float vs = (float)as_half(*(global const ushort*)vb);
+            vstore16(as_short16(convert_half16_rte(convert_float16(vload16(0, (global const char*)(kb + 2))) * ks)), 0, K_slm[k_l] + d_base);
+            vstore16(as_short16(convert_half16_rte(convert_float16(vload16(1, (global const char*)(kb + 2))) * ks)), 1, K_slm[k_l] + d_base);
+            vstore16(as_short16(convert_half16_rte(convert_float16(vload16(0, (global const char*)(vb + 2))) * vs)), 0, V_slm[k_l] + d_base);
+            vstore16(as_short16(convert_half16_rte(convert_float16(vload16(1, (global const char*)(vb + 2))) * vs)), 1, V_slm[k_l] + d_base);
+        } else if (gk < k_end && pages != 0) {
             int page = gk / tokens_per_page;
             int slot = gk - page * tokens_per_page;
             global const uchar* kv = (global const uchar*)pages[page] + (ulong)slot * 2176ul;
@@ -770,6 +796,11 @@ static inline __attribute__((always_inline)) void xmx_flash_attn_relpos(
             }
             float sc = valid ? (sv[i] * 0.08838834764831845f + rel) : -1e30f;
             float rmax = sub_group_reduce_max(sc);
+            const int behind = M - 1 - qi;
+            if (probe && (behind == 0 || behind == 12 || behind == 24)) {
+                const int winner = sub_group_reduce_min(sc == rmax ? lane : 16);
+                if (lane == 0) probe[((ulong)head * 3 + behind / 12) * probe_pitch + k0 / 16] = (uint2)(as_uint(rmax), k0 + winner);
+            }
             float mn = fmax(m_max[i], rmax);
             float corr = exp(m_max[i] - mn);
             float p = valid ? exp(sc - mn) : 0.0f;
@@ -814,8 +845,14 @@ static inline __attribute__((always_inline)) void xmx_flash_attn_relpos(
             int qi = q0 + i;
             if (qi < M) {
                 ulong idx = ((ulong)qi * 24 + head) * 128 + d;
-                out_f32[idx] = (ov[i] * il[i]) / (1.0f + exp(-gate_f32[idx]));
+                out_f32[idx] = q8_finish ? (ov[i] * il[i]) / (1.0f + exp(-gate_f32[idx])) : ov[i];
             }
+        }
+    }
+    if (!q8_finish && lane == 0) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (q0 + i < M) online[(q0 + i) * 24 + head] = (float2)(m_max[i], l_sum[i]);
         }
     }
 }
@@ -834,7 +871,7 @@ SG16 kernel void xmx_fp16_flash_attn_relpos_sg16(
     local short K_slm[16][130] __attribute__((aligned(4)));
     local short V_slm[16][130];
     xmx_flash_attn_relpos(Q_f16, R_f32, rel_pad, sinks_f32, gate_f32, K_f16, V_f16,
-        out_f32, M, K_len, pos0, is_swa, swa_win, rel_extent, 0, 0, K_slm, V_slm);
+        out_f32, M, K_len, pos0, is_swa, swa_win, rel_extent, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, K_slm, V_slm);
 }
 
 SG16 kernel void xmx_paged_fp8_flash_attn_relpos_sg16(
@@ -846,7 +883,19 @@ SG16 kernel void xmx_paged_fp8_flash_attn_relpos_sg16(
     local short K_slm[16][130] __attribute__((aligned(4)));
     local short V_slm[16][130];
     xmx_flash_attn_relpos(Q_f16, R_f32, rel_pad, sinks_f32, gate_f32, 0, 0,
-        out_f32, M, K_len, pos0, is_swa, swa_win, rel_extent, pages, tokens_per_page, K_slm, V_slm);
+        out_f32, M, K_len, pos0, is_swa, swa_win, rel_extent, pages, tokens_per_page, 0, 0, 0, 0, 0, 1, 0, 0, K_slm, V_slm);
+}
+
+SG16 kernel void xmx_kvq_flash_attn_relpos_sg16(
+    global const half* q, global const float* r, global const float* rel,
+    global const float* sink, global const float* gate, global const uchar* q8,
+    global float* out, global float2* online, int m, int end, int pos0,
+    int begin, int pitch, int wrap, int finish, global uint2* probe, int probe_pitch)
+{
+    local short k[16][130] __attribute__((aligned(4)));
+    local short v[16][130];
+    xmx_flash_attn_relpos(q, r, rel, sink, gate, 0, 0, out, m, end, pos0, 0, 0, 1024,
+        0, 0, q8, begin, pitch, wrap, online, finish, probe, probe_pitch, k, v);
 }
 
 inline float rademacher_sign_xmx(uint slot, uint g, uint d) {
