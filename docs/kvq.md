@@ -16,10 +16,16 @@ three SG16 kernels (`kvq_coarse_attn_sg16`, `kvq_q8_attn_sg16`,
 matches its packed CPU reference at 1.5e-7, the Q8_0 kernel matches direct
 attention at 1.2e-7, and the fused multi-chunk + Q8-tail kernel matches a
 direct reference at 4.7e-3 (the residual is int8 table quantization).
-The kernels are correctness-first scalar versions; the engine graph
-integration, the resident/prefetch worker and the 500K qualification
-remain. `--kvq` is accepted by the CLI but refuses to run until that
-integration is qualified (`--kv6` remains the default).
+The kernels are scalar SG16 versions. A zero-barrier fast path
+(`kvq_fast_part_sg16` + `kvq_lse_merge_sg16`) removes the per-row
+`wg_sum16`/SLM barrier: it matches the fused kernel at 1.49e-7 and has
+`spill_size = 0`. On the Arc B580, 8 KV heads x 500,000 packed rows take
+**~824 ms per Global visit** (~6.6 s for all 8), against a ~3.5 ms
+bandwidth floor: the remaining cost is scalar per-component unpacking and
+arithmetic, not memory bandwidth. The engine graph integration, the
+resident/prefetch worker and the 500K end-to-end qualification remain.
+`--kvq` is accepted by the CLI but refuses to run until that integration
+is qualified (`--kv6` remains the default).
 
 ## 1. What the codec actually is
 
@@ -138,9 +144,10 @@ question, not an assumption.
   `PagePool` (lazy, holder-counted host pages), `ResidentPlanner`, the
   code-space attention reference and `KvqCache` (chunk pages holding the
   exact rows, K2V1 codes and tables, with `fitAndStoreChunk`).
-- `kernels/kvq.cl` (done): `kvq_coarse_attn_sg16`, `kvq_q8_attn_sg16`
-  and `kvq_attn_fused_sg16` (multi-chunk LSE + exact tail + one sink
-  fold), validated in `src/tests.zig`.
+- `kernels/kvq.cl` (done): `kvq_coarse_attn_sg16`, `kvq_q8_attn_sg16`,
+  `kvq_attn_fused_sg16` (multi-chunk LSE + exact tail + one sink fold),
+  and the zero-barrier `kvq_fast_part_sg16` + `kvq_lse_merge_sg16`,
+  validated in `src/tests.zig`.
 - Phase B2 store: Q8_0 rows in pinned host USM (reuse `MemPool` host
   pages), codes and tables in Elastic pages, a per-sequence page table,
   and the resident LRU/prefetch worker.

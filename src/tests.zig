@@ -2995,3 +2995,378 @@ test "KVQ fused multi-chunk + Q8 tail SG16 kernel matches direct attention" {
     // 1.5e-7 against the packed reference for one chunk).
     try std.testing.expect(md < 1e-2);
 }
+
+test "KVQ fast part + LSE merge matches the fused kernel" {
+    var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer _ = safe.deinit();
+    const alloc = safe.allocator();
+    var drv = try openTestGpu();
+    defer drv.deinit();
+    try drv.loadEmbeddedModules();
+    var pool = mp.MemPool.init(&drv);
+    defer pool.deinit();
+
+    const rows: usize = 64;
+    const n_parts: usize = 2;
+    const part_rows: usize = rows / n_parts;
+    const G: usize = 1;
+    const n_head: usize = 1;
+    const n_rep: usize = 1;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(kvq.D)));
+    const nwk_max: usize = 16;
+    const nwv_max: usize = 16;
+    const v_stride: usize = nwv_max + 1;
+    const slot = kvq.table_slot_bytes;
+
+    var prng = std.Random.DefaultPrng.init(0x8888);
+    const rnd = prng.random();
+    var kt: kvq.Table = .{};
+    var vt: kvq.Table = .{ .is_v = true };
+    var kref: [rows][kvq.D]f32 = undefined;
+    var vref: [rows][kvq.D]f32 = undefined;
+    var x: [kvq.D]f32 = undefined;
+    for (0..rows) |r| {
+        for (0..kvq.D) |i| x[i] = rnd.floatNorm(f32) * (if (i < 8) @as(f32, 2) else 0.5);
+        var krow: kvq.Q8Row = undefined;
+        kvq.quantQ8(&x, &krow);
+        kvq.dequantQ8(&krow, &kref[r]);
+        for (0..kvq.D) |i| x[i] = rnd.floatNorm(f32);
+        var vrow: kvq.Q8Row = undefined;
+        kvq.quantQ8(&x, &vrow);
+        kvq.dequantQ8(&vrow, &vref[r]);
+    }
+    var metric: [kvq.D * kvq.D]f64 = @splat(0);
+    for (0..kvq.D) |i| metric[i * kvq.D + i] = 1;
+    try kvq.fitTable(&kt, @ptrCast(&kref), rows, &metric, 4.0, false);
+    try kvq.fitTable(&vt, @ptrCast(&vref), rows, &metric, 4.0, true);
+    const nwk = kvq.packWords(&kt);
+    const nwv = kvq.packWords(&vt);
+
+    var kc: [rows * nwk_max]u32 = @splat(0);
+    var vc: [rows * v_stride]u32 = @splat(0);
+    var kinv: [kvq.D * kvq.D]i8 = undefined;
+    var v_inv: [kvq.D * kvq.D]i8 = undefined;
+    var kaux: [3 * kvq.D]f32 = undefined;
+    var vaux: [3 * kvq.D]f32 = undefined;
+    kvq.packTable(&kt, &kinv, &kaux);
+    kvq.packTable(&vt, &v_inv, &vaux);
+    var code: [kvq.D]i8 = undefined;
+    var gain: f32 = 1;
+    for (0..rows) |r| {
+        kvq.encodeRow(&kt, &kref[r], &code, null);
+        kvq.packRow(&kt, &code, 1, kc[r * nwk_max ..][0..nwk]);
+        kvq.encodeRow(&vt, &vref[r], &code, &gain);
+        kvq.packRow(&vt, &code, gain, vc[r * v_stride ..][0..v_stride]);
+    }
+    var tab: [2 * G * slot]u8 = @splat(0);
+    @memcpy(tab[0..kvq.D * kvq.D], std.mem.sliceAsBytes(&kinv));
+    @memcpy(tab[kvq.D * kvq.D ..][0 .. 3 * kvq.D * 4], std.mem.sliceAsBytes(&kaux));
+    @memcpy(tab[slot..][0 .. kvq.D * kvq.D], std.mem.sliceAsBytes(&v_inv));
+    @memcpy(tab[slot + kvq.D * kvq.D ..][0 .. 3 * kvq.D * 4], std.mem.sliceAsBytes(&vaux));
+
+    const q = try alloc.alloc(f32, n_head * kvq.D);
+    defer alloc.free(q);
+    for (q) |*v| v.* = rnd.floatNorm(f32);
+    var sink = [_]f32{0.2};
+
+    const d_q = try pool.allocDevice(q.len * 4, 64);
+    defer pool.freeDevice(d_q, q.len * 4);
+    const d_kc = try pool.allocDevice(kc.len * 4, 64);
+    defer pool.freeDevice(d_kc, kc.len * 4);
+    const d_vc = try pool.allocDevice(vc.len * 4, 64);
+    defer pool.freeDevice(d_vc, vc.len * 4);
+    const d_kinv = try pool.allocDevice(kinv.len, 64);
+    defer pool.freeDevice(d_kinv, kinv.len);
+    const d_kaux = try pool.allocDevice(@sizeOf(@TypeOf(kaux)), 64);
+    defer pool.freeDevice(d_kaux, @sizeOf(@TypeOf(kaux)));
+    const d_vinv = try pool.allocDevice(v_inv.len, 64);
+    defer pool.freeDevice(d_vinv, v_inv.len);
+    const d_vaux = try pool.allocDevice(@sizeOf(@TypeOf(vaux)), 64);
+    defer pool.freeDevice(d_vaux, @sizeOf(@TypeOf(vaux)));
+    const d_tab = try pool.allocDevice(tab.len, 64);
+    defer pool.freeDevice(d_tab, tab.len);
+    const d_sink = try pool.allocDevice(sink.len * 4, 64);
+    defer pool.freeDevice(d_sink, sink.len * 4);
+    const d_pm = try pool.allocDevice(n_parts * 4, 64);
+    defer pool.freeDevice(d_pm, n_parts * 4);
+    const d_pl = try pool.allocDevice(n_parts * 4, 64);
+    defer pool.freeDevice(d_pl, n_parts * 4);
+    const d_po = try pool.allocDevice(n_parts * kvq.D * 4, 64);
+    defer pool.freeDevice(d_po, n_parts * kvq.D * 4);
+    const d_out = try pool.allocDevice(kvq.D * 4, 64);
+    defer pool.freeDevice(d_out, kvq.D * 4);
+    const d_fused = try pool.allocDevice(kvq.D * 4, 64);
+    defer pool.freeDevice(d_fused, kvq.D * 4);
+
+    try drv.copySync(d_q, q.ptr, q.len * 4);
+    try drv.copySync(d_kc, &kc, kc.len * 4);
+    try drv.copySync(d_vc, &vc, vc.len * 4);
+    try drv.copySync(d_kinv, &kinv, kinv.len);
+    try drv.copySync(d_kaux, &kaux, @sizeOf(@TypeOf(kaux)));
+    try drv.copySync(d_vinv, &v_inv, v_inv.len);
+    try drv.copySync(d_vaux, &vaux, @sizeOf(@TypeOf(vaux)));
+    try drv.copySync(d_tab, &tab, tab.len);
+    try drv.copySync(d_sink, &sink, sink.len * 4);
+
+    const kp = try drv.createKernel(drv.mod_light.?, "kvq_fast_part_sg16");
+    defer drv.destroyKernel(kp);
+    for (0..n_parts) |part| {
+        try drv.setArg(kp, 0, d_q);
+        try drv.setArg(kp, 1, d_kc);
+        try drv.setArg(kp, 2, d_vc);
+        try drv.setArg(kp, 3, d_kinv);
+        try drv.setArg(kp, 4, d_kaux);
+        try drv.setArg(kp, 5, d_vinv);
+        try drv.setArg(kp, 6, d_vaux);
+        try drv.setArg(kp, 7, d_pm);
+        try drv.setArg(kp, 8, d_pl);
+        try drv.setArg(kp, 9, d_po);
+        try drv.setArg(kp, 10, @as(i32, @intCast(part)));
+        try drv.setArg(kp, 11, @as(i32, @intCast(n_parts)));
+        try drv.setArg(kp, 12, @as(i32, @intCast(part * part_rows)));
+        try drv.setArg(kp, 13, @as(i32, @intCast(part_rows)));
+        try drv.setArg(kp, 14, @as(i32, @intCast(G)));
+        try drv.setArg(kp, 15, @as(i32, @intCast(n_rep)));
+        try drv.setArg(kp, 16, @as(i32, @intCast(nwk)));
+        try drv.setArg(kp, 17, @as(i32, @intCast(nwv)));
+        try drv.setArg(kp, 18, @as(i32, 1));
+        try drv.setArg(kp, 19, scale);
+        try drv.launch(drv.imm_compute, kp, 1, 1, 1, 16, 1, 1);
+        try drv.appendBarrier(drv.imm_compute);
+    }
+    try drv.syncImm();
+
+    const km = try drv.createKernel(drv.mod_light.?, "kvq_lse_merge_sg16");
+    defer drv.destroyKernel(km);
+    try drv.setArg(km, 0, d_pm);
+    try drv.setArg(km, 1, d_pl);
+    try drv.setArg(km, 2, d_po);
+    try drv.setArg(km, 3, d_q);
+    try drv.setArg(km, 4, @as(usize, 0));
+    try drv.setArg(km, 5, d_sink);
+    try drv.setArg(km, 6, d_out);
+    try drv.setArg(km, 7, @as(i32, @intCast(n_parts)));
+    try drv.setArg(km, 8, @as(i32, @intCast(n_head)));
+    try drv.setArg(km, 9, @as(i32, @intCast(n_rep)));
+    try drv.setArg(km, 10, @as(i32, @intCast(G)));
+    try drv.setArg(km, 11, @as(i32, 0));
+    try drv.setArg(km, 12, scale);
+    try drv.launch(drv.imm_compute, km, 1, 1, 1, 128, 1, 1);
+    try drv.appendBarrier(drv.imm_compute);
+    try drv.syncImm();
+
+    const kf = try drv.createKernel(drv.mod_light.?, "kvq_attn_fused_sg16");
+    defer drv.destroyKernel(kf);
+    try drv.setArg(kf, 0, d_q);
+    try drv.setArg(kf, 1, d_kc);
+    try drv.setArg(kf, 2, d_vc);
+    try drv.setArg(kf, 3, d_tab);
+    try drv.setArg(kf, 4, @as(usize, 0));
+    try drv.setArg(kf, 5, @as(usize, 0));
+    try drv.setArg(kf, 6, d_sink);
+    try drv.setArg(kf, 7, d_fused);
+    try drv.setArg(kf, 8, @as(i32, 1));
+    try drv.setArg(kf, 9, @as(i32, @intCast(n_head)));
+    try drv.setArg(kf, 10, @as(i32, @intCast(G)));
+    try drv.setArg(kf, 11, @as(i32, @intCast(n_rep)));
+    try drv.setArg(kf, 12, @as(i32, 1));
+    try drv.setArg(kf, 13, @as(i32, @intCast(rows)));
+    try drv.setArg(kf, 14, @as(i32, @intCast(rows)));
+    try drv.setArg(kf, 15, @as(i32, 0));
+    try drv.setArg(kf, 16, @as(i32, @intCast(nwk)));
+    try drv.setArg(kf, 17, @as(i32, @intCast(nwv)));
+    try drv.setArg(kf, 18, @as(i32, 1));
+    try drv.setArg(kf, 19, @as(i32, @intCast(rows * G * nwk_max)));
+    try drv.setArg(kf, 20, @as(i32, @intCast(rows * G * v_stride)));
+    try drv.setArg(kf, 21, @as(i32, @intCast(2 * G * slot)));
+    try drv.setArg(kf, 22, scale);
+    try drv.launch(drv.imm_compute, kf, 1, 1, 1, 128, 1, 1);
+    try drv.appendBarrier(drv.imm_compute);
+    try drv.syncImm();
+
+    const got = try alloc.alloc(f32, kvq.D);
+    defer alloc.free(got);
+    const ref = try alloc.alloc(f32, kvq.D);
+    defer alloc.free(ref);
+    try drv.copySync(got.ptr, d_out, kvq.D * 4);
+    try drv.copySync(ref.ptr, d_fused, kvq.D * 4);
+    var md: f32 = 0;
+    for (got, ref) |a, b| md = @max(md, @abs(a - b));
+    std.debug.print("  [KVQ fast+merge vs fused] max_diff={e:.3}\n", .{md});
+    try std.testing.expect(md < 2e-5);
+}
+
+test "KVQ fast path 500K-row kernel microbenchmark (8 KV heads)" {
+    var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer _ = safe.deinit();
+    const alloc = safe.allocator();
+    var drv = try openTestGpu();
+    defer drv.deinit();
+    try drv.loadEmbeddedModules();
+    var pool = mp.MemPool.init(&drv);
+    defer pool.deinit();
+    var threaded: std.Io.Threaded = .init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const G: usize = 8;
+    const total_rows: usize = 500_000;
+    const chunk: usize = 8192;
+    const n_chunks: usize = (total_rows + chunk - 1) / chunk;
+    const nwk: usize = 8;
+    const nwv: usize = 4;
+    const v_stride: usize = nwv + 1;
+    const slot = kvq.table_slot_bytes;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(kvq.D)));
+
+    const kc = try alloc.alloc(u32, total_rows * G * nwk);
+    defer alloc.free(kc);
+    const vc = try alloc.alloc(u32, total_rows * G * v_stride);
+    defer alloc.free(vc);
+    const kpat = try alloc.alloc(u32, chunk * G * nwk);
+    defer alloc.free(kpat);
+    const vpat = try alloc.alloc(u32, chunk * G * v_stride);
+    defer alloc.free(vpat);
+    for (kpat, 0..) |*v, i| v.* = @truncate((i *% 2654435761) >> 7);
+    for (vpat, 0..) |*v, i| v.* = @truncate((i *% 2246822519) >> 9);
+    var off: usize = 0;
+    while (off < kc.len) : (off += kpat.len) {
+        const n = @min(kpat.len, kc.len - off);
+        @memcpy(kc[off..][0..n], kpat[0..n]);
+    }
+    off = 0;
+    while (off < vc.len) : (off += vpat.len) {
+        const n = @min(vpat.len, vc.len - off);
+        @memcpy(vc[off..][0..n], vpat[0..n]);
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x9999);
+    const rnd = prng.random();
+    var x: [kvq.D]f32 = undefined;
+    var xrows: [64 * kvq.D]f32 = undefined;
+    for (0..64) |r| {
+        for (0..kvq.D) |i| x[i] = rnd.floatNorm(f32) * (if (i < 8) @as(f32, 2) else 0.5);
+        @memcpy(xrows[r * kvq.D ..][0..kvq.D], &x);
+    }
+    var kt: kvq.Table = .{};
+    var vt: kvq.Table = .{ .is_v = true };
+    var metric: [kvq.D * kvq.D]f64 = @splat(0);
+    for (0..kvq.D) |i| metric[i * kvq.D + i] = 1;
+    try kvq.fitTable(&kt, &xrows, 64, &metric, 2.0, false);
+    try kvq.fitTable(&vt, &xrows, 64, &metric, 1.0, true);
+    var kinv: [kvq.D * kvq.D]i8 = undefined;
+    var v_inv: [kvq.D * kvq.D]i8 = undefined;
+    var kaux: [3 * kvq.D]f32 = undefined;
+    var vaux: [3 * kvq.D]f32 = undefined;
+    kvq.packTable(&kt, &kinv, &kaux);
+    kvq.packTable(&vt, &v_inv, &vaux);
+    var tab: [2 * G * slot]u8 = @splat(0);
+    for (0..G) |g| {
+        @memcpy(tab[(2 * g) * slot ..][0 .. kvq.D * kvq.D], std.mem.sliceAsBytes(&kinv));
+        @memcpy(tab[(2 * g) * slot + kvq.D * kvq.D ..][0 .. 3 * kvq.D * 4], std.mem.sliceAsBytes(&kaux));
+        @memcpy(tab[(2 * g + 1) * slot ..][0 .. kvq.D * kvq.D], std.mem.sliceAsBytes(&v_inv));
+        @memcpy(tab[(2 * g + 1) * slot + kvq.D * kvq.D ..][0 .. 3 * kvq.D * 4], std.mem.sliceAsBytes(&vaux));
+    }
+
+    const q = try alloc.alloc(f32, G * kvq.D);
+    defer alloc.free(q);
+    for (q) |*v| v.* = rnd.floatNorm(f32);
+    const sink = try alloc.alloc(f32, G);
+    defer alloc.free(sink);
+    for (sink) |*v| v.* = 0.1;
+
+    const d_kc = try pool.allocDevice(kc.len * 4, 64);
+    defer pool.freeDevice(d_kc, kc.len * 4);
+    const d_vc = try pool.allocDevice(vc.len * 4, 64);
+    defer pool.freeDevice(d_vc, vc.len * 4);
+    const d_tab = try pool.allocDevice(tab.len, 64);
+    defer pool.freeDevice(d_tab, tab.len);
+    const d_kinv = try pool.allocDevice(kinv.len, 64);
+    defer pool.freeDevice(d_kinv, kinv.len);
+    const d_kaux = try pool.allocDevice(@sizeOf(@TypeOf(kaux)), 64);
+    defer pool.freeDevice(d_kaux, @sizeOf(@TypeOf(kaux)));
+    const d_vinv = try pool.allocDevice(v_inv.len, 64);
+    defer pool.freeDevice(d_vinv, v_inv.len);
+    const d_vaux = try pool.allocDevice(@sizeOf(@TypeOf(vaux)), 64);
+    defer pool.freeDevice(d_vaux, @sizeOf(@TypeOf(vaux)));
+    const d_q = try pool.allocDevice(q.len * 4, 64);
+    defer pool.freeDevice(d_q, q.len * 4);
+    const d_sink = try pool.allocDevice(sink.len * 4, 64);
+    defer pool.freeDevice(d_sink, sink.len * 4);
+    const d_pm = try pool.allocDevice(G * n_chunks * 4, 64);
+    defer pool.freeDevice(d_pm, G * n_chunks * 4);
+    const d_pl = try pool.allocDevice(G * n_chunks * 4, 64);
+    defer pool.freeDevice(d_pl, G * n_chunks * 4);
+    const d_po = try pool.allocDevice(G * n_chunks * kvq.D * 4, 64);
+    defer pool.freeDevice(d_po, G * n_chunks * kvq.D * 4);
+    const d_out = try pool.allocDevice(G * kvq.D * 4, 64);
+    defer pool.freeDevice(d_out, G * kvq.D * 4);
+
+    try drv.copySync(d_kc, kc.ptr, kc.len * 4);
+    try drv.copySync(d_vc, vc.ptr, vc.len * 4);
+    try drv.copySync(d_tab, &tab, tab.len);
+    try drv.copySync(d_kinv, &kinv, kinv.len);
+    try drv.copySync(d_kaux, &kaux, @sizeOf(@TypeOf(kaux)));
+    try drv.copySync(d_vinv, &v_inv, v_inv.len);
+    try drv.copySync(d_vaux, &vaux, @sizeOf(@TypeOf(vaux)));
+    try drv.copySync(d_q, q.ptr, q.len * 4);
+    try drv.copySync(d_sink, sink.ptr, sink.len * 4);
+
+    const kp = try drv.createKernel(drv.mod_light.?, "kvq_fast_part_sg16");
+    defer drv.destroyKernel(kp);
+    const km = try drv.createKernel(drv.mod_light.?, "kvq_lse_merge_sg16");
+    defer drv.destroyKernel(km);
+
+    var best_ns: u64 = std.math.maxInt(u64);
+    for (0..3) |rep| {
+        const t0 = std.Io.Clock.awake.now(io);
+        for (0..n_chunks) |c| {
+            const r0 = c * chunk;
+            const nr = @min(chunk, total_rows - r0);
+            try drv.setArg(kp, 0, d_q);
+            try drv.setArg(kp, 1, d_kc);
+            try drv.setArg(kp, 2, d_vc);
+            try drv.setArg(kp, 3, d_kinv);
+            try drv.setArg(kp, 4, d_kaux);
+            try drv.setArg(kp, 5, d_vinv);
+            try drv.setArg(kp, 6, d_vaux);
+            try drv.setArg(kp, 7, d_pm);
+            try drv.setArg(kp, 8, d_pl);
+            try drv.setArg(kp, 9, d_po);
+            try drv.setArg(kp, 10, @as(i32, @intCast(c)));
+            try drv.setArg(kp, 11, @as(i32, @intCast(n_chunks)));
+            try drv.setArg(kp, 12, @as(i32, @intCast(r0)));
+            try drv.setArg(kp, 13, @as(i32, @intCast(nr)));
+            try drv.setArg(kp, 14, @as(i32, @intCast(G)));
+            try drv.setArg(kp, 15, @as(i32, 1));
+            try drv.setArg(kp, 16, @as(i32, @intCast(nwk)));
+            try drv.setArg(kp, 17, @as(i32, @intCast(nwv)));
+            try drv.setArg(kp, 18, @as(i32, 0));
+            try drv.setArg(kp, 19, scale);
+            try drv.launch(drv.imm_compute, kp, @intCast(G), 1, 1, 16, 1, 1);
+        }
+        try drv.setArg(km, 0, d_pm);
+        try drv.setArg(km, 1, d_pl);
+        try drv.setArg(km, 2, d_po);
+        try drv.setArg(km, 3, d_q);
+        try drv.setArg(km, 4, @as(usize, 0));
+        try drv.setArg(km, 5, d_sink);
+        try drv.setArg(km, 6, d_out);
+        try drv.setArg(km, 7, @as(i32, @intCast(n_chunks)));
+        try drv.setArg(km, 8, @as(i32, @intCast(G)));
+        try drv.setArg(km, 9, @as(i32, 1));
+        try drv.setArg(km, 10, @as(i32, @intCast(G)));
+        try drv.setArg(km, 11, @as(i32, 0));
+        try drv.setArg(km, 12, scale);
+        try drv.launch(drv.imm_compute, km, @intCast(G), 1, 1, 128, 1, 1);
+        try drv.syncImm();
+        const ns: u64 = @intCast(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
+        best_ns = @min(best_ns, ns);
+        std.debug.print("  [KVQ fast 500K] rep={d} {d:.3} ms (one Global visit), {d:.3} ms for 8 visits\n", .{
+            rep,
+            @as(f64, @floatFromInt(ns)) / 1e6,
+            @as(f64, @floatFromInt(ns)) * 8.0 / 1e6,
+        });
+    }
+    try std.testing.expect(best_ns > 0);
+}

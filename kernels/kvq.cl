@@ -353,3 +353,214 @@ SG16 kernel void kvq_attn_fused_sg16(
 
     out[((long)p * n_head + h) * KVQ_D + tid] = z_g > 0.0f ? o_g / z_g : 0.0f;
 }
+
+// Zero-barrier fast coarse path.
+//
+// One workgroup = one SG16 subgroup (16 threads). Each lane owns a distinct
+// set of token rows in the K pass (r = lane + 16*k), so the 128-component
+// dot product is lane-private and needs no reduction or SLM barrier. The
+// logits go to SLM once; after one barrier the lanes compute the partition
+// max/sum with sub_group_reduce (free), then the V pass walks the rows with
+// every lane owning 8 V components (lane*8..lane*8+7) and accumulating only
+// 8 floats. F_V^-1 is applied once per partition, in dimension space, so the
+// merge kernel only merges (m, l, o) partials.
+#define KVQ_PART_ROWS 8192
+
+SG16 kernel void kvq_fast_part_sg16(
+    global const float* q,       // [n_pos][n_head][D]
+    global const uint* kc,      // [C][G][nwk] for this page
+    global const uint* vc,      // [C][G][nwv + v_gain]
+    global const char* k_inv,   // [D*D] [dim][packed]
+    global const float* k_aux,  // [3D]: step, mu, bits
+    global const char* v_inv,   // [D*D] [packed][dim]
+    global const float* v_aux,  // [3D]: step, mu, bits
+    global float* part_m,      // [ph][n_parts]
+    global float* part_l,      // [ph][n_parts]
+    global float* part_o,      // [ph][n_parts][D]
+    int part, int n_parts, int row_start, int n_rows,
+    int G, int n_rep, int nwk, int nwv, int v_gain, float scale)
+{
+    const int lane = (int)get_local_id(0); // 0..15
+
+    local float s_qcode[KVQ_D];
+    local float s_qmu;
+    local float s_logits[KVQ_PART_ROWS];
+    local float s_ocode[KVQ_D];
+    local float s_vstep[KVQ_D];
+    local int   s_kw[KVQ_D];
+    local int   s_ksh[KVQ_D];
+    local int   s_kb[KVQ_D];
+    local int   s_vw[KVQ_D];
+    local int   s_vsh[KVQ_D];
+    local int   s_vb[KVQ_D];
+
+    const int ph = (int)get_group_id(0);
+    const int g = ph; // one workgroup per kv head
+    (void)n_rep;
+    const int h = g;
+
+    // Setup (once per partition): q_code, q.mu and the packed field tables.
+    for (int j = 0; j < KVQ_D / 16; ++j) {
+        const int c = lane + 16 * j;
+        float acc = 0.0f;
+        for (int i = 0; i < KVQ_D; ++i) acc += (float)k_inv[i * KVQ_D + c] * q[h * KVQ_D + i];
+        s_qcode[c] = acc * (k_aux[2 * KVQ_D + c] > 0.0f ? k_aux[c] : 0.0f);
+        s_vstep[c] = v_aux[2 * KVQ_D + c] > 0.0f ? v_aux[c] : 0.0f;
+    }
+    if (lane == 0) {
+        float sm = 0.0f;
+        for (int i = 0; i < KVQ_D; ++i) sm += q[h * KVQ_D + i] * k_aux[KVQ_D + i];
+        s_qmu = sm;
+        int ko = 0, vo = 0;
+        for (int c = 0; c < KVQ_D; ++c) {
+            const int kb = (int)k_aux[2 * KVQ_D + c];
+            const int vb = (int)v_aux[2 * KVQ_D + c];
+            s_kw[c] = ko / 32; s_ksh[c] = ko % 32; s_kb[c] = kb;
+            s_vw[c] = vo / 32; s_vsh[c] = vo % 32; s_vb[c] = vb;
+            ko += kb;
+            vo += vb;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // K pass: lane-private rows, no reductions, no barriers.
+    for (int k = 0; k * 16 + lane < n_rows; ++k) {
+        const int r = row_start + k * 16 + lane;
+        const long base = ((long)r * G + g) * nwk;
+        float acc = 0.0f;
+#pragma unroll 1
+        for (int c = 0; c < KVQ_D; ++c) {
+            const int b = s_kb[c];
+            if (b == 0) continue;
+            const uint u = kvq_field(kc + base, nwk, s_kw[c], s_ksh[c], b);
+            acc += ((float)u - (float)(1u << (b - 1)) + 0.5f) * s_qcode[c];
+        }
+        s_logits[r - row_start] = (acc + s_qmu) * scale;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Partition max and sum: subgroup reductions only (no SLM).
+    float mx = -INFINITY;
+    for (int r = lane; r < n_rows; r += 16) mx = fmax(mx, s_logits[r]);
+    mx = sub_group_reduce_max(mx);
+    float sum = 0.0f;
+    for (int r = lane; r < n_rows; r += 16) sum += exp(s_logits[r] - mx);
+    sum = sub_group_reduce_add(sum);
+
+    // V pass: every lane owns 8 components; 8 floats of accumulator.
+    float vacc[8];
+    for (int j = 0; j < 8; ++j) vacc[j] = 0.0f;
+    for (int rr = 0; rr < n_rows; ++rr) {
+        const int r = row_start + rr;
+        const float p = exp(s_logits[rr] - mx);
+        const long base = ((long)r * G + g) * (nwv + v_gain);
+        const float gain = v_gain ? (float)as_half((ushort)(vc[base + nwv] & 0xffff)) : 1.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int c = lane * 8 + j;
+            const int b = s_vb[c];
+            if (b == 0) continue;
+            const uint u = kvq_field(vc + base, nwv, s_vw[c], s_vsh[c], b);
+            vacc[j] += p * ((float)u - (float)(1u << (b - 1)) + 0.5f) * gain;
+        }
+    }
+    for (int j = 0; j < 8; ++j) s_ocode[lane * 8 + j] = vacc[j];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // F_V^-1 once per partition, in dimension space.
+    const int pi = ph * n_parts + part;
+    if (lane == 0) {
+        part_m[pi] = sum > 0.0f ? mx : -INFINITY;
+        part_l[pi] = sum;
+    }
+    for (int j = 0; j < 8; ++j) {
+        const int d = lane * 8 + j;
+        float acc = v_aux[KVQ_D + d] * sum;
+#pragma unroll 1
+        for (int c = 0; c < KVQ_D; ++c) acc += s_ocode[c] * s_vstep[c] * (float)v_inv[c * KVQ_D + d];
+        part_o[(long)pi * KVQ_D + d] = sum > 0.0f ? acc : 0.0f;
+    }
+}
+
+// Merge the fast-path partials (and optionally the exact Q8_0 tail) and fold
+// the virtual sink once. Grid: (n_pos*n_head), 128 threads, thread = dim.
+SG16 kernel void kvq_lse_merge_sg16(
+    global const float* part_m, // [ph][n_parts]
+    global const float* part_l,
+    global const float* part_o, // [ph][n_parts][D]
+    global const float* q,      // [n_pos][n_head][D]
+    global const uchar* tail,   // [n_tail][G][2][136], may be null
+    global const float* sink,   // [n_head]
+    global float* out,          // [n_pos][n_head][D]
+    int n_parts, int n_head, int n_rep, int G, int n_tail, float scale)
+{
+    const int ph = (int)get_group_id(0);
+    const int h  = ph % n_head;
+    const int g  = h / n_rep;
+    const int d  = (int)get_local_id(0);
+
+    local float sh[8];
+    float m_g = -INFINITY;
+    float z_g = 0.0f;
+    float o_g = 0.0f;
+    for (int p = 0; p < n_parts; ++p) {
+        const float m_p = part_m[ph * n_parts + p];
+        const float l_p = part_l[ph * n_parts + p];
+        if (l_p <= 0.0f) continue;
+        const float o_p = part_o[((long)ph * n_parts + p) * KVQ_D + d];
+        if (m_p > m_g) {
+            const float a = exp(m_g - m_p);
+            z_g = z_g * a + l_p;
+            o_g = o_g * a + o_p;
+            m_g = m_p;
+        } else {
+            const float b = exp(m_p - m_g);
+            z_g += b * l_p;
+            o_g += b * o_p;
+        }
+    }
+
+    if (tail != 0 && n_tail > 0) {
+        const int b = d >> 5;
+        const int sub = d & 31;
+        const float qv = q[ph * KVQ_D + d];
+        float m_t = -INFINITY, z_t = 0.0f, o_t = 0.0f;
+        for (int r = 0; r < n_tail; ++r) {
+            const long base = ((long)r * G + g) * 272;
+            const ushort kd_bits = *((global const ushort*)(tail + base + b * 34));
+            const char kq = (char)tail[base + b * 34 + 2 + sub];
+            const float k = (float)kq * (float)as_half(kd_bits);
+            const float s = wg_sum16(qv * k, sh) * scale;
+            if (s > m_t) {
+                const float a = exp(m_t - s);
+                z_t *= a;
+                o_t *= a;
+                m_t = s;
+            }
+            const float pw = exp(s - m_t);
+            z_t += pw;
+            const ushort vd_bits = *((global const ushort*)(tail + base + 136 + b * 34));
+            const char vq = (char)tail[base + 136 + b * 34 + 2 + sub];
+            o_t += pw * (float)vq * (float)as_half(vd_bits);
+        }
+        if (z_t > 0.0f) {
+            if (m_t > m_g) {
+                const float a = exp(m_g - m_t);
+                z_g = z_g * a + z_t;
+                o_g = o_g * a + o_t;
+                m_g = m_t;
+            } else {
+                const float bb = exp(m_t - m_g);
+                z_g += bb * z_t;
+                o_g += bb * o_t;
+            }
+        }
+    }
+
+    if (z_g > 0.0f) {
+        const float lse = m_g + log(z_g);
+        out[ph * KVQ_D + d] = (o_g / z_g) / (1.0f + exp(-(lse - sink[h])));
+    } else {
+        out[ph * KVQ_D + d] = 0.0f;
+    }
+}
