@@ -3894,3 +3894,5 @@ SG16 kernel void steer_l17_coda_sg16(
     int c = gid - ti * INK_D;
     cur[gid] += sc * dir[c];
 }
+
+#include "kvq.cl"

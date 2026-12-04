@@ -568,23 +568,26 @@ pub fn unpackRow(t: *const Table, words: []const u32, code: *[D]i8, gain: ?*f32)
 pub fn packTable(t: *const Table, inv_i8: *[D * D]i8, aux: *[3 * D]f32) void {
     var perm: [D]u8 = undefined;
     packPerm(t, &perm);
-    for (0..D) |pc| {
-        const c = perm[pc];
+    // `c` is the packed position and `pc` the codec component, exactly as in
+    // the JetBrains packer: the inverse table and the step/bits aux are
+    // indexed by packed position, only mu stays in dimension order.
+    for (0..D) |c| {
+        const pc = perm[c];
         var m: f32 = 0;
-        if (t.bits[c] != 0) {
-            for (0..D) |i| m = @max(m, @abs(t.inv[c * D + i]));
+        if (t.bits[pc] != 0) {
+            for (0..D) |i| m = @max(m, @abs(t.inv[pc * D + i]));
         }
         const s = m / 127;
         for (0..D) |i| {
-            const q: i8 = if (s > 0) @intFromFloat(std.math.clamp(@round(t.inv[c * D + i] / s), -127, 127)) else 0;
+            const q: i8 = if (s > 0) @intFromFloat(std.math.clamp(@round(t.inv[pc * D + i] / s), -127, 127)) else 0;
             if (t.is_v) {
                 inv_i8[c * D + i] = q;
             } else {
                 inv_i8[i * D + c] = q;
             }
         }
-        aux[c] = if (t.bits[c] != 0) t.step[c] * s else 0;
-        aux[2 * D + c] = @floatFromInt(t.bits[c]);
+        aux[c] = if (t.bits[pc] != 0) t.step[pc] * s else 0;
+        aux[2 * D + c] = @floatFromInt(t.bits[pc]);
     }
     for (0..D) |i| aux[D + i] = t.mu[i];
 }
@@ -711,16 +714,34 @@ test "packed rows round-trip" {
 test "packed table preserves the inverse up to int8 scale" {
     var t: Table = .{};
     for (0..D) |i| {
-        t.bits[i] = 2;
+        t.bits[i] = @intCast((i * 3) % 5);
         t.mu[i] = @as(f32, @floatFromInt(i)) * 0.01;
         for (0..D) |j| t.inv[i * D + j] = if (i == j) 1.0 else 0.001 * @as(f32, @floatFromInt((i + j) % 7));
     }
+    for (0..D) |i| t.step[i] = 0.25 + @as(f32, @floatFromInt(i % 3));
+    var perm: [D]u8 = undefined;
+    packPerm(&t, &perm);
     var inv8: [D * D]i8 = undefined;
     var aux: [3 * D]f32 = undefined;
     packTable(&t, &inv8, &aux);
-    // Diagonal entries are the largest in each row, so each row's scale keeps them near 127.
-    for (0..D) |i| try testing.expect(@abs(inv8[i * D + i]) > 100);
-    for (0..D) |i| try testing.expectEqual(@as(f32, 2), aux[2 * D + i]);
+    for (0..D) |c| {
+        const pc = perm[c];
+        if (t.bits[pc] == 0) {
+            // A zero-bit component is represented by mu; its inverse row is unused.
+            try testing.expectEqual(@as(f32, 0), aux[c]);
+            try testing.expectEqual(@as(f32, 0), aux[2 * D + c]);
+            continue;
+        }
+        var m: f32 = 0;
+        for (0..D) |i| m = @max(m, @abs(t.inv[pc * D + i]));
+        const s = m / 127;
+        for (0..D) |i| {
+            try testing.expectApproxEqAbs(t.inv[pc * D + i], @as(f32, @floatFromInt(inv8[i * D + c])) * s, 0.51 * s);
+        }
+        try testing.expectApproxEqAbs(t.step[pc] * s, aux[c], 1e-6);
+        try testing.expectEqual(@as(f32, @floatFromInt(t.bits[pc])), aux[2 * D + c]);
+    }
+    for (0..D) |i| try testing.expectEqual(t.mu[i], aux[D + i]);
 }
 
 // ---------------------------------------------------------------------------

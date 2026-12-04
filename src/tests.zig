@@ -12,6 +12,7 @@ const ze = @import("ze_driver.zig");
 const mp = @import("mem_pool.zig");
 const mdl = @import("model.zig");
 const cpu_pool = @import("cpu_pool.zig");
+const kvq = @import("kvq.zig");
 const tok = @import("tokenizer.zig");
 const chat = @import("chat.zig");
 const WarmStartCache = @import("server.zig").WarmStartCache;
@@ -2442,4 +2443,343 @@ test "Phase 2 SWA batched GQA + transposed rel_pad [1025, 16] matches M=1 == M=8
     for (0..got1.len) |i| md = @max(md, @abs(got1[i] - got8[i]));
     std.debug.print("  [Phase 2 SWA batched GQA M=1 vs M=8] max_diff={e:.3}\n", .{md});
     try std.testing.expectEqual(@as(f32, 0.0), md);
+}
+
+
+fn kvqPackedAttend(
+    q: []const f32,
+    n_pos: usize,
+    n_head: usize,
+    n_kv: usize,
+    rep: usize,
+    kt: *const kvq.Table,
+    vt: *const kvq.Table,
+    k_inv: []const i8,
+    k_aux: []const f32,
+    v_inv: []const i8,
+    v_aux: []const f32,
+    k_words: []const u32,
+    v_words: []const u32,
+    n_rows: usize,
+    sink: []const f32,
+    scale: f32,
+    v_gain: bool,
+    out: []f32,
+) !void {
+    const D = kvq.D;
+    const nwk = kvq.packWords(kt);
+    const nwv = kvq.packWords(vt);
+    const v_stride = nwv + @intFromBool(v_gain);
+    var off: usize = 0;
+    var koffs: [D]usize = undefined;
+    for (0..D) |pc| {
+        koffs[pc] = off;
+        off += @as(usize, @intFromFloat(k_aux[2 * D + pc]));
+    }
+    off = 0;
+    var voffs: [D]usize = undefined;
+    for (0..D) |pc| {
+        voffs[pc] = off;
+        off += @as(usize, @intFromFloat(v_aux[2 * D + pc]));
+    }
+    var qcode: [D]f32 = undefined;
+    var y: [D]f32 = undefined;
+    for (0..n_pos) |p| {
+      for (0..n_head) |h| {
+        const g = h / rep;
+        const qv = q[(p * n_head + h) * D ..][0..D];
+        var qmu: f32 = 0;
+        for (0..D) |i| qmu += qv[i] * k_aux[D + i];
+        for (0..D) |pc| {
+            var s: f32 = 0;
+            for (0..D) |i| s += @as(f32, @floatFromInt(k_inv[i * D + pc])) * qv[i];
+            qcode[pc] = s * k_aux[pc];
+        }
+        var m = sink[h];
+        var z: f32 = 1;
+        var o: [D]f32 = @splat(0);
+        for (0..n_rows) |r| {
+            const base = r * n_kv + g;
+            var dot: f32 = 0;
+            for (0..D) |pc| {
+                const b: usize = @intFromFloat(k_aux[2 * D + pc]);
+                if (b == 0) continue;
+                const w = koffs[pc] / 32;
+                const sh: u5 = @intCast(koffs[pc] % 32);
+                var u = k_words[base * nwk + w] >> sh;
+                if (sh + b > 32) u |= k_words[base * nwk + w + 1] << @as(u5, @intCast(32 - @as(u32, sh)));
+                u &= (@as(u32, 1) << @intCast(b)) - 1;
+                const code = @as(f32, @floatFromInt(u)) - @as(f32, @floatFromInt(@as(u32, 1) << @intCast(b - 1))) + 0.5;
+                dot += code * qcode[pc];
+            }
+            const sv = (dot + qmu) * scale;
+            if (sv > m) {
+                const a = @exp(m - sv);
+                z *= a;
+                for (0..D) |c| o[c] *= a;
+                m = sv;
+            }
+            const pw = @exp(sv - m);
+            z += pw;
+            const gain: f32 = if (v_gain) @floatCast(@as(f16, @bitCast(@as(u16, @truncate(v_words[base * v_stride + nwv]))))) else 1;
+            for (0..D) |pc| {
+                const b: usize = @intFromFloat(v_aux[2 * D + pc]);
+                if (b == 0) continue;
+                const w = voffs[pc] / 32;
+                const sh: u5 = @intCast(voffs[pc] % 32);
+                var u = v_words[base * v_stride + w] >> sh;
+                if (sh + b > 32) u |= v_words[base * v_stride + w + 1] << @as(u5, @intCast(32 - @as(u32, sh)));
+                u &= (@as(u32, 1) << @intCast(b)) - 1;
+                const code = @as(f32, @floatFromInt(u)) - @as(f32, @floatFromInt(@as(u32, 1) << @intCast(b - 1))) + 0.5;
+                o[pc] += pw * code * gain;
+            }
+        }
+        const row_mass = 1 - @exp(sink[h] - m) / z;
+        for (0..D) |pc| y[pc] = o[pc] / z * v_aux[pc];
+        for (0..D) |i| {
+            var a: f32 = v_aux[D + i] * row_mass;
+            for (0..D) |pc| a += y[pc] * @as(f32, @floatFromInt(v_inv[pc * D + i]));
+            out[(p * n_head + h) * D + i] = a;
+        }
+      }
+    }
+}
+
+test "KVQ coarse SG16 kernel matches the CPU code-space reference" {
+    var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer _ = safe.deinit();
+    const alloc = safe.allocator();
+    var drv = try openTestGpu();
+    defer drv.deinit();
+    try drv.loadEmbeddedModules();
+    var pool = mp.MemPool.init(&drv);
+    defer pool.deinit();
+
+    const n_rows: usize = 64;
+    const G: usize = 1;
+    const n_rep: usize = 1;
+    const n_head: usize = 1;
+    const n_pos: usize = 1;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(kvq.D)));
+
+    var prng = std.Random.DefaultPrng.init(0x5151);
+    const rnd = prng.random();
+    const xk = try alloc.alloc(f32, n_rows * kvq.D);
+    defer alloc.free(xk);
+    const xv = try alloc.alloc(f32, n_rows * kvq.D);
+    defer alloc.free(xv);
+    for (0..n_rows) |r| for (0..kvq.D) |i| {
+        xk[r * kvq.D + i] = rnd.floatNorm(f32) * (if (i < 8) @as(f32, 2.5) else 0.4);
+        xv[r * kvq.D + i] = rnd.floatNorm(f32);
+    };
+
+    var kt: kvq.Table = .{};
+    var vt: kvq.Table = .{ .is_v = true };
+    var metric: [kvq.D * kvq.D]f64 = @splat(0);
+    for (0..kvq.D) |i| metric[i * kvq.D + i] = 1;
+    try kvq.fitTable(&kt, xk, n_rows, &metric, 4.0, false);
+    try kvq.fitTable(&vt, xv, n_rows, &metric, 4.0, true);
+    const nwk = kvq.packWords(&kt);
+    const nwv = kvq.packWords(&vt);
+    const v_stride = nwv + 1;
+
+    const k_words = try alloc.alloc(u32, n_rows * nwk);
+    defer alloc.free(k_words);
+    const v_words = try alloc.alloc(u32, n_rows * v_stride);
+    defer alloc.free(v_words);
+    var kinv: [kvq.D * kvq.D]i8 = undefined;
+    var v_inv: [kvq.D * kvq.D]i8 = undefined;
+    var kaux: [3 * kvq.D]f32 = undefined;
+    var vaux: [3 * kvq.D]f32 = undefined;
+    kvq.packTable(&kt, &kinv, &kaux);
+    kvq.packTable(&vt, &v_inv, &vaux);
+    var code: [kvq.D]i8 = undefined;
+    var gain: f32 = 1;
+    for (0..n_rows) |r| {
+        kvq.encodeRow(&kt, xk[r * kvq.D ..][0..kvq.D], &code, null);
+        kvq.packRow(&kt, &code, 1, k_words[r * nwk ..][0..nwk]);
+        kvq.encodeRow(&vt, xv[r * kvq.D ..][0..kvq.D], &code, &gain);
+        kvq.packRow(&vt, &code, gain, v_words[r * v_stride ..][0..v_stride]);
+    }
+
+    const q = try alloc.alloc(f32, n_pos * n_head * kvq.D);
+    defer alloc.free(q);
+    for (q) |*v| v.* = rnd.floatNorm(f32);
+    var sink = [_]f32{0.2};
+    const ref = try alloc.alloc(f32, n_pos * n_head * kvq.D);
+    defer alloc.free(ref);
+    try kvq.attendReference(q, n_pos, n_head, 1, 1, &.{kt}, &.{vt}, k_words, v_words, n_rows, &sink, scale, ref);
+    const ref_packed = try alloc.alloc(f32, ref.len);
+    defer alloc.free(ref_packed);
+    try kvqPackedAttend(q, n_pos, n_head, 1, 1, &kt, &vt, &kinv, &kaux, &v_inv, &vaux, k_words, v_words, n_rows, &sink, scale, true, ref_packed);
+    var md_packed: f32 = 0;
+    for (ref, ref_packed) |a, b| md_packed = @max(md_packed, @abs(a - b));
+    std.debug.print("  [KVQ packed vs codec CPU] max_diff={e:.3}\n", .{md_packed});
+    try std.testing.expect(md_packed < 1e-2); // int8 table quantization
+
+    const d_q = try pool.allocDevice(q.len * 4, 64);
+    defer pool.freeDevice(d_q, q.len * 4);
+    const d_kc = try pool.allocDevice(k_words.len * 4, 64);
+    defer pool.freeDevice(d_kc, k_words.len * 4);
+    const d_vc = try pool.allocDevice(v_words.len * 4, 64);
+    defer pool.freeDevice(d_vc, v_words.len * 4);
+    const d_kinv = try pool.allocDevice(kinv.len, 64);
+    defer pool.freeDevice(d_kinv, kinv.len);
+    const d_kaux = try pool.allocDevice(@sizeOf(@TypeOf(kaux)), 64);
+    defer pool.freeDevice(d_kaux, @sizeOf(@TypeOf(kaux)));
+    const d_vinv = try pool.allocDevice(v_inv.len, 64);
+    defer pool.freeDevice(d_vinv, v_inv.len);
+    const d_vaux = try pool.allocDevice(@sizeOf(@TypeOf(vaux)), 64);
+    defer pool.freeDevice(d_vaux, @sizeOf(@TypeOf(vaux)));
+    const d_sink = try pool.allocDevice(sink.len * 4, 64);
+    defer pool.freeDevice(d_sink, sink.len * 4);
+    const d_out = try pool.allocDevice(ref.len * 4, 64);
+    defer pool.freeDevice(d_out, ref.len * 4);
+
+    try drv.copySync(d_q, q.ptr, q.len * 4);
+    try drv.copySync(d_kc, k_words.ptr, k_words.len * 4);
+    try drv.copySync(d_vc, v_words.ptr, v_words.len * 4);
+    try drv.copySync(d_kinv, &kinv, kinv.len);
+    try drv.copySync(d_kaux, &kaux, @sizeOf(@TypeOf(kaux)));
+    try drv.copySync(d_vinv, &v_inv, v_inv.len);
+    try drv.copySync(d_vaux, &vaux, @sizeOf(@TypeOf(vaux)));
+    try drv.copySync(d_sink, &sink, sink.len * 4);
+
+    const k = try drv.createKernel(drv.mod_light.?, "kvq_coarse_attn_sg16");
+    defer drv.destroyKernel(k);
+    try drv.setArg(k, 0, d_q);
+    try drv.setArg(k, 1, d_kc);
+    try drv.setArg(k, 2, d_vc);
+    try drv.setArg(k, 3, d_kinv);
+    try drv.setArg(k, 4, d_kaux);
+    try drv.setArg(k, 5, d_vinv);
+    try drv.setArg(k, 6, d_vaux);
+    try drv.setArg(k, 7, d_sink);
+    try drv.setArg(k, 8, d_out);
+    try drv.setArg(k, 9, @as(i32, @intCast(n_pos)));
+    try drv.setArg(k, 10, @as(i32, @intCast(n_head)));
+    try drv.setArg(k, 11, @as(i32, @intCast(G)));
+    try drv.setArg(k, 12, @as(i32, @intCast(n_rep)));
+    try drv.setArg(k, 13, @as(i32, @intCast(n_rows)));
+    try drv.setArg(k, 14, @as(i32, @intCast(nwk)));
+    try drv.setArg(k, 15, @as(i32, @intCast(nwv)));
+    try drv.setArg(k, 16, @as(i32, 1));
+    try drv.setArg(k, 17, scale);
+    try drv.launch(drv.imm_compute, k, @intCast(n_pos * n_head), 1, 1, 128, 1, 1);
+    try drv.appendBarrier(drv.imm_compute);
+    try drv.syncImm();
+
+    const got = try alloc.alloc(f32, ref.len);
+    defer alloc.free(got);
+    try drv.copySync(got.ptr, d_out, got.len * 4);
+    var md: f32 = 0;
+    for (got, ref_packed) |a, b| md = @max(md, @abs(a - b));
+    std.debug.print("  [KVQ coarse SG16 vs packed CPU] max_diff={e:.3}\n", .{md});
+    try std.testing.expect(md < 1e-5);
+}
+
+test "KVQ Q8_0 SG16 precise kernel matches direct attention" {
+    var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer _ = safe.deinit();
+    const alloc = safe.allocator();
+    var drv = try openTestGpu();
+    defer drv.deinit();
+    try drv.loadEmbeddedModules();
+    var pool = mp.MemPool.init(&drv);
+    defer pool.deinit();
+
+    const n_rows: usize = 64;
+    const G: usize = 1;
+    const n_rep: usize = 1;
+    const n_head: usize = 1;
+    const n_pos: usize = 1;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(kvq.D)));
+
+    var prng = std.Random.DefaultPrng.init(0x6161);
+    const rnd = prng.random();
+    const kv_host = try alloc.alloc(u8, n_rows * G * 272);
+    defer alloc.free(kv_host);
+    const kdec = try alloc.alloc(f32, n_rows * kvq.D);
+    defer alloc.free(kdec);
+    const vdec = try alloc.alloc(f32, n_rows * kvq.D);
+    defer alloc.free(vdec);
+    var x: [kvq.D]f32 = undefined;
+    var y: [kvq.D]f32 = undefined;
+    for (0..n_rows) |r| {
+        for (0..kvq.D) |i| x[i] = rnd.floatNorm(f32) * (if (i < 8) @as(f32, 2) else 0.5);
+        var krow: kvq.Q8Row = undefined;
+        kvq.quantQ8(&x, &krow);
+        kvq.dequantQ8(&krow, &y);
+        @memcpy(kdec[r * kvq.D ..][0..kvq.D], &y);
+        @memcpy(kv_host[(r * G) * 272 ..][0..136], std.mem.asBytes(&krow));
+        for (0..kvq.D) |i| x[i] = rnd.floatNorm(f32);
+        var vrow: kvq.Q8Row = undefined;
+        kvq.quantQ8(&x, &vrow);
+        kvq.dequantQ8(&vrow, &y);
+        @memcpy(vdec[r * kvq.D ..][0..kvq.D], &y);
+        @memcpy(kv_host[(r * G) * 272 + 136 ..][0..136], std.mem.asBytes(&vrow));
+    }
+
+    const q = try alloc.alloc(f32, n_pos * n_head * kvq.D);
+    defer alloc.free(q);
+    for (q) |*v| v.* = rnd.floatNorm(f32);
+    var sink = [_]f32{0.15};
+
+    const ref = try alloc.alloc(f32, n_pos * n_head * kvq.D);
+    defer alloc.free(ref);
+    var logits: [n_rows + 1]f32 = undefined;
+    for (0..n_pos) |p| {
+        const qv = q[p * kvq.D ..][0..kvq.D];
+        logits[n_rows] = sink[0];
+        for (0..n_rows) |r| {
+            var s: f32 = 0;
+            for (0..kvq.D) |i| s += qv[i] * kdec[r * kvq.D + i];
+            logits[r] = s * scale;
+        }
+        var mx = logits[0];
+        for (logits) |l| mx = @max(mx, l);
+        var z: f32 = 0;
+        for (logits) |l| z += @exp(l - mx);
+        for (0..kvq.D) |i| {
+            var acc: f32 = 0;
+            for (0..n_rows) |r| acc += @exp(logits[r] - mx) * vdec[r * kvq.D + i];
+            ref[p * kvq.D + i] = acc / z;
+        }
+    }
+
+    const d_q = try pool.allocDevice(q.len * 4, 64);
+    defer pool.freeDevice(d_q, q.len * 4);
+    const d_kv = try pool.allocDevice(kv_host.len, 64);
+    defer pool.freeDevice(d_kv, kv_host.len);
+    const d_sink = try pool.allocDevice(sink.len * 4, 64);
+    defer pool.freeDevice(d_sink, sink.len * 4);
+    const d_out = try pool.allocDevice(ref.len * 4, 64);
+    defer pool.freeDevice(d_out, ref.len * 4);
+    try drv.copySync(d_q, q.ptr, q.len * 4);
+    try drv.copySync(d_kv, kv_host.ptr, kv_host.len);
+    try drv.copySync(d_sink, &sink, sink.len * 4);
+
+    const k = try drv.createKernel(drv.mod_light.?, "kvq_q8_attn_sg16");
+    defer drv.destroyKernel(k);
+    try drv.setArg(k, 0, d_q);
+    try drv.setArg(k, 1, d_kv);
+    try drv.setArg(k, 2, d_sink);
+    try drv.setArg(k, 3, d_out);
+    try drv.setArg(k, 4, @as(i32, @intCast(n_pos)));
+    try drv.setArg(k, 5, @as(i32, @intCast(n_head)));
+    try drv.setArg(k, 6, @as(i32, @intCast(G)));
+    try drv.setArg(k, 7, @as(i32, @intCast(n_rep)));
+    try drv.setArg(k, 8, @as(i32, @intCast(n_rows)));
+    try drv.setArg(k, 9, scale);
+    try drv.launch(drv.imm_compute, k, @intCast(n_pos * n_head), 1, 1, 128, 1, 1);
+    try drv.appendBarrier(drv.imm_compute);
+    try drv.syncImm();
+
+    const got = try alloc.alloc(f32, ref.len);
+    defer alloc.free(got);
+    try drv.copySync(got.ptr, d_out, got.len * 4);
+    var md: f32 = 0;
+    for (got, ref) |a, b| md = @max(md, @abs(a - b));
+    std.debug.print("  [KVQ Q8 SG16 vs direct] max_diff={e:.3}\n", .{md});
+    try std.testing.expect(md < 2e-4);
 }

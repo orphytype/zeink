@@ -24,6 +24,7 @@ pub fn build(b: *std.Build) void {
     // with default 128-GRF mode for maximum thread occupancy on Xe2.
     const light_cmd = b.addSystemCommand(&.{ ocloc_path, "compile", "-file" });
     light_cmd.addFileInput(b.path("kernels/wht6.cl"));
+    light_cmd.addFileInput(b.path("kernels/kvq.cl"));
     light_cmd.addFileArg(b.path("kernels/kernels_light.cl"));
     light_cmd.addArgs(&.{ "-device", device, "-out_dir" });
     const light_dir = light_cmd.addOutputDirectoryArg("genisa_light");
